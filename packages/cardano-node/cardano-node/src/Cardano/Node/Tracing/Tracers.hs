@@ -56,7 +56,6 @@ import qualified Ouroboros.Network.Diffusion as Diffusion
 
 import           Codec.CBOR.Read (DeserialiseFailure)
 import           Control.Monad (unless)
-import           Cardano.Network.OrphanInstances ()
 import           Data.Aeson (ToJSON (..))
 import           Data.Proxy (Proxy (..))
 import           Network.Mux.Trace (TraceLabelPeer (..))
@@ -455,6 +454,8 @@ mkConsensusTracers configReflection trBase trForward mbTrEKG _trDataPoint trConf
       , Consensus.leiosFetchServerTracer = nullTracer
       , Consensus.leiosDbTracer = nullTracer
       , Consensus.testnetTracer = mkTracer $ traceWith testnetTrac
+      , Consensus.leiosNotifyClientTracer = nullTracer
+      , Consensus.leiosVoteStateTracer = nullTracer
       }
 
 mkNodeToClientTracers :: forall blk.

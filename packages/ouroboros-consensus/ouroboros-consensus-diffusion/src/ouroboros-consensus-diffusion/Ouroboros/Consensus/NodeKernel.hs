@@ -515,7 +515,7 @@ initNodeKernel
           peerTxRegistry
 
     void $
-      whenPerasFlagEnabled featureFlags $ do
+      whenPerasFlagEnabled featureFlags (perasCertInclusionTracer tracers) $ do
         forkLinkedWatcher registry "NodeKernel.perasVoteForging" $
           knownSlotWatcher btime $ \currentSlot ->
             void . whenPerasEnabledInSlot chainDB currentSlot $ \roundInfo ->
@@ -749,7 +749,7 @@ forkBlockForging IS{..} (MkBlockForging blockForgingM) =
   -- to forge. This is a no-op unless the Peras feature flag is enabled.
   includePerasCert =
     fmap join
-      . whenPerasFlagEnabled featureFlags
+      . whenPerasFlagEnabled featureFlags (perasCertInclusionTracer tracers)
       . perasCertInclusionCheck
         (perasCertInclusionTracer tracers)
         chainDB
@@ -917,12 +917,15 @@ getImmTipSlot kernel =
 whenPerasFlagEnabled ::
   IOLike m =>
   Set CardanoFeatureFlag ->
+  Tracer m (TracePerasCertInclusionEvent blk) -> 
   m a ->
   m (Maybe a)
-whenPerasFlagEnabled featureFlags action =
+whenPerasFlagEnabled featureFlags tracer action =
   if PerasFlag `Set.member` featureFlags
     then Just <$> action
-    else pure Nothing
+    else do
+      traceWith tracer TracePerasCertInclusionPerasNotEnabledByNode
+      pure Nothing
 
 -- | Execute an action only if Peras is enabled in a given slot.
 --
@@ -975,7 +978,7 @@ perasCertInclusionCheck certInclusionTracer chainDB currentSlot = do
           tell [TracePerasCertInclusionPastHorizonException currentSlot (show pastHorizon)]
           hoistMaybe Nothing
         Right HF.NoPerasEnabled -> do
-          tell [TracePerasCertInclusionNotEnabledForRound currentSlot]
+          tell [TracePerasCertInclusionPerasNotEnabledInEraAtSlot currentSlot]
           hoistMaybe Nothing
         Right (HF.PerasEnabled (currentRoundNo, _slotsInRound)) -> do
           certInclusionDecision <-

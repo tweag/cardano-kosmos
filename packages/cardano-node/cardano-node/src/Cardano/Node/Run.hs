@@ -443,13 +443,14 @@ handleSimpleNode blockType runP shelleyGenesisHash pInfo mkBlockForging tracers 
                       else BlockForgingEnabled runP
               setBlockForging nodeKernel installedBlockForging
 
-              updatePerasVoteForging
-                (startupTracer tracers)
-                blockType
-                nodeKernel
-                nc
-                True
-                blockForgingStatus
+              when (ncPerasEnabled nc) $
+                updatePerasVoteForging
+                  (startupTracer tracers)
+                  blockType
+                  nodeKernel
+                  nc
+                  True
+                  blockForgingStatus
 
               maybeSpawnOnSlotSyncedShutdownHandler
                 (ncShutdownConfig nc)

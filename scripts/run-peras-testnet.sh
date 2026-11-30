@@ -43,7 +43,7 @@ runTestnet() {
       rm -rf "$DEVENV_PATH"
     fi
     
-    bash ./scripts/setup-testnet-env.sh "$DEVENV_PATH"
+    bash ./scripts/setup-testnet-env.sh "$DEVENV_PATH" "$scenarioArg"
 
     echo "Running: $scenarioFile"
     export PC_DISABLE_TUI

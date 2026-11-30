@@ -57,8 +57,8 @@ class Run:
             "forged": {},       # round -> (seat, persistent)
             "forged_votes": {}, # (round, seat) -> time (vote issued / forged)
             "incl_err": 0,
-            "votes": {},        # (round, seat) -> (vote, cert)
-            "votes_dups": [],   # [(round, seat), (vote, cert)] duplicates (if any)
+            "votes": {},        # (round, seat) -> (vote, Optional[cert])
+            "votes_dups": [],   # [(round, seat), (vote, Optional[cert])] duplicates (if any)
             "certs": [],        # (round, time, result)
             "invalid_forged": 0,
         }
@@ -365,7 +365,7 @@ def checks(run, test_list, here):
             for (round, _seat) in node_data["forged_votes"].keys()
         )
     run.all_rounds = all_rounds
-    run.max_round = max(all_rounds)
+    run.max_round = max({0} | all_rounds)
 
     run.votes = set(
         vote_id

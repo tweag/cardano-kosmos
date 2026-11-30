@@ -7,13 +7,17 @@ in {
     nodes = [
       { name = "pool1",
         role = 'spo,
-        stake = 998/1000,
+        stake = 997/1000,
       },
       { name = "pool2",
         role = 'spo,
         stake = 1/1000,
       },
       { name = "pool3",
+        role = 'spo,
+        stake = 1/1000,
+      },
+      { name = "pool4",
         role = 'spo,
         stake = 1/1000,
       },
@@ -32,7 +36,7 @@ in {
     peras = {
       perasMinCandidateBlockAge = 30,
       perasQuorumThresholdSafetyMargin = 0.02,
-      perasTargetCommitteeSize = 5,
+      perasTargetCommitteeSize = 4,
     },
   },
 } | Scenario

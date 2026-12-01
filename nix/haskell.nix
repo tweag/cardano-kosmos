@@ -88,7 +88,7 @@ let
         withHoogle = false;
 
         tools = {
-          cabal-buck2 = "0.5.0.0";
+          cabal-buck2 = "0.6.0.0";
         };
 
         # https://github.com/channable/alfred-margaret/pull/76

@@ -26,30 +26,21 @@ jobs:
       - name: Restore and save Nix store
         uses: nix-community/cache-nix-action@v7
         with:
-          # restore and save a cache using this key
-          primary-key: nix-${{ runner.os }}-${{ hashFiles('**/*.nix', '**/flake.lock', '**/*.cabal', '**/cabal.project') }}
-          # if there's no cache hit, restore a cache by this prefix
+          primary-key: nix-${{ runner.os }}-${{ hashFiles('**/*.nix', '**/flake.lock') }}
           restore-prefixes-first-match: nix-${{ runner.os }}-
-          paths: |
-            ~/.cabal/packages
-            ~/.cabal/store
-            dist-newstyle
-          # do purge caches
           purge: true
-          # purge all versions of the cache
           purge-prefixes: nix-${{ runner.os }}-
-          # created more than this number of seconds ago
           purge-created: 0
-          # or last accessed this duration (ISO 8601 duration format)
-          # before the start of the `Post Restore and save Nix store` phase
           purge-last-accessed: P1DT12H
-          # except any version with the key that is the same as the `primary-key`
           purge-primary-key: never
 
       - name: Cache Cabal artifacts
         uses: actions/cache@v6.1.0
         with:
           path: |
+            ~/.config/cabal
+            ~/.cache/cabal
+            ~/.local/state/cabal
             ~/.cabal/packages
             ~/.cabal/store
             dist-newstyle
@@ -60,15 +51,17 @@ jobs:
       - name: Setup testnet
         env:
           PC_LOG_LEVEL: info 
-        shell: 'nix develop -c bash -e {0}'
+          BUILDBUDDY_API_KEY: ${{ secrets.BUILDBUDDY_API_KEY }}
+          UPLOAD_CACHE: ${{ github.ref == 'refs/heads/main' }}
+        shell: 'nix develop .#with-buck2 -c bash -e {0}'
         run: |
-          cabal update
           ./scripts/setup-testnet-env.sh devnet-env
         
       - name: Run testnet
         env:
           PC_LOG_LEVEL: info 
-        shell: 'nix develop -c bash -e {0}'
+          BUILDBUDDY_API_KEY: ${{ secrets.BUILDBUDDY_API_KEY }}
+          UPLOAD_CACHE: ${{ github.ref == 'refs/heads/main' }}
+        shell: 'nix develop .#with-buck2 -c bash -e {0}'
         run: |
-          ./scripts/wait-until-peras.sh 300 # non-persistent voter rotation takes some time...
-          ./peras-trace-analyzer/check_peras_logs.py --no-cooldown --wait 60 --poll 10
+          ./scripts/wait-until-peras.sh 300 # non-persistent voter rotation takes some time

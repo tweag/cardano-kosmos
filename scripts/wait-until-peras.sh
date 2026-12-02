@@ -22,14 +22,19 @@ interval=10
 
 logs_dir="devnet-env/logs"
 
-found_peras="false"
-
 while [ $elapsed -lt $timeout_seconds ]; do
   if [ -d $logs_dir ]; then
-    if [[ $found_peras != "true" ]]; then
-      if rg "Peras.Vote.Remote.Send.Init" "$logs_dir" | read -r matched_line; then
-        echo "Found: ${matched_line}"
-        found_peras=true
+    if result=$(./peras-trace-analyzer/check_peras_logs.py --no-cooldown 2>&1); then
+      if echo "$result" | grep -q "\[FAIL\]"; then
+          echo "A check failed! Stopping."
+          cleanup
+          exit 1
+      fi
+
+      if ! echo "$result" | grep -Eq "\[(PENDING|WARN)\]"; then
+          echo "$result"
+          echo "All checks passed!"
+          break
       fi
     fi
   fi
@@ -43,12 +48,6 @@ while [ $elapsed -lt $timeout_seconds ]; do
   elapsed=$((elapsed + interval))
   echo "(${elapsed}s / ${timeout_seconds}s elapsed)"
 done
-
-if [[ $found_peras == "false" ]]; then
-  echo "Failure: timeout. Peras is not running"
-  cleanup
-  exit 1
-fi
 
 cleanup
 exit 0

@@ -22,25 +22,20 @@ if [ ! -d third-party ]; then
   digest_algorithms = SHA256
 
 [buck2_re_client]
-  engine_address = remote.buildbuddy.io
-  action_cache_address = remote.buildbuddy.io
-  cas_address = remote.buildbuddy.io
+  engine_address = cache.eu-central-a.buildfetch.com
+  action_cache_address = cache.eu-central-a.buildfetch.com
+  cas_address = cache.eu-central-a.buildfetch.com
   tls = true
-  instance_name = reapi/buck2/cardano-kosmos
+  instance_name = reapi/buck2/EDgYlJ
 
 [cabal_buck2]
   cache = true
 EOF
   
-  if [ $BUILDBUDDY_API_KEY ]; then
+  if [ $BUILDFETCH_BUCK2_REMOTE_CACHE_TOKEN ]; then
     cat << EOF >> .buckconfig.local
 [buck2_re_client]
-  http_headers = x-buildbuddy-api-key:\$BUILDBUDDY_API_KEY
-EOF
-  else
-    cat << EOF >> .buckconfig.local
-[buck2_re_client]
-  http_headers = x-buildbuddy-api-key:EA0Vfe2HT7nWqTByQm1R
+  http_headers = Authorization:Bearer \$BUILDFETCH_BUCK2_REMOTE_CACHE_TOKEN
 EOF
   fi
 

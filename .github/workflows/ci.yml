@@ -51,7 +51,7 @@ jobs:
       - name: Setup testnet
         env:
           PC_LOG_LEVEL: info 
-          BUILDBUDDY_API_KEY: ${{ secrets.BUILDBUDDY_API_KEY }}
+          BUILDFETCH_BUCK2_REMOTE_CACHE_TOKEN: ${{ secrets.BUILDFETCH_BUCK2_REMOTE_CACHE_TOKEN }}
           UPLOAD_CACHE: ${{ github.ref == 'refs/heads/main' }}
         shell: 'nix develop .#with-buck2 -c bash -e {0}'
         run: |
@@ -60,7 +60,7 @@ jobs:
       - name: Run testnet
         env:
           PC_LOG_LEVEL: info 
-          BUILDBUDDY_API_KEY: ${{ secrets.BUILDBUDDY_API_KEY }}
+          BUILDFETCH_BUCK2_REMOTE_CACHE_TOKEN: ${{ secrets.BUILDFETCH_BUCK2_REMOTE_CACHE_TOKEN }}
           UPLOAD_CACHE: ${{ github.ref == 'refs/heads/main' }}
         shell: 'nix develop .#with-buck2 -c bash -e {0}'
         run: |

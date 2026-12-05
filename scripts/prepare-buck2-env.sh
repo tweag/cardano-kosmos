@@ -6,7 +6,7 @@ echo "Preparing buck2 setup"
 
 if [ ! -d third-party ]; then
   cabal update
-  cabal-buck2 --enable-tests
+  cabal-buck2 --enable-tests --source-deps
 
   # Create local buck config to link zlib and set 01 otherwise cardano-node fails to start
   cat << EOF > .buckconfig.local
@@ -17,7 +17,37 @@ if [ ! -d third-party ]; then
 
 [project]
   ignore = .git, .jj, dist-newstyle/build
+
+[buck2]
+  digest_algorithms = SHA256
+
+[buck2_re_client]
+  engine_address = cache.eu-central-a.buildfetch.com
+  action_cache_address = cache.eu-central-a.buildfetch.com
+  cas_address = cache.eu-central-a.buildfetch.com
+  tls = true
+  instance_name = reapi/buck2/EDgYlJ
+
+[cabal_buck2]
+  cache = true
 EOF
+  
+  if [ $BUILDFETCH_BUCK2_REMOTE_CACHE_TOKEN ]; then
+    cat << EOF >> .buckconfig.local
+[buck2_re_client]
+  http_headers = Authorization:Bearer \$BUILDFETCH_BUCK2_REMOTE_CACHE_TOKEN
+EOF
+  fi
+
+  if [ $UPLOAD_CACHE ]; then
+    cat << EOF >> .buckconfig.local
+[buck2]
+  default_allow_cache_upload = true
+
+[ci]
+  allow_cache_uploads = true
+EOF
+  fi
 
   # Add zlib-c lib to BUCK
   cat << EOF >> third-party/haskell/BUCK
@@ -38,6 +68,6 @@ fi
 
 echo "
 Now you can use buck2:
-  - buck2 build root//packages/cardano-node/cardano-node:cardano-node-exe
-  - buck2 build root//packages/ouroboros-consensus:diffusion
+  - buck2 build root//packages/cardano-node/cardano-node:cardano-node-exe -m static
+  - buck2 build root//packages/ouroboros-consensus:diffusion -m static
 "

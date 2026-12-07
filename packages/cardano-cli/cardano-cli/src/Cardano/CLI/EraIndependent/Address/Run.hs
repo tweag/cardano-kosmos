@@ -17,14 +17,12 @@ module Cardano.CLI.EraIndependent.Address.Run
 where
 
 import Cardano.Api
-import Cardano.Api.Experimental.AnyScript qualified as Exp
 
 import Cardano.CLI.Compatible.Exception
 import Cardano.CLI.EraIndependent.Address.Command
 import Cardano.CLI.EraIndependent.Address.Info.Run
 import Cardano.CLI.EraIndependent.Key.Run qualified as Key
 import Cardano.CLI.Read
-import Cardano.CLI.Read qualified as Exp
 import Cardano.CLI.Type.Common
 import Cardano.CLI.Type.Error.AddressCmdError
 import Cardano.CLI.Type.Key
@@ -40,7 +38,7 @@ import Cardano.CLI.Type.Key
 import Control.Monad (void)
 import Data.ByteString.Char8 qualified as BS
 import Data.Function
-import Data.Text.IO qualified as Text
+import Data.Maybe (fromMaybe)
 import Vary (Vary)
 import Vary qualified
 
@@ -110,15 +108,15 @@ writePaymentKeyFiles fmt vkeyPath skeyPath vkey skey = do
     & ( id
           . Vary.on
             ( \FormatBech32 -> do
-                fromEitherIOCli @(FileError ()) $
-                  writeTextFile skeyPath $
-                    serialiseToBech32 skey
+                fromEitherIOCli @(FileError ())
+                  $ writeTextFile skeyPath
+                  $ serialiseToBech32 skey
             )
           . Vary.on
             ( \FormatTextEnvelope -> do
-                fromEitherIOCli @(FileError ()) $
-                  writeLazyByteStringFile skeyPath $
-                    textEnvelopeToJSON (Just skeyDesc) skey
+                fromEitherIOCli @(FileError ())
+                  $ writeLazyByteStringFile skeyPath
+                  $ textEnvelopeToJSON (Just skeyDesc) skey
             )
           $ Vary.exhaustiveCase
       )
@@ -127,15 +125,15 @@ writePaymentKeyFiles fmt vkeyPath skeyPath vkey skey = do
     & ( id
           . Vary.on
             ( \FormatBech32 -> do
-                fromEitherIOCli @(FileError ()) $
-                  writeTextFile vkeyPath $
-                    serialiseToBech32 vkey
+                fromEitherIOCli @(FileError ())
+                  $ writeTextFile vkeyPath
+                  $ serialiseToBech32 vkey
             )
           . Vary.on
             ( \FormatTextEnvelope -> do
-                fromEitherIOCli @(FileError ()) $
-                  writeLazyByteStringFile vkeyPath $
-                    textEnvelopeToJSON (Just Key.paymentVkeyDesc) vkey
+                fromEitherIOCli @(FileError ())
+                  $ writeLazyByteStringFile vkeyPath
+                  $ textEnvelopeToJSON (Just Key.paymentVkeyDesc) vkey
             )
           $ Vary.exhaustiveCase
       )
@@ -152,13 +150,13 @@ writeByronPaymentKeyFiles
   -> CIO e ()
 writeByronPaymentKeyFiles vkeyPath skeyPath vkey skey = do
   -- No bech32 encoding for Byron keys
-  fromEitherIOCli @(FileError ()) $
-    writeLazyByteStringFile skeyPath $
-      textEnvelopeToJSON (Just skeyDesc) skey
+  fromEitherIOCli @(FileError ())
+    $ writeLazyByteStringFile skeyPath
+    $ textEnvelopeToJSON (Just skeyDesc) skey
 
-  fromEitherIOCli @(FileError ()) $
-    writeLazyByteStringFile vkeyPath $
-      textEnvelopeToJSON (Just Key.paymentVkeyDesc) vkey
+  fromEitherIOCli @(FileError ())
+    $ writeLazyByteStringFile vkeyPath
+    $ textEnvelopeToJSON (Just Key.paymentVkeyDesc) vkey
  where
   skeyDesc :: TextEnvelopeDescr
   skeyDesc = "Payment Signing Key"
@@ -178,7 +176,7 @@ runAddressKeyHashCmd vkeyTextOrFile mOutputFp = do
           vkey
 
   case mOutputFp of
-    Just (File fpath) -> liftIO $ BS.writeFile fpath hexKeyHash
+    Just fp -> fromEitherIOCli @(FileError ()) $ writeByteStringFile fp hexKeyHash
     Nothing -> liftIO $ BS.putStrLn hexKeyHash
 
 runAddressBuildCmd
@@ -206,21 +204,15 @@ runAddressBuildCmd paymentVerifier mbStakeVerifier nw mOutFp = do
         nonPaymentKey ->
           throwCliError $ AddressCmdExpectedPaymentVerificationKey nonPaymentKey
       return $ serialiseAddress (addr :: AddressAny)
-    PaymentVerifierScriptFile (File fp) -> do
-      script <-
-        readAnyScript @_ @ConwayEra fp
-
-      let hash = fromShelleyScriptHash $ Exp.hashAnyScript script
-          payCred = PaymentCredentialByScript hash
+    PaymentVerifierScriptFile scriptFile -> do
+      payCred <- PaymentCredentialByScript <$> readAnyScriptHash scriptFile
 
       stakeAddressReference <-
-        maybe (return NoStakeAddress) makeStakeAddressRef mbStakeVerifier
+        fromMaybe NoStakeAddress <$> traverse makeStakeAddressRef mbStakeVerifier
 
       return $ serialiseAddress . makeShelleyAddress nw payCred $ stakeAddressReference
 
-  case mOutFp of
-    Just (File fpath) -> liftIO $ Text.writeFile fpath outText
-    Nothing -> liftIO $ Text.putStr outText
+  fromEitherIOCli @(FileError ()) $ writeTextOutput mOutFp outText
 
 makeStakeAddressRef
   :: StakeIdentifier
@@ -233,14 +225,8 @@ makeStakeAddressRef stakeIdentifier =
           stakeVKeyHash <-
             readVerificationKeyOrHashOrFile stkVkeyOrFile
           return . StakeAddressByValue $ StakeCredentialByKey stakeVKeyHash
-        StakeVerifierScriptFile (File fp) -> do
-          script <-
-            Exp.readAnyScript @_ @ConwayEra fp
-
-          let hash = fromShelleyScriptHash $ Exp.hashAnyScript script
-              stakeCred = StakeCredentialByScript hash
-
-          return (StakeAddressByValue stakeCred)
+        StakeVerifierScriptFile scriptFile ->
+          StakeAddressByValue . StakeCredentialByScript <$> readAnyScriptHash scriptFile
     StakeIdentifierAddress stakeAddr ->
       pure $ StakeAddressByValue $ stakeAddressCredential stakeAddr
 
@@ -251,4 +237,5 @@ buildShelleyAddress
   -> CIO e (Address ShelleyAddr)
 buildShelleyAddress vkey mbStakeVerifier nw =
   makeShelleyAddress nw (PaymentCredentialByKey (verificationKeyHash vkey))
-    <$> maybe (return NoStakeAddress) makeStakeAddressRef mbStakeVerifier
+    . fromMaybe NoStakeAddress
+    <$> traverse makeStakeAddressRef mbStakeVerifier

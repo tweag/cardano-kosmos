@@ -1,0 +1,12 @@
+; DO NOT EDIT (unless you know what you are doing)
+;
+; This subdirectory is a git "subrepo", and this file is maintained by the
+; git-subrepo command. See https://github.com/ingydotnet/git-subrepo#readme
+;
+[subrepo]
+	remote = git@github.com:IntersectMBO/cardano-config.git
+	branch = 8535b74a5c76c7c3bafa176f38ed515ec5509e0d
+	commit = 8535b74a5c76c7c3bafa176f38ed515ec5509e0d
+	parent = 4075bc65a16d68ecaa10b465c10aea4a23848ff4
+	method = merge
+	cmdver = 0.4.9

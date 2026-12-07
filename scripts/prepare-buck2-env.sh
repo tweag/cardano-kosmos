@@ -44,7 +44,7 @@ EOF
 EOF
   fi
 
-  if [ $UPLOAD_CACHE ]; then
+  if [ "$UPLOAD_CACHE" = "true" ]; then
     cat << EOF >> .buckconfig.local
 [buck2]
   default_allow_cache_upload = true

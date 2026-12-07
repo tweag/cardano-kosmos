@@ -1,0 +1,715 @@
+#!/usr/bin/env bash
+#
+# dude: downstream-upstream-downstream-extended
+#
+# Manages the upstream repositories vendored under packages/: syncing them to
+# a new upstream revision while keeping our downstream changes, showing what
+# we changed, and preparing changes for upstream PRs. See `dude help`.
+#
+# How it works
+# ------------
+# packages/<pkg>/.gitrepo records where the package comes from:
+#
+#   [subrepo]
+#       remote = <upstream url>
+#       branch = <branch or revision we follow>
+#       commit = <upstream commit packages/<pkg> is based on>
+#       tree   = <tree of that commit>
+#
+# The *sync point* is the last commit on the current branch that changed
+# `commit` in .gitrepo. Our downstream changes are:
+#
+#   carried  the difference between the upstream tree and packages/<pkg> at
+#            the sync point. Empty when the sync PR was rebase-merged; holds
+#            all reapplied changes as one blob when it was squash-merged.
+#   commits  every non-merge commit after the sync point that touches
+#            packages/<pkg>.
+#
+# `dude sync` resets packages/<pkg> to the new upstream revision in one
+# commit, then replays the carried diff and each commit on top with
+# `git am -3` (so conflicts come one change at a time) and folds them into
+# a single "reapply" commit. It works whatever merge strategy PRs used, and
+# it never rewrites history, so it is fine for upstream branches that get
+# rebased.
+
+set -euo pipefail
+
+die()  { printf 'dude: error: %b\n' "$*" >&2; exit 1; }
+warn() { printf 'dude: warning: %b\n' "$*" >&2; }
+info() { printf '>>> %b\n' "$*" >&2; }
+
+usage() {
+  cat <<'EOF'
+dude: manage the upstream packages vendored under packages/
+
+Inspect:
+  dude status [<pkg>...]           Upstream, base and downstream changes
+  dude log <pkg> [<git log opts>]  Downstream commits since the last sync
+  dude diff <pkg> [<git diff opts>]
+                                   All downstream changes against upstream
+
+Sync with upstream:
+  dude sync <pkg> [<rev>] [--remote <url>]
+                                   Reset <pkg> to upstream <rev> (default: the
+                                   branch in .gitrepo), then replay our
+                                   downstream changes on top
+  dude sync --continue             After resolving a conflict: carry on
+  dude sync --skip                 Drop the change that conflicts
+  dude sync --abort                Go back to where the sync started
+  dude add <pkg> <url> <rev>       Vendor a new package into packages/<pkg>
+
+Send changes upstream:
+  dude upstream <pkg> [--onto <rev>] <commit|range>...
+                                   Apply downstream commits on top of upstream
+                                   <rev> in a separate worktree, ready to push
+                                   to a fork and open a PR
+  dude upstream --clean <pkg>      Remove that worktree and branch
+
+CI:
+  dude check [--base <ref>]        Validate .gitrepo files. With --base, fail
+                                   if a sync on this branch would wipe out
+                                   changes that landed on <ref> after the
+                                   sync started
+
+Typical sync:
+  git switch -c sync/consensus main
+  dude sync ouroboros-consensus peras/the-big-pr
+  # build, test, open a PR, merge it with "Rebase and merge"
+EOF
+}
+
+cd "$(git rev-parse --show-toplevel)"
+GIT_DIR_ABS=$(git rev-parse --absolute-git-dir)
+STATE_DIR="$GIT_DIR_ABS/dude"
+SYNC_STATE="$STATE_DIR/sync-state"
+PATCH_DIR="$STATE_DIR/patches"
+SUBJECTS="$STATE_DIR/subjects"
+REUSED="$STATE_DIR/reused-resolutions"
+
+pkg_path() { printf 'packages/%s' "$1"; }
+gitrepo()  { printf 'packages/%s/.gitrepo' "$1"; }
+cfg()      { git config -f "$(gitrepo "$1")" "subrepo.$2" 2>/dev/null || true; }
+# Pathspec for a package's own files (everything except .gitrepo).
+pkg_spec() { PKG_SPEC=(-- "$(pkg_path "$1")" ":(exclude)$(gitrepo "$1")"); }
+
+have_object() { git cat-file -e "$1" 2>/dev/null; }
+
+require_pkg() {
+  [[ -n ${1:-} ]] || die "missing package name"
+  [[ -f $(gitrepo "$1") ]] || die "packages/$1 is not a vendored package (no .gitrepo)"
+}
+
+all_pkgs() {
+  local f
+  for f in packages/*/.gitrepo; do
+    f=${f%/.gitrepo}
+    echo "${f#packages/}"
+  done
+}
+
+am_in_progress() { [[ -d $GIT_DIR_ABS/rebase-apply ]]; }
+
+require_clean_branch() {
+  git symbolic-ref -q HEAD >/dev/null \
+    || die "HEAD is detached; switch to a branch first (git switch -c <name>)"
+  ! am_in_progress || die "a 'git am' is in progress; finish or abort it first"
+  [[ -z $(git status --porcelain --untracked-files=no) ]] \
+    || die "you have uncommitted changes; commit or stash them first"
+  if [[ -n ${1:-} && -n $(git status --porcelain -- "$(pkg_path "$1")") ]]; then
+    die "packages/$1 has untracked files; remove them first"
+  fi
+}
+
+# Last commit that changed the upstream base of <pkg>.
+sync_point() {
+  local s
+  s=$(git log -1 --format=%H -G '^[[:space:]]*commit[[:space:]]*=' -- "$(gitrepo "$1")")
+  [[ -n $s ]] || die "can't find the last sync of packages/$1 in history"
+  echo "$s"
+}
+
+# Tree of packages/<pkg> at <rev> without .gitrepo, i.e. comparable with an
+# upstream tree. Writes the tree object.
+pkg_tree() {
+  local idx="$STATE_DIR/index.$$"
+  mkdir -p "$STATE_DIR"
+  rm -f "$idx"
+  GIT_INDEX_FILE=$idx git read-tree "$2:$(pkg_path "$1")"
+  GIT_INDEX_FILE=$idx git update-index --force-remove .gitrepo
+  GIT_INDEX_FILE=$idx git write-tree
+  rm -f "$idx"
+}
+
+# fetch_rev <url> <rev>: print the commit <rev> resolves to upstream.
+fetch_rev() {
+  if [[ $2 =~ ^[0-9a-f]{40}$ ]] && have_object "$2^{commit}"; then
+    echo "$2"
+    return
+  fi
+  info "Fetching $2 from $1"
+  git fetch --quiet --no-tags "$1" "$2" >&2 || return 1
+  git rev-parse 'FETCH_HEAD^{commit}'
+}
+
+# Upstream tree the package is based on, if available without fetching.
+local_base_tree() {
+  local tree
+  tree=$(cfg "$1" tree)
+  # If the sync point holds pristine upstream (the sync PR was not squashed)
+  # this recreates the tree object, so no fetch is needed.
+  pkg_tree "$1" "$(sync_point "$1")" >/dev/null
+  have_object "$tree^{tree}" && echo "$tree"
+}
+
+base_tree() {
+  local_base_tree "$1" && return
+  local commit remote
+  commit=$(cfg "$1" commit)
+  remote=$(cfg "$1" remote)
+  if ! fetch_rev "$remote" "$commit" >/dev/null; then
+    die "the upstream base ${commit:0:12} of packages/$1 can't be fetched from $remote.\n" \
+        "      It was probably dropped by a force-push upstream. If you have it\n" \
+        "      somewhere (another clone, a fork), fetch it into this repository."
+  fi
+  local_base_tree "$1"
+}
+
+# Were downstream changes carried in the sync point? Prints yes/no.
+carried_state() {
+  if [[ $(pkg_tree "$1" "$2") == "$(cfg "$1" tree)" ]]; then echo no; else echo yes; fi
+}
+
+write_gitrepo() {
+  local f
+  f=$(gitrepo "$1")
+  cat > "$f" <<'EOF'
+; DO NOT EDIT (unless you know what you are doing)
+;
+; This subdirectory is vendored from an upstream repository. This file is
+; maintained by dude; run `dude help` for the workflow.
+;
+EOF
+  git config -f "$f" subrepo.remote "$2"
+  git config -f "$f" subrepo.branch "$3"
+  git config -f "$f" subrepo.commit "$4"
+  git config -f "$f" subrepo.tree "$(git rev-parse "$4^{tree}")"
+}
+
+# Replace packages/<pkg> with upstream <commit>, record it in .gitrepo and
+# stage everything.
+reset_tree() {
+  local pkg=$1 remote=$2 rev=$3 commit=$4
+  if [[ -e $(pkg_path "$pkg") ]]; then
+    git rm -r -q -- "$(pkg_path "$pkg")"
+  fi
+  git read-tree --prefix="$(pkg_path "$pkg")/" -u "$commit^{tree}"
+  write_gitrepo "$pkg" "$remote" "$rev" "$commit"
+  git add -- "$(gitrepo "$pkg")"
+}
+
+# ---------------------------------------------------------------- inspect
+
+cmd_status() {
+  local pkgs=("$@") pkg
+  ((${#pkgs[@]})) || mapfile -t pkgs < <(all_pkgs)
+  for pkg in "${pkgs[@]}"; do
+    require_pkg "$pkg"
+    pkg_spec "$pkg"
+    local commit branch s n carried b total
+    commit=$(cfg "$pkg" commit)
+    branch=$(cfg "$pkg" branch)
+    s=$(sync_point "$pkg")
+    n=$(git rev-list --count --no-merges "$s..HEAD" "${PKG_SPEC[@]}")
+    carried=$(carried_state "$pkg" "$s")
+    total="unknown (base not fetched; 'dude diff $pkg' fetches it)"
+    if b=$(local_base_tree "$pkg"); then
+      total=$(git diff --shortstat "$b" "$(pkg_tree "$pkg" HEAD)")
+      total=${total# }
+      total=${total:-none}
+    fi
+    printf '%s\n' "$pkg"
+    printf '  upstream:     %s\n' "$(cfg "$pkg" remote)"
+    if [[ $branch == "$commit" ]]; then
+      printf '  base:         %s\n' "$commit"
+    else
+      printf '  base:         %s (%s)\n' "$commit" "$branch"
+    fi
+    printf '  last sync:    %s\n' "$(git log -1 --date=short --format='%h %ad %s' "$s")"
+    printf '  carried:      %s\n' "$carried"
+    printf '  new commits:  %s\n' "$n"
+    printf '  total diff:   %s\n\n' "$total"
+  done
+}
+
+cmd_log() {
+  local pkg=${1:-}
+  require_pkg "$pkg"
+  shift
+  pkg_spec "$pkg"
+  local s
+  s=$(sync_point "$pkg")
+  printf 'Last sync: %s\n' "$(git log -1 --format='%h %s' "$s")"
+  if [[ $(carried_state "$pkg" "$s") == yes ]]; then
+    printf 'Changes carried in that sync (see dude diff): yes\n'
+  fi
+  printf '\n'
+  if (($#)); then
+    git log --no-merges "$@" "$s..HEAD" "${PKG_SPEC[@]}"
+  else
+    git --no-pager log --no-merges --date=short --format='%h %ad %<(16,trunc)%an %s' \
+      "$s..HEAD" "${PKG_SPEC[@]}"
+  fi
+}
+
+cmd_diff() {
+  local pkg=${1:-}
+  require_pkg "$pkg"
+  shift
+  local b
+  b=$(base_tree "$pkg")
+  git diff --src-prefix="a/packages/$pkg/" --dst-prefix="b/packages/$pkg/" \
+    "$@" "$b" "$(pkg_tree "$pkg" HEAD)"
+}
+
+# ------------------------------------------------------------------- sync
+
+# Run `git am`, carrying on past conflicts that rerere resolved completely
+# with resolutions recorded earlier: git stops at those too, but there is
+# nothing left to do. They are listed at the end of the sync.
+run_am() {
+  am "$@" && return 0
+  local subject
+  while am_in_progress && [[ -z $(git diff --name-only --diff-filter=U) ]] \
+      && ! git diff --cached --quiet; do
+    subject=$(head -1 "$GIT_DIR_ABS/rebase-apply/final-commit" 2>/dev/null || true)
+    info "Reused an earlier conflict resolution for: $subject"
+    echo "$subject" >> "$REUSED"
+    am --continue && return 0
+  done
+  return 1
+}
+
+am() {
+  git -c rerere.enabled=true -c rerere.autoUpdate=true -c advice.mergeConflict=false \
+    am --whitespace=nowarn "$@"
+}
+
+load_state() {
+  [[ -f $SYNC_STATE ]] || die "no sync in progress"
+  # Set by the state file: the package, where the sync started, the old and
+  # new upstream commits, and the reset commit.
+  pkg="" start="" old="" new="" reset=""
+  # shellcheck disable=SC1090
+  source "$SYNC_STATE"
+}
+
+cmd_sync() {
+  case ${1:-} in
+    --continue) sync_resume continue; return ;;
+    --skip)     sync_resume skip; return ;;
+    --abort)    sync_abort; return ;;
+  esac
+
+  local pkg="" rev="" remote=""
+  while (($#)); do
+    case $1 in
+      --remote)   remote=${2:?--remote needs a URL}; shift 2 ;;
+      --remote=*) remote=${1#*=}; shift ;;
+      -*)         die "unknown option: $1" ;;
+      *)
+        if [[ -z $pkg ]]; then pkg=$1
+        elif [[ -z $rev ]]; then rev=$1
+        else die "too many arguments"
+        fi
+        shift ;;
+    esac
+  done
+
+  require_pkg "$pkg"
+  if [[ -f $SYNC_STATE ]] && ! am_in_progress && ! sync_alive; then
+    warn "clearing the state of an earlier sync that is no longer in progress\n" \
+         "        (its commits are gone from the current history)"
+    rm -rf "$SYNC_STATE" "$PATCH_DIR" "$SUBJECTS" "$REUSED"
+  fi
+  [[ ! -f $SYNC_STATE ]] \
+    || die "a sync is already in progress; run 'dude sync --continue' or 'dude sync --abort'"
+  require_clean_branch "$pkg"
+  remote=${remote:-$(cfg "$pkg" remote)}
+  rev=${rev:-$(cfg "$pkg" branch)}
+  [[ -n $remote ]] || die "no upstream remote; pass --remote <url>"
+  [[ -n $rev ]] || die "no upstream revision; pass one"
+
+  local start s old new
+  start=$(git rev-parse HEAD)
+  s=$(sync_point "$pkg")
+  old=$(cfg "$pkg" commit)
+  new=$(fetch_rev "$remote" "$rev") || die "could not fetch $rev from $remote"
+  if [[ $new == "$old" ]]; then
+    info "packages/$pkg is already at upstream ${new:0:12}"
+    return
+  fi
+  info "packages/$pkg: upstream ${old:0:12} -> ${new:0:12} ($rev)"
+
+  # 1. Turn the downstream changes into patches.
+  rm -rf "$PATCH_DIR" "$SUBJECTS"
+  mkdir -p "$PATCH_DIR"
+  : > "$SUBJECTS"
+  pkg_spec "$pkg"
+
+  if [[ $(carried_state "$pkg" "$s") != no ]]; then
+    local b s_tree
+    b=$(base_tree "$pkg")
+    s_tree=$(pkg_tree "$pkg" "$s")
+    if [[ $b != "$s_tree" ]]; then
+      local subject p0 c0
+      subject="downstream changes carried in \"$(git log -1 --format=%s "$s")\""
+      p0=$(git commit-tree "$b" -m "upstream ${old:0:12}")
+      c0=$(git commit-tree "$s_tree" -p "$p0" -m "$subject" \
+        -m "Downstream changes on top of upstream ${old:0:12} as of
+$(git log -1 --format='%h (%s)' "$s").
+That sync was squash-merged, so they can only be replayed as one commit.")
+      git format-patch -q -k --full-index --binary --start-number 0 -o "$PATCH_DIR" "$p0..$c0" >/dev/null
+      printf '%s\t%s\n' "$(git rev-parse --short "$s")" "$subject" >> "$SUBJECTS"
+    fi
+  fi
+
+  git format-patch -q -k --full-index --binary --start-number 1 -o "$PATCH_DIR" \
+    --relative="$(pkg_path "$pkg")" "$s..HEAD" "${PKG_SPEC[@]}" >/dev/null
+  git log --reverse --no-merges --format='%h%x09%s' "$s..HEAD" "${PKG_SPEC[@]}" >> "$SUBJECTS"
+
+  # 2. Remember enough to continue or abort.
+  printf 'pkg=%q\nstart=%q\nold=%q\nnew=%q\n' "$pkg" "$start" "$old" "$new" > "$SYNC_STATE"
+
+  # 3. Reset to upstream.
+  local at=$rev
+  [[ $rev == "$new" ]] || at="$rev ($new)"
+  info "Resetting packages/$pkg to upstream ${new:0:12}"
+  reset_tree "$pkg" "$remote" "$rev" "$new"
+  git commit -q -F - <<EOF
+dude: reset packages/$pkg to upstream ${new:0:12}
+
+Replace packages/$pkg with $remote
+at $at.
+Downstream changes are reapplied in the commits that follow.
+
+Dude-Package: $pkg
+Dude-Synced-From: $start
+EOF
+  printf 'reset=%q\n' "$(git rev-parse HEAD)" >> "$SYNC_STATE"
+
+  # 4. Replay the downstream changes.
+  local patches=("$PATCH_DIR"/*.patch)
+  if [[ ! -e ${patches[0]} ]]; then
+    info "No downstream changes to reapply"
+    sync_finish
+    return
+  fi
+  info "Reapplying ${#patches[@]} downstream change(s)"
+  if run_am -k -3 --directory="$(pkg_path "$pkg")" "${patches[@]}"; then
+    sync_finish
+  else
+    sync_conflict
+  fi
+}
+
+# Is the recorded sync still part of HEAD's history? It isn't when its
+# commits were dropped or rewritten (e.g. by jj or git reset).
+sync_alive() {
+  local reset
+  reset=$(sed -n 's/^reset=//p' "$SYNC_STATE")
+  [[ -n $reset ]] && git merge-base --is-ancestor "$reset" HEAD 2>/dev/null
+}
+
+sync_conflict() {
+  local subject="" files
+  if [[ -f $GIT_DIR_ABS/rebase-apply/final-commit ]]; then
+    subject=$(head -1 "$GIT_DIR_ABS/rebase-apply/final-commit")
+  fi
+  files=$(git diff --name-only --diff-filter=U)
+  {
+    echo
+    echo "dude: this change did not apply cleanly: ${subject:-(see above)}"
+    echo
+    if [[ -n $files ]]; then
+      echo "Conflicts in:"
+      echo "$files" | sed 's/^/  /'
+      echo
+      echo "Resolve them and 'git add' the files, then run:  dude sync --continue"
+    elif ! git diff --cached --quiet; then
+      # Nothing left unmerged but changes are staged: rerere resolved every
+      # conflict with resolutions recorded earlier. git still stops so they
+      # can be reviewed.
+      echo "Its conflicts were resolved automatically, reusing resolutions you"
+      echo "recorded before (git rerere). Review them with 'git diff --cached',"
+      echo "then run:  dude sync --continue"
+    else
+      echo "It could not be merged at all (e.g. its files no longer exist upstream)."
+      echo "Port it by hand (git am --show-current-patch=diff), 'git add' the result,"
+      echo "then run:  dude sync --continue"
+    fi
+    echo "To drop this change (e.g. upstream has it already):  dude sync --skip"
+    echo "To undo the whole sync:                              dude sync --abort"
+  } >&2
+  exit 1
+}
+
+sync_resume() {
+  load_state
+  if am_in_progress; then
+    if [[ $1 == skip ]]; then
+      run_am --skip || sync_conflict
+    else
+      run_am --continue || sync_conflict
+    fi
+  fi
+  sync_finish
+}
+
+# The changes were replayed one commit each, so conflicts could be resolved
+# one change at a time. Fold them into a single commit on top of the reset,
+# so a sync adds two commits to history instead of another copy of every
+# downstream commit.
+sync_finish() {
+  load_state
+  local total applied sha subj kept="" dropped="" n=0
+  total=$(wc -l < "$SUBJECTS")
+  applied=$(git log --format=%s "$reset..HEAD")
+  while IFS=$'\t' read -r sha subj; do
+    if grep -Fxq -- "$subj" <<<"$applied"; then
+      # A previous sync's reapply commit (or a squash-merge containing one)
+      # lists the changes it contained: list those instead.
+      local listed
+      listed=$(git log -1 --format=%B "$sha" \
+        | awk -v pkg="packages/$pkg" '
+            index($0, "dude: reapply downstream changes to " pkg) { r = 1 }
+            r && /replayed from:$/ { f = 1; getline; next }
+            f && /^$/ { exit }
+            f')
+      if [[ -n $listed ]]; then
+        kept+="$listed"$'\n'
+      else
+        kept+="  $sha $subj"$'\n'
+      fi
+      n=$((n + 1))
+    else
+      dropped+="  $sha $subj"$'\n'
+    fi
+  done < "$SUBJECTS"
+
+  if [[ $(git rev-parse HEAD) != "$reset" ]]; then
+    git reset -q --soft "$reset"
+    {
+      echo "dude: reapply downstream changes to packages/$pkg"
+      echo
+      echo "Downstream changes on top of upstream ${new:0:12}, replayed from:"
+      echo
+      printf '%s' "$kept"
+      if [[ -n $dropped ]]; then
+        echo
+        echo "Dropped (already upstream, or skipped):"
+        echo
+        printf '%s' "$dropped"
+      fi
+    } | git commit -q -F -
+  fi
+
+  info "packages/$pkg is now at upstream ${new:0:12}; $n of $total downstream change(s) reapplied"
+  if [[ -s $REUSED ]]; then
+    info "Conflicts resolved by reusing earlier resolutions (git rerere); review them:"
+    sed 's/^/      /' "$REUSED" >&2
+  fi
+  if [[ -n $dropped ]]; then
+    info "Dropped (already upstream, or skipped):"
+    printf '%s' "$dropped" >&2
+  fi
+  echo >&2
+  git --no-pager log --oneline "$start..HEAD" >&2
+  echo >&2
+  info "Build and test, then open a PR. Merge it with \"Rebase and merge\" (or a merge\n    commit) so the reset stays a separate commit; see the README."
+  rm -rf "$SYNC_STATE" "$PATCH_DIR" "$SUBJECTS" "$REUSED"
+}
+
+sync_abort() {
+  load_state
+  if am_in_progress; then git am --abort; fi
+  git reset -q --hard "$start"
+  rm -rf "$SYNC_STATE" "$PATCH_DIR" "$SUBJECTS" "$REUSED"
+  info "Sync aborted; back at $(git log -1 --format='%h %s' "$start")"
+}
+
+cmd_add() {
+  (($# == 3)) || die "usage: dude add <pkg> <url> <rev>"
+  local pkg=$1 remote=$2 rev=$3 new
+  [[ ! -e $(pkg_path "$pkg") ]] || die "packages/$pkg already exists"
+  require_clean_branch
+  new=$(fetch_rev "$remote" "$rev") || die "could not fetch $rev from $remote"
+  reset_tree "$pkg" "$remote" "$rev" "$new"
+  git commit -q -F - <<EOF
+dude: add packages/$pkg from upstream ${new:0:12}
+
+Vendor $remote
+at $rev ($new).
+
+Dude-Package: $pkg
+EOF
+  info "Added packages/$pkg at upstream ${new:0:12}"
+}
+
+# --------------------------------------------------------------- upstream
+
+cmd_upstream() {
+  local clean=false onto="" pkg="" args=()
+  while (($#)); do
+    case $1 in
+      --clean)  clean=true; shift ;;
+      --onto)   onto=${2:?--onto needs a revision}; shift 2 ;;
+      --onto=*) onto=${1#*=}; shift ;;
+      -*)       die "unknown option: $1" ;;
+      *)        if [[ -z $pkg ]]; then pkg=$1; else args+=("$1"); fi; shift ;;
+    esac
+  done
+  require_pkg "$pkg"
+  local wt branch
+  wt="$(git rev-parse --path-format=absolute --git-common-dir)/dude/upstream/$pkg"
+  branch="dude/upstream/$pkg"
+
+  if $clean; then
+    if [[ -e $wt ]]; then git worktree remove --force "$wt"; fi
+    if git show-ref --verify -q "refs/heads/$branch"; then git branch -q -D "$branch"; fi
+    rm -rf "$wt.patches"
+    info "Removed $branch"
+    return
+  fi
+
+  ((${#args[@]})) || die "name the downstream commits to send (see 'dude log $pkg')"
+  if [[ -e $wt ]] || git show-ref --verify -q "refs/heads/$branch"; then
+    die "$branch already exists; push it, then run 'dude upstream --clean $pkg'"
+  fi
+
+  local remote base
+  remote=$(cfg "$pkg" remote)
+  onto=${onto:-$(cfg "$pkg" branch)}
+  base=$(fetch_rev "$remote" "$onto") || die "could not fetch $onto from $remote"
+
+  pkg_spec "$pkg"
+  local commits=() a c
+  for a in "${args[@]}"; do
+    if [[ $a == *..* ]]; then
+      mapfile -t -O "${#commits[@]}" commits < <(git rev-list --reverse --no-merges "$a" "${PKG_SPEC[@]}")
+    else
+      commits+=("$(git rev-parse --verify "$a^{commit}")")
+    fi
+  done
+
+  local dir="$wt.patches" i=1
+  rm -rf "$dir"
+  mkdir -p "$dir"
+  for c in "${commits[@]}"; do
+    if [[ -z $(git diff-tree --no-commit-id --name-only -r "$c" "${PKG_SPEC[@]}") ]]; then
+      warn "$(git log -1 --format='%h %s' "$c") doesn't touch packages/$pkg; skipping it"
+      continue
+    fi
+    git format-patch -q -k --full-index --binary --start-number "$i" -o "$dir" \
+      --relative="$(pkg_path "$pkg")" -1 "$c" "${PKG_SPEC[@]}" >/dev/null
+    i=$((i + 1))
+  done
+  local patches=("$dir"/*.patch)
+  [[ -e ${patches[0]} ]] || die "nothing to send"
+
+  git worktree add -q -b "$branch" "$wt" "$base"
+  info "Applying ${#patches[@]} change(s) on top of upstream $onto (${base:0:12})"
+  if git -C "$wt" -c rerere.enabled=true -c rerere.autoUpdate=true am -k -3 "${patches[@]}"; then
+    cat >&2 <<EOF
+
+Branch $branch is ready in
+  $wt
+
+Push it to a fork and open a PR against $onto:
+  git -C $wt push <fork-url> HEAD:<branch-name>
+Then clean up with:
+  dude upstream --clean $pkg
+EOF
+  else
+    cat >&2 <<EOF
+
+A change did not apply cleanly on top of upstream. Finish it in the worktree:
+  cd $wt
+  # resolve, git add, then: git am --continue   (or git am --skip)
+Then push as above, or give up with:  dude upstream --clean $pkg
+EOF
+    exit 1
+  fi
+}
+
+# --------------------------------------------------------------------- CI
+
+cmd_check() {
+  local base="" err=0 pkg key
+  while (($#)); do
+    case $1 in
+      --base)   base=${2:?--base needs a ref}; shift 2 ;;
+      --base=*) base=${1#*=}; shift ;;
+      *)        die "unknown argument: $1" ;;
+    esac
+  done
+
+  for pkg in $(all_pkgs); do
+    for key in remote branch commit tree; do
+      if [[ -z $(cfg "$pkg" "$key") ]]; then
+        echo "error: $(gitrepo "$pkg") has no '$key'"
+        err=1
+      fi
+    done
+    if ! [[ $(cfg "$pkg" commit) =~ ^[0-9a-f]{40}$ ]]; then
+      echo "error: $(gitrepo "$pkg"): 'commit' is not a full commit hash"
+      err=1
+    fi
+  done
+
+  if [[ -n $base ]]; then
+    local mb
+    mb=$(git merge-base "$base" HEAD) || die "no common history with $base"
+    for pkg in $(all_pkgs); do
+      local old new from missed
+      old=$(git config --blob "$mb:$(gitrepo "$pkg")" subrepo.commit 2>/dev/null || true)
+      new=$(cfg "$pkg" commit)
+      [[ -n $old && $old != "$new" ]] || continue
+      from=$(git log -1 --format='%(trailers:key=Dude-Synced-From,valueonly)' \
+        --grep="^Dude-Package: $pkg\$" "$mb..HEAD" | tr -d '[:space:]')
+      if [[ -z $from ]]; then
+        echo "error: packages/$pkg moved to a new upstream base on this branch without 'dude sync'"
+        err=1
+        continue
+      fi
+      pkg_spec "$pkg"
+      missed=$(git log --no-merges --format='  %h %s' "$from..$base" "${PKG_SPEC[@]}")
+      if [[ -n $missed ]]; then
+        echo "error: these commits touched packages/$pkg on $base after the sync started,"
+        echo "       and merging this branch would wipe them out:"
+        echo "$missed"
+        echo "       Start the sync again from an up-to-date $base: recreate the branch"
+        echo "       from $base and run 'dude sync $pkg'."
+        err=1
+      fi
+    done
+  fi
+
+  ((err == 0)) && echo "dude check: OK"
+  return "$err"
+}
+
+# ------------------------------------------------------------------- main
+
+cmd=${1:-help}
+(($#)) && shift
+case $cmd in
+  status)   cmd_status "$@" ;;
+  log)      cmd_log "$@" ;;
+  diff)     cmd_diff "$@" ;;
+  sync)     cmd_sync "$@" ;;
+  add)      cmd_add "$@" ;;
+  upstream) cmd_upstream "$@" ;;
+  check)    cmd_check "$@" ;;
+  help|-h|--help) usage ;;
+  *)        usage >&2; exit 1 ;;
+esac

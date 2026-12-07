@@ -1,12 +1,10 @@
 ; DO NOT EDIT (unless you know what you are doing)
 ;
-; This subdirectory is a git "subrepo", and this file is maintained by the
-; git-subrepo command. See https://github.com/ingydotnet/git-subrepo#readme
+; This subdirectory is vendored from an upstream repository. This file is
+; maintained by dude; run `dude help` for the workflow.
 ;
 [subrepo]
 	remote = git@github.com:tweag/cardano-api.git
 	branch = 0024a90d94db11818c03a02da412904f12e147f6
 	commit = 0024a90d94db11818c03a02da412904f12e147f6
-	parent = d4d1c1d5a04ac214cd450b10874d374733c2e7c9
-	method = merge
-	cmdver = 0.4.9
+	tree = 0a49531d28fcd3493360480efe2bed7def9dc2db

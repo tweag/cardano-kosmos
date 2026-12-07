@@ -78,17 +78,22 @@ There are two options how the work can be done:
 
 If your work happens in one package, you need to iterate fast, send PRs upstream, fetch from them constantly, etc., then option #1 works better.
 
-Option #2 suits better for a long-term work across multiple packages. If the work happens in multuple packages, glueing components, there is no need to send changes upstream, etc. In this case sending patches upstream will require the usage of `git subrepo` command and external forks `tweag/cardano-node`, `tweag/ouroboros-consensus`, etc. See section below.
+Option #2 suits better for a long-term work across multiple packages. If the work happens in multuple packages, glueing components, there is no need to send changes upstream, etc. In this case sending patches upstream will require the usage of `dude` command and external forks `tweag/cardano-node`, `tweag/ouroboros-consensus`, etc. See section below.
 
 ## How to send patch upstream
 
 If your work has landed into Kosmos, you can push the changes to the upstream fork:
 
 ```
-git subrepo push packages/ouroboros-consensus --branch <branch-name-in-remote>
+dude upstream ouroboros-consensus <commit|range>...
+
+git -C .git/dude/upstream/ouroboros-consensus push git@github.com:tweag/ouroboros-consensus.git HEAD:<branch-name-in-remote>
+# or git@github.com:IntersectMBO/ouroboros-consensus.git if you have permissions
+
+dude upstream --clean ouroboros-consensus
 ```
 
-That will push the changes relevant to `packages/ouroboros-consensus` to the remote repository `tweag/ouroboros-consensus:<branch-name-in-remote>`.
+That will apply the changes relevant to `packages/ouroboros-consensus` on top of the upstream branch and push them to the remote repository `tweag/ouroboros-consensus:<branch-name-in-remote>`.
 
 It's possible to open a PR from `tweag/ouroboros-consensus:<branch-name-in-remote>` to `IntersectMBO/ouroboros-consensus` now.
 
@@ -99,26 +104,39 @@ Kosmos's `main` branch obligations:
 - Provide a working `cardano-node` binary that runs this version of consensus.
 - Provide a working local testnet setup that runs this `cardano-node`.
 
-All of this is achieved with the help of a tool called `git subrepo` and a set of external forks under the `tweag`'s organization.
+All of this is achieved with the help of a tool called `dude` (`scripts/dude`, available as `dude` in `nix develop`) and a set of external forks under the `tweag`'s organization.
 The remote repos are vendored into `packages/*` directory and we always have the source code in our tree.
 This helps us to fix the state of constantly changing tree of cardano repositories. PRs are being merged, commits squashed, etc.
 
-`git subrepo status` will tell the current pins:
+`dude status` will tell the current pins:
 
 ```
-> git subrepo status
-6 subrepos:
-
-Git subrepo 'packages/cardano-api':
-  Remote URL:      git@github.com:tweag/cardano-api.git
-  Tracking Branch: 0024a90d94db11818c03a02da412904f12e147f6
-  Pulled Commit:   0024a90
-  Pull Parent:     c5ed8a3
+> dude status
+cardano-api
+  upstream:     git@github.com:tweag/cardano-api.git
+  base:         0024a90d94db11818c03a02da412904f12e147f6
+  last sync:    44235170ec 2026-10-15 git subrepo pull --branch=0024a90d94db11818c03a02da412904f12e147f6 --force packages/cardano-api
+  carried:      yes
+  new commits:  0
+  total diff:   1 file changed, 1 insertion(+), 1 deletion(-)
 
 ...
 ```
 
+To update a package to a new upstream revision while keeping our changes:
+
+```
+dude sync ouroboros-consensus <rev>
+```
+
+`dude sync` adds two commits:
+1. `dude: reset packages/<pkg> to upstream <rev>`: the package becomes an exact copy of upstream, so this commit shows what changed upstream.
+2. `dude: reapply downstream changes to packages/<pkg>`: our changes made in Kosmos, replayed on top one by one and folded into one commit, so this commit shows the whole downstream delta. Its message lists the original commits.
+
+Changes upstream already has are dropped. On a conflict it stops: resolve it, `git add` the files and run `dude sync --continue` (or `--skip` to drop that change, `--abort` to undo the sync).
+
+Merge such PRs with "Rebase and merge". See `dude help` for the other commands.
+
 As you can notice, there is no tracking branch, such as `peras/kosmos` for example. Why not?
 The current practice is that we rebase a lot to keep up with the current upstream packages.
 This approach does not provide a stable tracking branch yet.
-

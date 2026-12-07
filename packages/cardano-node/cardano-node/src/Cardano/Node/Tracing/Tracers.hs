@@ -456,6 +456,7 @@ mkConsensusTracers configReflection trBase trForward mbTrEKG _trDataPoint trConf
       , Consensus.testnetTracer = mkTracer $ traceWith testnetTrac
       , Consensus.leiosNotifyClientTracer = nullTracer
       , Consensus.leiosVoteStateTracer = nullTracer
+      , Consensus.leiosFetchClientTracer = nullTracer
       }
 
 mkNodeToClientTracers :: forall blk.

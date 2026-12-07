@@ -190,6 +190,12 @@
             name = p.pname;
             path = p;
           }) (with freshPkgs.grafanaPlugins; [prometheus loki frser-sqlite-datasource]));
+        # Runs scripts/dude from the current checkout, so it always matches
+        # the checked-out branch.
+        dude = pkgs.writeShellScriptBin "dude" ''
+          top=$(${pkgs.git}/bin/git rev-parse --show-toplevel) || exit 1
+          exec "$top/scripts/dude" "$@"
+        '';
         extendedShell = shell.dev.overrideAttrs (attrs: {
           GRAFANA_CORE_PLUGINS = grafanaPlugins;
           nativeBuildInputs = (attrs.nativeBuildInputs or []) ++ [
@@ -204,7 +210,7 @@
             pkgs.moreutils
             pkgs.python3
             pkgs.ripgrep
-            pkgs.git-subrepo
+            dude
             freshPkgs.victoriametrics
             freshPkgs.victorialogs
             freshPkgs.vlagent

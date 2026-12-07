@@ -10,6 +10,18 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
+  dude-check:
+    # Vendored packages: catch syncs that would wipe out changes merged into
+    # the base branch after the sync started. See scripts/dude.
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+      - run: scripts/dude check --base origin/${{ github.base_ref }}
+
   check:
     runs-on: ubuntu-26.04
     steps:

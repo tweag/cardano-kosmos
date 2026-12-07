@@ -1,12 +1,10 @@
 ; DO NOT EDIT (unless you know what you are doing)
 ;
-; This subdirectory is a git "subrepo", and this file is maintained by the
-; git-subrepo command. See https://github.com/ingydotnet/git-subrepo#readme
+; This subdirectory is vendored from an upstream repository. This file is
+; maintained by dude; run `dude help` for the workflow.
 ;
 [subrepo]
 	remote = git@github.com:IntersectMBO/ouroboros-consensus.git
 	branch = ae2c76ebbff5f79d59560d6c097501a9be0eb193
 	commit = ae2c76ebbff5f79d59560d6c097501a9be0eb193
-	parent = a6d6cd1d208681c570b4f0ec207e07c132e3c1e9
-	method = merge
-	cmdver = 0.4.9
+	tree = 9d262aaecc1806c6e38545deaa14365a424001d9

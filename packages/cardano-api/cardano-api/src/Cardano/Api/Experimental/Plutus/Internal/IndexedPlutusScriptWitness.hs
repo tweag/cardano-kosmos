@@ -6,6 +6,7 @@
 {-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE RankNTypes #-}
 {-# LANGUAGE StandaloneDeriving #-}
+{-# LANGUAGE TypeOperators #-}
 
 module Cardano.Api.Experimental.Plutus.Internal.IndexedPlutusScriptWitness
   ( -- * Constuct an indexed plutus script witness.
@@ -15,6 +16,7 @@ module Cardano.Api.Experimental.Plutus.Internal.IndexedPlutusScriptWitness
     -- * Witnessable things.
   , Witnessable (..)
   , WitnessableItem (..)
+  , AnyWitnessable (..)
 
     -- * Create the index for a witnessable thing.
   , toPlutusScriptPurpose
@@ -42,9 +44,12 @@ import Cardano.Api.Value.Internal
 
 import Cardano.Ledger.Api qualified as L
 import Cardano.Ledger.Conway.Scripts qualified as L
+import Cardano.Ledger.Dijkstra.Scripts qualified as L
 
 import Data.Function
 import Data.List qualified as List
+import Data.Type.Equality ((:~:) (Refl))
+import Data.Typeable (Typeable, eqT)
 import Data.Word
 import GHC.Exts
 
@@ -98,10 +103,29 @@ data Witnessable (thing :: WitnessableItem) era where
     :: (L.ConwayEraScript era, L.EraPParams era)
     => L.ProposalProcedure era
     -> Witnessable ProposalItem era
+  WitGuard
+    :: L.DijkstraEraScript era
+    => L.Credential L.Guard
+    -> Witnessable GuardItem era
 
 deriving instance Show (Witnessable thing era)
 
 deriving instance Eq (Witnessable thing era)
+
+-- | A 'Witnessable' of any item kind, for lists that mix kinds, such as the
+-- redeemers of a decoded transaction.
+data AnyWitnessable era where
+  AnyWitnessable :: Typeable thing => Witnessable thing era -> AnyWitnessable era
+
+deriving instance Show (AnyWitnessable era)
+
+-- | Equal when both hold the same kind of item and the items are equal.
+instance Eq (AnyWitnessable era) where
+  AnyWitnessable a == AnyWitnessable b = maybe False (\Refl -> a == b) $ sameThing a b
+   where
+    sameThing
+      :: (Typeable t1, Typeable t2) => Witnessable t1 e -> Witnessable t2 e -> Maybe (t1 :~: t2)
+    sameThing _ _ = eqT
 
 -- | We have to enforce the same ordering of witnessable things that exists in the ledger.
 -- If we don't our redeemer pointer map will be incorrect and the transaction will be invalid.
@@ -120,6 +144,9 @@ compareWitnesses a b =
     -- Proposals are also stored in an `OSet` and resolved positionally
     -- (`StrictSeq.findIndexL`), same as `WitTxCert` above.
     (WitProposal{}, WitProposal{}) -> EQ
+    -- Guard indices also follow the guards OSet's insertion order.
+    -- Preserve it through the stable sort, including witnessless entries.
+    (WitGuard{}, WitGuard{}) -> EQ
 
 data WitnessableItem
   = TxInItem
@@ -128,6 +155,7 @@ data WitnessableItem
   | WithdrawalItem
   | VoterItem
   | ProposalItem
+  | GuardItem
 
 -- | To reduce boilerplate, we reuse the `PlutusPurpose` type from `cardano-ledger`.
 -- This type is utilized in constructing the redeemer pointers map, which
@@ -149,6 +177,7 @@ toPlutusScriptPurpose index WitMint{} = L.mkMintingPurpose (L.AsIx index)
 toPlutusScriptPurpose index WitTxCert{} = L.mkCertifyingPurpose (L.AsIx index)
 toPlutusScriptPurpose index WitVote{} = L.mkVotingPurpose (L.AsIx index)
 toPlutusScriptPurpose index WitProposal{} = L.mkProposingPurpose (L.AsIx index)
+toPlutusScriptPurpose index WitGuard{} = L.mkGuardingPurpose (L.AsIx index)
 
 -- | Classify a ledger redeemer pointer ('L.PlutusPurpose' 'L.AsIx') into the
 -- 'PlutusScriptPurpose' category it belongs to and the index within that

@@ -206,17 +206,37 @@
             freshPkgs.envoy-bin
           ];
         });
+        with-buck2 = extendedShell.overrideAttrs (attrs: {
+          nativeBuildInputs = (attrs.nativeBuildInputs or []) ++ [
+            freshPkgs.buck2
+          ];
+
+          shellHook = ''
+            bash ${./scripts/prepare-buck2-env.sh} ${pkgs.zlib.static}
+          '';
+        });
+        devOnlyTools = [
+          "haskell-language-server-exe-haskell-language-server"
+          "hlint-exe-hlint"
+          "ghcid-exe-ghcid"
+          "stylish-haskell"
+          "alejandra"
+          "actionlint"
+          "shellcheck"
+          "herald"
+          "nix-prefetch-git"
+          "git-subrepo"
+          "ripgrep"
+          "envoy-bin"
+        ];
       in
         {
           default = extendedShell;
-          with-buck2 = extendedShell.overrideAttrs (attrs: {
-            nativeBuildInputs = (attrs.nativeBuildInputs or []) ++ [
-              freshPkgs.buck2
-            ];
-
-            shellHook = ''
-              bash ${./scripts/prepare-buck2-env.sh} ${pkgs.zlib.static}
-            '';
+          inherit with-buck2;
+          ci = with-buck2.overrideAttrs (attrs: {
+            nativeBuildInputs =
+              lib.filter (d: !(lib.elem (lib.getName d) devOnlyTools))
+              attrs.nativeBuildInputs;
           });
           profiled = project.profiled.shell;
         };

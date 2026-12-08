@@ -14,6 +14,7 @@ module Ouroboros.Consensus.Mempool.Impl.Common
   ( -- * Internal state
     InternalState (..)
   , ValidatedTxWithDiffs (..)
+  , initInternalState
   , isMempoolSize
 
     -- * Mempool environment
@@ -27,7 +28,6 @@ module Ouroboros.Consensus.Mempool.Impl.Common
 
     -- * Validation
   , RevalidateTxsResult (..)
-  , computeSnapshot
   , revalidateTxsFor
   , revalidateTxsFor'
   , validateNewTransaction
@@ -39,7 +39,7 @@ module Ouroboros.Consensus.Mempool.Impl.Common
 
     -- * Conversions
   , snapshotFromIS
-  , snapshotFromValidTxs
+  , snapshotFromTxSeq
 
     -- * Ticking a ledger state
   , tickLedgerState
@@ -50,9 +50,12 @@ import Control.Monad.Trans.Except (runExcept)
 import Control.Tracer
 import qualified Data.Aeson as Aeson
 import qualified Data.Aeson.Key as AesonKey
+import Data.Array.Byte (ByteArray)
 import Data.Bifunctor (second)
 import qualified Data.Foldable as Foldable
 import qualified Data.List.NonEmpty as NE
+import Data.Map.Strict (Map)
+import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe)
 import qualified Data.Measure as Measure
 import Data.Set (Set)
@@ -68,6 +71,7 @@ import Ouroboros.Consensus.Ledger.Abstract
 import Ouroboros.Consensus.Ledger.Extended (ledgerState)
 import Ouroboros.Consensus.Ledger.SupportsMempool
 import Ouroboros.Consensus.Ledger.Tables.Utils
+import Ouroboros.Consensus.Leios.Types (TxHash)
 import Ouroboros.Consensus.Mempool.API
 import Ouroboros.Consensus.Mempool.Capacity
 import Ouroboros.Consensus.Mempool.TxSeq (TxSeq (..), TxTicket (..))
@@ -78,6 +82,7 @@ import Ouroboros.Consensus.Storage.LedgerDB.Forker
 import Ouroboros.Consensus.Util.Enclose (EnclosingTimed)
 import Ouroboros.Consensus.Util.IOLike hiding (newMVar)
 import Ouroboros.Consensus.Util.NormalForm.StrictMVar
+import Ouroboros.Consensus.Util.TimeBoundedLoop (DoneType, StepCount)
 import Ouroboros.Network.Protocol.LocalStateQuery.Type
 
 {-------------------------------------------------------------------------------
@@ -122,6 +127,11 @@ data InternalState blk = IS
   -- 'MempoolSnapshot' (see 'snapshotHasTx').
   --
   -- This should always be in-sync with the transactions in 'isTxs'.
+  , isLeiosTxs :: !(Map TxHash ByteArray)
+  -- ^ The bytes from 'txLeiosMemoizedHashAndBytes' for txs in the Mempool that
+  -- have them, indexed by their memoized hashes.
+  --
+  -- INVARIANT: always in sync with the transactions in 'isTxs'.
   , isTxKeys :: !(LedgerTables blk KeysMK)
   -- ^ The cached set of keys needed for the transactions
   -- currently in the mempool.
@@ -216,6 +226,7 @@ initInternalState capacityOverride lastTicketNo cfg slot st =
   IS
     { isTxs = TxSeq.Empty
     , isTxIds = Set.empty
+    , isLeiosTxs = Map.empty
     , isTxKeys = emptyLedgerTables
     , isTxValues = emptyLedgerTables
     , isLedgerState = st
@@ -398,6 +409,13 @@ validateNewTransaction cfg wti tx txsz origValues st is =
             , isTxKeys = isTxKeys <> getTransactionKeySets tx
             , isTxValues = ltliftA2 unionValues isTxValues origValues
             , isTxIds = Set.insert (txId tx) isTxIds
+            , -- Use the hash and bytes of the tx the mempool keeps: 'applyTx'
+              -- may have translated the tx that arrived into the ledger's era.
+              isLeiosTxs =
+                maybe
+                  isLeiosTxs
+                  (\(txHash, bytes) -> Map.insert txHash bytes isLeiosTxs)
+                  (txLeiosMemoizedHashAndBytes (txForgetValidated vtx))
             , isLedgerState = prependMempoolDiffs isLedgerState st'
             , isLastTicketNo = nextTicketNo
             }
@@ -406,6 +424,7 @@ validateNewTransaction cfg wti tx txsz origValues st is =
   IS
     { isTxs
     , isTxIds
+    , isLeiosTxs
     , isTxKeys
     , isTxValues
     , isLedgerState
@@ -425,8 +444,9 @@ validateNewTransaction cfg wti tx txsz origValues st is =
 revalidateTxsFor ::
   forall m blk.
   (Monad m, LedgerSupportsMempool blk, HasTxId (GenTx blk)) =>
-  -- | The forker to read the transactions' inputs from.
-  ReadOnlyForker m LedgerState blk ->
+  -- | Read the values for the given keys at the base ledger state (e.g.
+  -- 'roforkerReadTables' of a forker at that state).
+  ReadLedgerTables m blk ->
   MempoolCapacityBytesOverride ->
   LedgerConfig blk ->
   SlotNo ->
@@ -438,11 +458,11 @@ revalidateTxsFor ::
   Word64 ->
   [TxTicket (MempoolMeasure blk) (ValidatedTxWithDiffs blk)] ->
   m (RevalidateTxsResult blk)
-revalidateTxsFor frk capacityOverride cfg slot st lastTicketNo removalGen txTickets =
+revalidateTxsFor readTables capacityOverride cfg slot st lastTicketNo removalGen txTickets =
   -- A from-scratch revalidation is just 'revalidateTxsFor'' onto an empty candidate
   -- at this base: no prior txs, ledger = @st@. Sharing the one implementation
   -- keeps the two byte-identical by construction.
-  revalidateTxsFor' frk capacityOverride cfg slot emptyResult lastTicketNo txTickets
+  revalidateTxsFor' readTables capacityOverride cfg slot emptyResult lastTicketNo txTickets
  where
   -- Seed the empty candidate with the real 'lastTicketNo' (not zero): each
   -- reapplied tx keeps its own 'TicketNo' (carried in its 'TxTicket'), and
@@ -460,16 +480,17 @@ revalidateTxsFor frk capacityOverride cfg slot st lastTicketNo removalGen txTick
 -- candidate.
 --
 -- @deltaTxTickets@ are the txs added since the candidate was revalidated, in
--- ascending ticket order. Their inputs are read from @frk@ here rather than by
--- the caller — the keys to read are derived from the txs anyway. Seeding the
--- delta from the candidate's post-reapply ledger ('isLedgerState') lets a sync
--- shrink its work off the lock and hold the lock only for a small final delta
--- ('implSyncWithLedger').
+-- ascending ticket order. Their inputs are read via @readTables@ here rather
+-- than by the caller — the keys to read are derived from the txs anyway.
+-- Seeding the delta from the candidate's post-reapply ledger ('isLedgerState')
+-- lets a sync shrink its work off the lock and hold the lock only for a small
+-- final delta ('implSyncWithLedger').
 revalidateTxsFor' ::
   forall m blk.
   (Monad m, LedgerSupportsMempool blk, HasTxId (GenTx blk)) =>
-  -- | The forker to read the delta txs' inputs from.
-  ReadOnlyForker m LedgerState blk ->
+  -- | Read the values for the given keys at the base ledger state (e.g.
+  -- 'roforkerReadTables' of a forker at that state).
+  ReadLedgerTables m blk ->
   MempoolCapacityBytesOverride ->
   LedgerConfig blk ->
   SlotNo ->
@@ -484,10 +505,10 @@ revalidateTxsFor' ::
   -- | The delta txs, in ascending 'TicketNo' order.
   [TxTicket (MempoolMeasure blk) (ValidatedTxWithDiffs blk)] ->
   m (RevalidateTxsResult blk)
-revalidateTxsFor' frk capacityOverride cfg slot (RevalidateTxsResult cand removedSoFar) lastTicketNo deltaTxTickets = do
+revalidateTxsFor' readTables capacityOverride cfg slot (RevalidateTxsResult cand removedSoFar) lastTicketNo deltaTxTickets = do
   let deltaTxs = map wrap deltaTxTickets
       deltaKeys = Foldable.foldMap' (getTransactionKeySets . txForgetValidated . fst3) deltaTxs
-  deltaValues <- roforkerReadTables frk deltaKeys
+  deltaValues <- readTables deltaKeys
   let
     -- Seed the delta reapplication from @cand@'s post-reapply ledger state, so
     -- a delta tx spending one of @cand@'s outputs sees it. This is exactly the
@@ -505,6 +526,15 @@ revalidateTxsFor' frk capacityOverride cfg slot (RevalidateTxsResult cand remove
       cand
         { isTxs = Foldable.foldl' (:>) (isTxs cand) (map unwrap validDelta)
         , isTxIds = isTxIds cand <> Set.fromList (map (txId . txForgetValidated . fst3) validDelta)
+        , -- Revalidation may have translated a tx into the ledger's era, so
+          -- use its resulting hash and bytes rather than carrying them in its ticket.
+          isLeiosTxs =
+            isLeiosTxs cand
+              <> Map.fromList
+                [ hashAndBytes
+                | (tx, _, _) <- validDelta
+                , Just hashAndBytes <- [txLeiosMemoizedHashAndBytes (txForgetValidated tx)]
+                ]
         , isTxKeys = isTxKeys cand <> survivorKeys
         , isTxValues =
             ltliftA2 unionValues (isTxValues cand) (ltliftA2 restrictValuesMK deltaValues survivorKeys)
@@ -529,35 +559,6 @@ data RevalidateTxsResult blk
   -- ^ The previously valid transactions that were now invalid
   }
 
--- | Compute snapshot is largely the same as revalidate the transactions
--- but we ignore the diffs.
-computeSnapshot ::
-  forall blk.
-  (LedgerSupportsMempool blk, HasTxId (GenTx blk)) =>
-  LedgerConfig blk ->
-  SlotNo ->
-  -- | The ticked ledger state againt which txs will be revalidated
-  TickedLedgerState blk DiffMK ->
-  -- | The tables with all the inputs for the transactions
-  LedgerTables blk ValuesMK ->
-  [TxTicket (MempoolMeasure blk) (Validated (GenTx blk))] ->
-  MempoolSnapshot blk
-computeSnapshot cfg slot st values txTickets =
-  let inputTxs = map wrap txTickets
-      inputKeys = Foldable.foldMap' (getTransactionKeySets . txForgetValidated . fst3) inputTxs
-   in snapshotFromValidTxs
-        ( map unwrap $
-            validatedTxs $
-              reapplyTxs @blk @Discard cfg slot inputTxs $
-                applyMempoolDiffs values inputKeys st
-        )
-        (castPoint $ getTip st)
-        slot
- where
-  fst3 (x, _, _) = x
-  wrap = (\(TxTicket tx tk tz) -> (tx, (), (tk, tz)))
-  unwrap = (\(tx, (), (tk, tz)) -> (TxTicket tx tk tz))
-
 {-------------------------------------------------------------------------------
   Conversions
 -------------------------------------------------------------------------------}
@@ -574,55 +575,26 @@ snapshotFromIS ::
   MempoolSnapshot blk
 snapshotFromIS is =
   snapshotFromTxSeq
-    validatedTx
     (isTxs is)
     (isTxIds is)
     (isTip is)
     (isSlotNo is)
 
--- | Create a Mempool Snapshot from a list of validated transactions.
---
--- Unlike 'snapshotFromIS' this has to build the transaction sequence and the
--- set of transaction ids, so it is @O(n)@ in the number of transactions and
--- computes the txid of every one of them. Only use it when there is no internal
--- state to take those from, for example after revalidating transactions in
--- 'computeSnapshot'.
-snapshotFromValidTxs ::
-  forall blk.
-  (LedgerSupportsMempool blk, HasTxId (GenTx blk)) =>
-  [TxTicket (MempoolMeasure blk) (Validated (GenTx blk))] ->
-  Point blk ->
-  SlotNo ->
-  MempoolSnapshot blk
-snapshotFromValidTxs validTxs =
-  let (txs, txIds) =
-        Foldable.foldl'
-          ( \(accTxs, accTxIds) tx ->
-              ( accTxs TxSeq.:> tx
-              , Set.insert (txId (txForgetValidated (txTicketTx tx))) accTxIds
-              )
-          )
-          (TxSeq.Empty, Set.empty)
-          validTxs
-   in snapshotFromTxSeq id txs txIds
-
 -- | Create a Mempool Snapshot from an already built transaction sequence and
 -- the ids of the transactions in it.
 --
--- The sequence is generic in its element so that callers holding something
--- richer than a validated transaction (like the internal state, which keeps
--- the diffs alongside) can pass their sequence as it is instead of rebuilding
--- it; @prj@ projects the validated transaction out of an element.
+-- The id set is taken as an argument (rather than rebuilt from the sequence)
+-- so that callers that maintain it incrementally.
 snapshotFromTxSeq ::
-  forall blk tx.
+  forall blk.
   (LedgerSupportsMempool blk, HasTxId (GenTx blk)) =>
-  (tx -> Validated (GenTx blk)) ->
-  TxSeq (MempoolMeasure blk) tx ->
+  TxSeq (MempoolMeasure blk) (ValidatedTxWithDiffs blk) ->
+  -- | The ids of the transactions in the sequence (see 'isTxIds').
   Set (GenTxId blk) ->
   Point blk ->
   SlotNo ->
   MempoolSnapshot blk
-snapshotFromTxSeq prj txs txIds tipPoint slot =
+snapshotFromTxSeq txs txIds tipPoint slot =
   MempoolSnapshot
     { snapshotTxs = implSnapshotGetTxs
     , snapshotTxsAfter = implSnapshotGetTxsAfter
@@ -643,7 +615,7 @@ snapshotFromTxSeq prj txs txIds tipPoint slot =
     TicketNo ->
     [(Validated (GenTx blk), TicketNo, TxMeasure blk)]
   implSnapshotGetTxsAfter =
-    (\x -> [(prj a, b, mmTxMeasure c) | (a, b, c) <- x])
+    (\x -> [(validatedTx a, b, mmTxMeasure c) | (a, b, c) <- x])
       . TxSeq.toTuples
       . snd
       . TxSeq.splitAfterTicketNo txs
@@ -668,12 +640,12 @@ snapshotFromTxSeq prj txs txIds tipPoint slot =
         txs
         blockLimit
     (inEb, _) = TxSeq.splitAfterTxSizeOn mmTxEbMeasure afterBlock ebLimit
-    txSeqToList = map (prj . TxSeq.txTicketTx) . TxSeq.toList
+    txSeqToList = map (validatedTx . TxSeq.txTicketTx) . TxSeq.toList
 
   implSnapshotGetTx ::
     TicketNo ->
     Maybe (Validated (GenTx blk))
-  implSnapshotGetTx = fmap prj . (txs `TxSeq.lookupByTicketNo`)
+  implSnapshotGetTx = fmap validatedTx . (txs `TxSeq.lookupByTicketNo`)
 
   implSnapshotHasTx ::
     GenTxId blk ->
@@ -744,6 +716,24 @@ data TraceEventMempool blk
   | -- | A sync is not needed, as the point at the tip of the LedgerDB and the
     -- point at the mempool are the same.
     TraceMempoolSyncNotNeeded (Point blk)
+  | -- | Emitted after computing a mempool snapshot for forging
+    -- ('Ouroboros.Consensus.Mempool.Query.implGetSnapshotFor').
+    TraceGetSnapshotFor
+      -- | The time limit for reapplying the mempool's transactions against
+      -- the requested ledger state, in seconds ('DiffTime').
+      DiffTime
+      -- | The slot the snapshot is for.
+      SlotNo
+      -- | Hash of the ledger state the snapshot is taken at.
+      (ChainHash blk)
+      -- | How long computing the snapshot took, in seconds ('DiffTime').
+      DiffTime
+      -- | 'Nothing' when the cached mempool state was reused; otherwise the
+      -- number of reapplication steps performed and whether reapplication
+      -- processed every transaction ('EndReached') or hit the time limit
+      -- ('TimeoutReached') — in the latter case the snapshot holds only a
+      -- prefix of the mempool's transactions.
+      (Maybe (StepCount, DoneType))
   | -- | We will try to add a transaction.
     TraceMempoolAttemptingAdd (GenTx blk)
   | -- | When performing a re-sync we will read the LedgerDB tip twice. This

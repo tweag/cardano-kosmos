@@ -47,7 +47,7 @@ module Ouroboros.Consensus.Storage.ChainDB.Impl.Background
   ) where
 
 import Control.Exception (assert)
-import Control.Monad (forM_, forever, join, void)
+import Control.Monad (forM_, forever, join, void, when)
 import Control.Monad.Trans.Class (lift)
 import Control.RAWLock
 import Control.ResourceRegistry
@@ -67,6 +67,7 @@ import Ouroboros.Consensus.Config (configBlock)
 import Ouroboros.Consensus.HardFork.Abstract
 import Ouroboros.Consensus.Ledger.Inspect
 import Ouroboros.Consensus.Ledger.SupportsProtocol
+import Ouroboros.Consensus.Leios.Acquisitions (LeiosAcquisition (..))
 import Ouroboros.Consensus.Leios.Protocol (LeiosAnnouncement (..), LeiosProtocol (..))
 import Ouroboros.Consensus.Leios.Types (LeiosPoint (..))
 import Ouroboros.Consensus.Storage.ChainDB.API
@@ -77,12 +78,19 @@ import Ouroboros.Consensus.Storage.ChainDB.API
 import Ouroboros.Consensus.Storage.ChainDB.Impl.ChainSel
   ( chainSelSync
   )
+import Ouroboros.Consensus.Storage.ChainDB.Impl.Leios
+  ( insertAcquiredEb
+  , isAcquiredEb
+  , pruneAcquiredEbs
+  , pruneLeiosValidClaims
+  )
 import qualified Ouroboros.Consensus.Storage.ChainDB.Impl.Query as Query
 import Ouroboros.Consensus.Storage.ChainDB.Impl.Types
 import qualified Ouroboros.Consensus.Storage.ImmutableDB as ImmutableDB
 import qualified Ouroboros.Consensus.Storage.LedgerDB as LedgerDB
 import qualified Ouroboros.Consensus.Storage.LedgerDB.Snapshots as LedgerDB
 import Ouroboros.Consensus.Storage.LeiosDB.API (LeiosDbHandle (..))
+import qualified Ouroboros.Consensus.Storage.LeiosDB.API as LeiosDB
 import qualified Ouroboros.Consensus.Storage.PerasCertDB.API as PerasCertDB
 import qualified Ouroboros.Consensus.Storage.PerasVoteDB.API as PerasVoteDB
 import qualified Ouroboros.Consensus.Storage.VolatileDB as VolatileDB
@@ -103,14 +111,18 @@ launchBgTasks ::
   ( IOLike m
   , IsPerasCert (PerasCert blk) blk
   , LedgerSupportsProtocol blk
-  , LeiosProtocol (BlockProtocol blk)
   , BlockSupportsDiffusionPipelining blk
+  , BlockSupportsLeios blk
+  , ConvertRawHash blk
   , InspectLedger blk
   , HasHardForkHistory blk
   ) =>
   ChainDbEnv m blk ->
+  -- | The next Leios acquisition, subscribed to before seeding
+  -- 'cdbAcquiredEbs', so that none is missed in between.
+  STM m LeiosAcquisition ->
   m ()
-launchBgTasks cdb@CDB{..} = do
+launchBgTasks cdb@CDB{..} nextLeiosAcquisition = do
   !addBlockThread <-
     launch "ChainDB.addBlockRunner" $
       addBlockRunner cdbChainSelFuse cdb
@@ -135,6 +147,10 @@ launchBgTasks cdb@CDB{..} = do
     launch "ChainDB.snapshotRunner" $
       snapshotRunner cdb
 
+  !acquiredEbsThread <-
+    launch "ChainDB.acquiredEbsRunner" $
+      acquiredEbsRunner cdb nextLeiosAcquisition
+
   atomically $
     writeTVar cdbKillBgThreads $
       sequence_
@@ -143,10 +159,41 @@ launchBgTasks cdb@CDB{..} = do
         , gcThread
         , copyToImmutableDBThread
         , snapshotThread
+        , acquiredEbsThread
         ]
  where
   launch :: String -> m Void -> m (m ())
   launch = fmap cancelThread .: forkLinkedThread cdbRegistry
+
+-- | Grow 'cdbAcquiredEbs' from the node's Leios acquisitions, and enqueue a
+-- reprocess of the blocks parked on each endorser block once its closure is
+-- acquired.
+--
+-- An acquisition may name a point whose writes the LeiosDB dropped (see
+-- 'LeiosAcquisition'). This records 'AcquiredEbTxs' only for a point no older
+-- than the slot 'cdbAcquiredEbs' was last pruned to, and that set is pruned to
+-- the LeiosDB's promoted slot right after each promotion, so ChainSel sees
+-- such a point at most until then. Nor could it act on one: a block
+-- certifying that point would fork off below the immutable tip.
+--
+-- REVIEW: Would the fetch logic rather keep a fingerprinted set of the points
+-- it acquired closures at? ChainSel could read that set directly, and this
+-- runner would only reprocess what is new since the last fingerprint.
+acquiredEbsRunner ::
+  IOLike m => ChainDbEnv m blk -> STM m LeiosAcquisition -> m Void
+acquiredEbsRunner CDB{..} nextLeiosAcquisition =
+  forever $
+    atomically nextLeiosAcquisition >>= \case
+      AcquiredEb{} -> pure ()
+      AcquiredEbTxs point -> do
+        recorded <- atomically $ do
+          acquired' <- insertAcquiredEb point <$> readTVar cdbAcquiredEbs
+          writeTVar cdbAcquiredEbs acquired'
+          -- Not if the point is older than what has been pruned.
+          pure $ isAcquiredEb point acquired'
+        -- The set has already grown, so ChainSel sees the closure even while
+        -- this enqueue blocks on a full queue.
+        when recorded $ addReprocessLeiosEb cdbChainSelQueue (pointEbHash point)
 
 {-------------------------------------------------------------------------------
   Copying blocks from the VolatileDB to the ImmutableDB
@@ -165,15 +212,16 @@ launchBgTasks cdb@CDB{..} = do
 -- The 'SlotNo' of the tip of the ImmutableDB after copying the blocks is
 -- returned. This can be used for a garbage collection on the VolatileDB.
 --
--- Before copying any of the blocks, this pins in the LeiosDB the endorser
--- blocks they certify, so that the LeiosDB's garbage collection never evicts
--- them. A crash in between leaves only the pins, and copying the same blocks
--- again after the restart pins the same endorser blocks.
+-- Before copying any of the blocks, this copies the endorser blocks they
+-- certify into the LeiosDB's immutable partition, so every block in the
+-- ImmutableDB has its certified endorser block there, and advances the
+-- LeiosDB's promoted slot to the slot of the newest block. A crash in between
+-- leaves only the endorser blocks, and copying the same blocks again after the
+-- restart copies the same endorser blocks.
 copyToImmutableDB ::
   forall m blk.
   ( IOLike m
   , BlockSupportsProtocol blk
-  , LeiosProtocol (BlockProtocol blk)
   , HasCallStack
   ) =>
   ChainDbEnv m blk ->
@@ -194,7 +242,8 @@ copyToImmutableDB cdb@CDB{..} = withWriteAccess cdbImmutableDBLock $ \() -> do
     -- copy.
     then trace NoBlocksToCopyToImmutableDB
     else do
-      leiosDbPromoteToImmutable cdbLeiosDb =<< certifiedEbs toCopy
+      leiosDbPromoteToImmutable cdbLeiosDb (realPointSlot (headerRealPoint (last toCopy)))
+        =<< certifiedEbs toCopy
       forM_ (map headerPoint toCopy) $ \pt -> do
         let hash = case pointHash pt of
               BlockHash h -> h
@@ -302,7 +351,6 @@ copyToImmutableDBRunner ::
   forall m blk.
   ( IOLike m
   , LedgerSupportsProtocol blk
-  , LeiosProtocol (BlockProtocol blk)
   ) =>
   ChainDbEnv m blk ->
   LedgerDbTasksTrigger m ->
@@ -330,7 +378,10 @@ copyToImmutableDBRunner cdb@CDB{..} ledgerDbTasksTrigger gcSchedule = do
 
   scheduleGC' :: WithOrigin SlotNo -> m ()
   scheduleGC' Origin = return ()
-  scheduleGC' (NotOrigin slotNo) =
+  scheduleGC' (NotOrigin slotNo) = do
+    atomically $ do
+      modifyTVar cdbAcquiredEbs (pruneAcquiredEbs slotNo)
+      modifyTVar cdbLeiosValidClaims (pruneLeiosValidClaims slotNo)
     scheduleGC
       (contramap TraceGCEvent cdbTracer)
       slotNo
@@ -401,23 +452,31 @@ ledgerDbTaskWatcher CDB{cdbLedgerDB} (LedgerDbTasksTrigger varSt) =
 -- the thread that decided the snapshot must be taken is what allows that
 -- thread to carry on in the meantime, in particular to garbage-collect the
 -- LedgerDB states the snapshots no longer need.
+--
+-- The delay is skipped when 'cdbDelaySnapshots' says so. The ledger state a
+-- request pins stays alive for the whole delay, and while syncing the current
+-- ledger state moves so far from it within that time that the two share little
+-- memory.
 snapshotRunner ::
   forall m blk.
   ( IOLike m
   , BlockSupportsProtocol blk
-  , LeiosProtocol (BlockProtocol blk)
   , HasCallStack
   ) =>
   ChainDbEnv m blk ->
   m Void
-snapshotRunner cdb@CDB{cdbTracer, cdbLedgerDB} =
+snapshotRunner cdb@CDB{cdbTracer, cdbLedgerDB, cdbDelaySnapshots} =
   forever $ LedgerDB.withSnapshotRequest queue $ \req -> do
     -- The LedgerDB assumes that all snapshots correspond to immutable blocks,
     -- so copy the immutable blocks from the VolatileDB to the ImmutableDB
     -- first.
     void $ copyToImmutableDB cdb
 
-    delayBeforeSnapshotting <- mkRandomSnapshotDelay cdb delayRange
+    delaySnapshots <- cdbDelaySnapshots
+    delayBeforeSnapshotting <-
+      if delaySnapshots
+        then mkRandomSnapshotDelay cdb delayRange
+        else pure 0
     traceWith (TraceLedgerDBEvent . LedgerDB.LedgerDBSnapshotEvent >$< cdbTracer) $
       LedgerDB.SnapshotRequestDelayed
         (LedgerDB.snapshotRequestedAt req)
@@ -474,8 +533,8 @@ mkRandomSnapshotDelay CDB{cdbSnapshotDelayRNG} sdr =
 
 -- | Trigger a garbage collection for blocks older than the given 'SlotNo' on
 -- the VolatileDB, and for the endorser blocks in the LeiosDB all of whose
--- announcements are older than it. 'copyToImmutableDB' has already pinned the
--- certified ones, which the LeiosDB keeps.
+-- announcements are older than it. 'copyToImmutableDB' has already copied the
+-- certified ones into the LeiosDB's immutable partition.
 --
 -- This is thread-safe as the VolatileDB locks itself while performing a GC.
 --
@@ -489,7 +548,7 @@ mkRandomSnapshotDelay CDB{cdbSnapshotDelayRNG} sdr =
 garbageCollectBlocks :: forall m blk. IOLike m => ChainDbEnv m blk -> SlotNo -> m ()
 garbageCollectBlocks CDB{..} slotNo = do
   VolatileDB.garbageCollect cdbVolatileDB slotNo
-  leiosDbGarbageCollect cdbLeiosDb slotNo
+  LeiosDB.garbageCollect cdbLeiosDb
   atomically $ do
     modifyTVar cdbInvalid $ fmap $ Map.filter ((>= slotNo) . invalidBlockSlotNo)
   traceWith cdbTracer $ TraceGCEvent $ PerformedGC slotNo
@@ -709,6 +768,8 @@ addBlockRunner ::
   , IsPerasCert (PerasCert blk) blk
   , LedgerSupportsProtocol blk
   , BlockSupportsDiffusionPipelining blk
+  , BlockSupportsLeios blk
+  , ConvertRawHash blk
   , InspectLedger blk
   , HasHardForkHistory blk
   , HasCallStack
@@ -728,6 +789,11 @@ addBlockRunner fuse cdb@CDB{..} = forever $ do
           case message of
             ChainSelReprocessLoEBlocks varProcessed ->
               void $ tryPutTMVar varProcessed ()
+            -- No promise to fulfil. The parked blocks are not lost: the ChainDB
+            -- is closing, and initial chain selection reconsiders them when it
+            -- reopens.
+            ChainSelReprocessLeiosEb{} ->
+              pure ()
             ChainSelAddBlock BlockToAdd{varBlockWrittenToDisk, varBlockProcessed} -> do
               _ <-
                 tryPutTMVar
@@ -746,6 +812,8 @@ addBlockRunner fuse cdb@CDB{..} = forever $ do
           lift $ case message of
             ChainSelReprocessLoEBlocks _ ->
               trace PoppedReprocessLoEBlocksFromQueue
+            ChainSelReprocessLeiosEb{} ->
+              pure ()
             ChainSelAddBlock BlockToAdd{blockToAdd} ->
               trace $ PoppedBlockFromQueue $ blockRealPoint blockToAdd
             ChainSelAddPerasCert cert _varProcessed ->

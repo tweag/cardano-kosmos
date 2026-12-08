@@ -32,6 +32,7 @@ module Ouroboros.Consensus.Storage.ChainDB.Impl
   , Args.RelativeMountPoint (..)
   , ImmutableDB.ImmutableDbSerialiseConstraints
   , LedgerDB.LedgerDbSerialiseConstraints
+  , PerasCertDB.PerasCertDbSerialiseConstraints
   , VolatileDB.VolatileDbSerialiseConstraints
 
     -- * Internals for testing purposes
@@ -39,7 +40,7 @@ module Ouroboros.Consensus.Storage.ChainDB.Impl
   , openDBInternal
   ) where
 
-import Control.Monad (void, when)
+import Control.Monad (unless, void, when)
 import Control.Monad.Trans.Class (lift)
 import qualified Control.RAWLock as RAW
 import Control.ResourceRegistry
@@ -47,21 +48,22 @@ import Control.ResourceRegistry
   , runWithTempRegistry
   )
 import Control.Tracer
+import Data.Foldable (for_)
 import Data.Functor ((<&>))
 import qualified Data.Map.Strict as Map
 import Data.Maybe.Strict (StrictMaybe (..))
 import Data.SOP (All, Top)
+import qualified Data.Set as Set
 import GHC.Stack (HasCallStack)
 import NoThunks.Class
 import Ouroboros.Consensus.Block
 import Ouroboros.Consensus.BlockchainTime.API (CurrentSlot (..))
 import Ouroboros.Consensus.Config
 import Ouroboros.Consensus.HardFork.Abstract (HasHardForkHistory (..))
-import Ouroboros.Consensus.HeaderValidation (mkHeaderWithTime)
-import Ouroboros.Consensus.Ledger.Extended (ledgerState, tickAndResolveRoundNo)
+import Ouroboros.Consensus.HeaderValidation (HeaderWithTime (..))
+import Ouroboros.Consensus.Ledger.Extended (tickAndResolveRoundNo)
 import Ouroboros.Consensus.Ledger.Inspect
 import Ouroboros.Consensus.Ledger.SupportsProtocol
-import Ouroboros.Consensus.Leios.Protocol (LeiosProtocol)
 import Ouroboros.Consensus.Peras.Context
   ( PerasEpochContextResolverHandle (..)
   , StateSupportsPerasEpochContext
@@ -82,11 +84,22 @@ import qualified Ouroboros.Consensus.Storage.ChainDB.Impl.Background as Backgrou
 import qualified Ouroboros.Consensus.Storage.ChainDB.Impl.ChainSel as ChainSel
 import qualified Ouroboros.Consensus.Storage.ChainDB.Impl.Follower as Follower
 import qualified Ouroboros.Consensus.Storage.ChainDB.Impl.Iterator as Iterator
+import Ouroboros.Consensus.Storage.ChainDB.Impl.Leios
+  ( certifiesPromotedEb
+  , emptyLeiosValidClaims
+  , mkAcquiredEbs
+  )
 import qualified Ouroboros.Consensus.Storage.ChainDB.Impl.Query as Query
 import Ouroboros.Consensus.Storage.ChainDB.Impl.Types
 import qualified Ouroboros.Consensus.Storage.ImmutableDB as ImmutableDB
 import qualified Ouroboros.Consensus.Storage.ImmutableDB.Stream as ImmutableDB
 import qualified Ouroboros.Consensus.Storage.LedgerDB as LedgerDB
+import Ouroboros.Consensus.Storage.LeiosDB.API
+  ( LeiosDbHandle (leiosDbTruncateImmutable)
+  , LeiosDbReader (..)
+  , allocateReader
+  , withReader
+  )
 import qualified Ouroboros.Consensus.Storage.PerasCertDB as PerasCertDB
 import qualified Ouroboros.Consensus.Storage.PerasVoteDB as PerasVoteDB
 import qualified Ouroboros.Consensus.Storage.VolatileDB as VolatileDB
@@ -112,9 +125,9 @@ withDB ::
   ( IOLike m
   , All Top (HardForkIndices blk)
   , LedgerSupportsProtocol blk
-  , LeiosProtocol (BlockProtocol blk)
   , StateSupportsPerasEpochContext blk
   , BlockSupportsDiffusionPipelining blk
+  , BlockSupportsLeios blk
   , BlockSupportsPeras blk
   , InspectLedger blk
   , ConvertRawHash blk
@@ -130,9 +143,9 @@ openDB ::
   ( IOLike m
   , All Top (HardForkIndices blk)
   , LedgerSupportsProtocol blk
-  , LeiosProtocol (BlockProtocol blk)
   , StateSupportsPerasEpochContext blk
   , BlockSupportsDiffusionPipelining blk
+  , BlockSupportsLeios blk
   , BlockSupportsPeras blk
   , InspectLedger blk
   , ConvertRawHash blk
@@ -147,9 +160,9 @@ openDBInternal ::
   ( IOLike m
   , All Top (HardForkIndices blk)
   , LedgerSupportsProtocol blk
-  , LeiosProtocol (BlockProtocol blk)
   , StateSupportsPerasEpochContext blk
   , BlockSupportsDiffusionPipelining blk
+  , BlockSupportsLeios blk
   , BlockSupportsPeras blk
   , InspectLedger blk
   , ConvertRawHash blk
@@ -169,7 +182,13 @@ openDBInternal args launchBgTasks = runWithTempRegistry $ do
     ) <- lift $ do
     traceWith tracer $ TraceOpenEvent StartedOpeningDB
     traceWith tracer $ TraceOpenEvent StartedOpeningImmutableDB
-    immutableDB <- ImmutableDB.openDB argsImmutableDb
+    immutableDB <-
+      withReader leiosDb $ \reader ->
+        ImmutableDB.openDB
+          argsImmutableDb
+            { ImmutableDB.immCheckExternalCompleteness =
+                certifiesPromotedEb (configBlock (Args.cdbsTopLevelConfig cdbSpecificArgs)) reader
+            }
     immutableDbTip <- atomically $ ImmutableDB.getTip immutableDB
     let immutableDbTipPoint = ImmutableDB.tipToPoint immutableDbTip
         immutableDbTipChunk =
@@ -177,11 +196,20 @@ openDBInternal args launchBgTasks = runWithTempRegistry $ do
     traceWith tracer $
       TraceOpenEvent $
         OpenedImmutableDB immutableDbTipPoint immutableDbTipChunk
+    -- Before anything reads the LeiosDB, as its reads dispatch by the slot.
+    leiosDbTruncateImmutable leiosDb (fromWithOrigin 0 (pointSlot immutableDbTipPoint))
 
     traceWith tracer $ TraceOpenEvent StartedOpeningVolatileDB
     volatileDB <- VolatileDB.openDB argsVolatileDb
     maxSlot <- atomically $ VolatileDB.getMaxSlotNo volatileDB
     traceWith tracer $ TraceOpenEvent (OpenedVolatileDB maxSlot)
+    -- Establish the invariant on 'cdbVolatileDB'.
+    for_ immutableDbTip $ \tip -> do
+      let tipPoint = ImmutableDB.tipToRealPoint tip
+      isMember <- atomically $ VolatileDB.getIsMember volatileDB
+      unless (isMember (realPointHash tipPoint)) $
+        VolatileDB.putBlock volatileDB
+          =<< ImmutableDB.getKnownBlockComponent immutableDB API.GetBlock tipPoint
     traceWith tracer $ TraceOpenEvent StartedOpeningLgrDB
     (ledgerDbGetVolatileSuffix, setGetCurrentChainForLedgerDB) <- mkLedgerDbGetVolatileSuffix
     pure
@@ -191,6 +219,10 @@ openDBInternal args launchBgTasks = runWithTempRegistry $ do
       , ledgerDbGetVolatileSuffix
       , setGetCurrentChainForLedgerDB
       )
+
+  -- The one reader for the endorser blocks the chain certifies. Replay and then
+  -- chain selection use it, never two threads at once.
+  ebReader <- lift $ allocateReader (Args.cdbsRegistry cdbSpecificArgs) leiosDb
 
   -- Note this is the only step that actually cares about the temporary registry
   -- while initializing the ChainDB. It opens the handle to the backend and we
@@ -207,6 +239,7 @@ openDBInternal args launchBgTasks = runWithTempRegistry $ do
           NotOrigin tip -> ImmutableDB.tipIsEBB tip
       )
       (Query.getAnyKnownBlock immutableDB volatileDB)
+      (Query.getKnownEndorserBlock (Proxy @blk) ebReader)
       ledgerDbGetVolatileSuffix
 
   lift $ do
@@ -234,7 +267,18 @@ openDBInternal args launchBgTasks = runWithTempRegistry $ do
     traceWith initChainSelTracer StartedInitChainSelection
     initialLoE <- Args.cdbsLoE cdbSpecificArgs
     initialWeights <- atomically $ PerasCertDB.getWeightSnapshot perasCertDB
-    chain <-
+    -- Subscribe before seeding, so that no closure acquired in between is
+    -- missed. The seed is every closure the LeiosDB holds that a block the
+    -- initial chain selection could select may certify.
+    nextLeiosAcquisition <- Args.cdbsSubscribeLeiosAcquisitions cdbSpecificArgs
+    initialAcquiredEbs <-
+      withReader leiosDb $ \reader ->
+        scanCompleteEbClosuresNotOlderThanSlot
+          reader
+          (fromWithOrigin (SlotNo 0) (pointSlot (ImmutableDB.tipToPoint immutableDbTip)))
+    varAcquiredEbs <- newTVarIO (mkAcquiredEbs initialAcquiredEbs)
+    varLeiosValidClaims <- newTVarIO emptyLeiosValidClaims
+    chainWithTime <-
       ChainSel.initialChainSelection
         immutableDB
         volatileDB
@@ -242,22 +286,19 @@ openDBInternal args launchBgTasks = runWithTempRegistry $ do
         initChainSelTracer
         (Args.cdbsTopLevelConfig cdbSpecificArgs)
         varInvalid
+        (readTVar varAcquiredEbs)
         (void initialLoE)
         (forgetFingerprint initialWeights)
     traceWith initChainSelTracer InitialChainSelected
 
-    curLedger <- atomically $ LedgerDB.getVolatileTip lgrDB
-    let lcfg = configLedger (Args.cdbsTopLevelConfig cdbSpecificArgs)
+    let chain = AF.mapAnchoredFragment hwtHeader chainWithTime
 
-        -- the volatile tip ledger state can translate the slots of the volatile
-        -- headers
-        chainWithTime =
-          AF.mapAnchoredFragment
-            ( mkHeaderWithTime
-                lcfg
-                (ledgerState curLedger)
-            )
-            chain
+    -- Keep the anchor too: it is the immutable tip, which the VolatileDB may
+    -- still hold and which copying to the ImmutableDB looks up as a predecessor.
+    VolatileDB.forgetLeiosCertsAtStartUpExcept volatileDB $
+      Set.fromList $
+        [h | BlockHash h <- [AF.anchorToHash (AF.anchor chain)]]
+          <> map headerHash (AF.toOldestFirst chain)
 
     varChain <- newTVarWithInvariantIO checkInternalChain $ InternalChain chain chainWithTime
     varTentativeState <- newTVarIO $ initialTentativeHeaderState (Proxy @blk)
@@ -301,7 +342,11 @@ openDBInternal args launchBgTasks = runWithTempRegistry $ do
             , cdbPerasVoteDB = perasVoteDB
             , cdbPerasEpochContextResolverHandle = resolverHandle
             , cdbSnapshotDelayRNG = varSnapshotDelayRNG
-            , cdbLeiosDb = Args.cdbsLeiosDb cdbSpecificArgs
+            , cdbLeiosDb = leiosDb
+            , cdbAcquiredEbs = varAcquiredEbs
+            , cdbLeiosValidClaims = varLeiosValidClaims
+            , cdbOnNewLeiosValidClaim = Args.cdbsOnNewLeiosValidClaim cdbSpecificArgs
+            , cdbDelaySnapshots = Args.cdbsDelaySnapshots cdbSpecificArgs
             , cdbGetCurrentSlot = varChainClock
             }
 
@@ -310,7 +355,9 @@ openDBInternal args launchBgTasks = runWithTempRegistry $ do
     h <- fmap CDBHandle $ newTVarIO $ ChainDbOpen env
     let chainDB =
           API.ChainDB
-            { addBlockAsync = getEnv2 h ChainSel.addBlockAsync
+            { addBlockAsync = \punish certRb blk ->
+                getEnv h $ \cdb ->
+                  ChainSel.addBlockAsync cdb punish certRb blk
             , chainSelAsync = getEnv h ChainSel.triggerChainSelectionAsync
             , getCurrentChain = getEnvSTM h Query.getCurrentChain
             , getCurrentChainWithTime = getEnvSTM h Query.getCurrentChainWithTime
@@ -347,17 +394,14 @@ openDBInternal args launchBgTasks = runWithTempRegistry $ do
             , getPerasVotingViewHandle =
                 PerasVotingViewHandle $ \roundNo ->
                   getEnvSTM h $
-                    Query.getPerasVotingView
-                      roundNo
+                    Query.getPerasVotingView roundNo
             , getPerasCertInclusionViewHandle =
                 PerasCertInclusionViewHandle $ \roundNo ->
                   getEnvSTM h $
                     Query.getPerasCertInclusionView roundNo
             , getTimeResolutionContextHandle =
                 TimeResolutionContextHandle $
-                  getEnvSTM h $
-                    Query.getTimeResolutionContext
-                      (topLevelConfigLedger (Args.cdbsTopLevelConfig cdbSpecificArgs))
+                  getEnvSTM h Query.getTimeResolutionContext
             , setChainClock = \getSlot ->
                 getEnv h $ \e ->
                   atomically $ writeTVar (cdbGetCurrentSlot e) (ChainClock getSlot)
@@ -380,6 +424,10 @@ openDBInternal args launchBgTasks = runWithTempRegistry $ do
                 Background.tryServeSnapshotRequestNow e
             , intAddBlockRunner = getEnv h (Background.addBlockRunner addBlockTestFuse)
             , intKillBgThreads = varKillBgThreads
+            , intImmutableTipInVolatileDB = getEnvSTM h $ \e -> do
+                tip <- ImmutableDB.getTip (cdbImmutableDB e)
+                isMember <- VolatileDB.getIsMember (cdbVolatileDB e)
+                pure $ all (isMember . realPointHash . ImmutableDB.tipToRealPoint) tip
             }
 
     traceWith tracer $
@@ -388,7 +436,7 @@ openDBInternal args launchBgTasks = runWithTempRegistry $ do
           (castPoint $ AF.anchorPoint chain)
           (castPoint $ AF.headPoint chain)
 
-    when launchBgTasks $ Background.launchBgTasks env
+    when launchBgTasks $ Background.launchBgTasks env nextLeiosAcquisition
 
     -- Note we put the ChainDB in the top level registry before exiting the
     -- 'runWithTempRegistry' scope. This way, the critical resources (actually
@@ -402,6 +450,7 @@ openDBInternal args launchBgTasks = runWithTempRegistry $ do
     return ((chainDB, testing), env)
  where
   tracer = Args.cdbsTracer cdbSpecificArgs
+  leiosDb = Args.cdbsLeiosDb cdbSpecificArgs
   Args.ChainDbArgs
     argsImmutableDb
     argsVolatileDb

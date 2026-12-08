@@ -56,6 +56,7 @@ module Test.Consensus.Leios.TestBlock
     -- * Protocol
   , LeiosTestInvalidHeader (..)
   , LeiosTestProtocol
+  , latestAnnouncement
 
     -- * Node configuration
   , BlockConfig (..)
@@ -64,7 +65,8 @@ module Test.Consensus.Leios.TestBlock
 
 import Cardano.Binary (DecoderError, decodeMaybe, encodeMaybe, enforceSize, fromCBOR, toCBOR)
 import qualified Cardano.Crypto.Hash as Hash
-import Cardano.Ledger.BaseTypes (BoundedRational (..), Milliseconds32 (..), Nonce (NeutralNonce))
+import Cardano.Crypto.Leios (LeiosCert)
+import Cardano.Ledger.BaseTypes (BoundedRational (..), Milliseconds32 (..))
 import Cardano.Ledger.Binary
   ( DecCBOR (..)
   , EncCBOR (..)
@@ -79,7 +81,7 @@ import qualified Codec.CBOR.Decoding as CBOR.Dec
 import Codec.CBOR.Encoding (Encoding)
 import qualified Codec.CBOR.Encoding as CBOR
 import Codec.Serialise (Serialise (..), serialise)
-import Control.Monad (guard, replicateM, replicateM_)
+import Control.Monad (guard, replicateM, replicateM_, when)
 import Control.Monad.Except (Except, throwError)
 import qualified Data.Binary.Get as Get
 import qualified Data.Binary.Put as Put
@@ -89,6 +91,7 @@ import Data.Foldable (for_)
 import Data.List.NonEmpty (NonEmpty (..))
 import qualified Data.List.NonEmpty as NE
 import qualified Data.Map.Strict as Map
+import Data.Maybe.Strict (StrictMaybe (..), maybeToStrictMaybe, strictMaybeToMaybe)
 import qualified Data.Measure as Measure
 import Data.String (fromString)
 import Data.Time.Clock (UTCTime (..))
@@ -124,7 +127,13 @@ import Ouroboros.Consensus.Ledger.SupportsPeerSelection
 import Ouroboros.Consensus.Ledger.SupportsProtocol
 import Ouroboros.Consensus.Ledger.Tables.Utils
 import Ouroboros.Consensus.Leios.Protocol
-import Ouroboros.Consensus.Leios.Types (BytesSize, EndorserBlockHash)
+import Ouroboros.Consensus.Leios.Types
+  ( BytesSize
+  , EndorserBlockHash
+  , LeiosPoint (..)
+  , decodeLeiosPoint
+  , encodeLeiosPoint
+  )
 import Ouroboros.Consensus.Node.InitStorage (NodeInitStorage (..))
 import Ouroboros.Consensus.Node.NetworkProtocolVersion
 import Ouroboros.Consensus.Node.Run
@@ -136,8 +145,6 @@ import Ouroboros.Consensus.Node.Serialisation
 import Ouroboros.Consensus.Peras.Cert.Mock (MockPerasCert (..))
 import Ouroboros.Consensus.Peras.Context
   ( StateSupportsPerasEpochContext (..)
-  , dummyPoolDistr
-  , mkBoundedPerasEpochContextWith
   )
 import Ouroboros.Consensus.Peras.Crypto.Mock
   ( MockPerasCrypto
@@ -149,7 +156,7 @@ import Ouroboros.Consensus.Peras.Protocol
   , defaultGetPerasLedgerView
   )
 import Ouroboros.Consensus.Peras.Vote.Mock (MockPerasVote (..))
-import Ouroboros.Consensus.Peras.Voting.Mock (mkMockPerasVotingCommitteeInput)
+import Ouroboros.Consensus.Peras.Voting.Mock (mkMockBoundedPerasEpochContext)
 import Ouroboros.Consensus.Protocol.Abstract
 import Ouroboros.Consensus.Storage.ChainDB (SerialiseDiskConstraints)
 import Ouroboros.Consensus.Storage.ImmutableDB (simpleChunkInfo)
@@ -195,14 +202,25 @@ data instance Header LeiosTestBlock = LeiosTestHeader
   -- ^ Whether this header's operational certificate counter is below the one
   -- the immutable tip records for its issuer; see 'setCounterBelowImmTips'.
   , lthLeiosCert :: !LeiosTestCert
-  -- ^ Whether this block contains a Leios certificate; see 'setLeiosCert'.
+  -- ^ The Leios certificate this block contains, if any; see 'setLeiosCert'.
   }
   deriving stock (Eq, Show, Generic)
   deriving anyclass NoThunks
 
-data LeiosTestCert = NoLeiosTestCert | HasLeiosTestCert
+data LeiosTestCert = NoLeiosTestCert | HasLeiosTestCert !LeiosCert
   deriving stock (Eq, Show, Generic)
-  deriving anyclass (NoThunks, Serialise)
+  deriving anyclass NoThunks
+
+instance Serialise LeiosTestCert where
+  encode = \case
+    NoLeiosTestCert -> CBOR.encodeListLen 0
+    HasLeiosTestCert cert ->
+      CBOR.encodeListLen 1 <> toPlainEncoding leiosCodecVersion (encCBOR cert)
+  decode =
+    CBOR.Dec.decodeListLen >>= \case
+      0 -> pure NoLeiosTestCert
+      1 -> HasLeiosTestCert <$> toPlainDecoder Nothing leiosCodecVersion decCBOR
+      n -> fail $ "LeiosTestCert: unexpected length " <> show n
 
 data CounterVsImmTip = HeaderCounterNotBelowImmTips | HeaderCounterBelowImmTips
   deriving stock (Eq, Show, Generic)
@@ -307,10 +325,10 @@ setSlot slot = onHeader $ \hdr -> hdr{lthSlot = slot}
 setIssuer :: Word64 -> LeiosTestBlock -> LeiosTestBlock
 setIssuer issuer = onHeader $ \hdr -> hdr{lthIssuer = issuer}
 
--- | Make this block contain a Leios certificate, which certifies the endorser
+-- | Make this block contain the Leios certificate, which certifies the endorser
 -- block its predecessor announced.
-setLeiosCert :: LeiosTestBlock -> LeiosTestBlock
-setLeiosCert = onHeader $ \hdr -> hdr{lthLeiosCert = HasLeiosTestCert}
+setLeiosCert :: LeiosCert -> LeiosTestBlock -> LeiosTestBlock
+setLeiosCert cert = onHeader $ \hdr -> hdr{lthLeiosCert = HasLeiosTestCert cert}
 
 -- | Make the protocol reject this header.
 setInvalid :: LeiosTestBlock -> LeiosTestBlock
@@ -330,6 +348,20 @@ setCounterBelowImmTips = onHeader $ \hdr -> hdr{lthCounter = HeaderCounterBelowI
 -- test has not marked it invalid.
 data LeiosTestProtocol
 
+-- | The announcement the latest header carried, which the next header may
+-- certify.
+newtype LeiosTestChainDepState = LeiosTestChainDepState (StrictMaybe LeiosAnnouncement)
+  deriving stock (Eq, Show, Generic)
+  deriving anyclass NoThunks
+
+instance Serialise LeiosTestChainDepState where
+  encode (LeiosTestChainDepState mbAnn) =
+    encodeMaybe encodeLeiosAnnouncement (strictMaybeToMaybe mbAnn)
+  decode = LeiosTestChainDepState . maybeToStrictMaybe <$> decodeMaybe decodeLeiosAnnouncement
+
+newtype instance Ticked LeiosTestChainDepState
+  = TickedLeiosTestChainDepState LeiosTestChainDepState
+
 data LeiosTestInvalidHeader = LeiosTestInvalidHeader
   deriving stock (Eq, Show, Generic)
   deriving anyclass NoThunks
@@ -341,7 +373,7 @@ data instance ConsensusConfig LeiosTestProtocol = LeiosTestProtocolConfig
   deriving anyclass NoThunks
 
 instance ConsensusProtocol LeiosTestProtocol where
-  type ChainDepState LeiosTestProtocol = ()
+  type ChainDepState LeiosTestProtocol = LeiosTestChainDepState
   type IsLeader LeiosTestProtocol = ()
   type CanBeLeader LeiosTestProtocol = ()
   type LedgerView LeiosTestProtocol = LeiosLedgerView
@@ -353,9 +385,18 @@ instance ConsensusProtocol LeiosTestProtocol where
   -- Every node leads in every slot; the test itself decides what gets minted.
   checkIsLeader _ _ _ _ = Just ()
 
-  tickChainDepState _ _ _ () = TickedTrivial
-  updateChainDepState _ hdr _ _ = checkValidity hdr
-  reupdateChainDepState _ _ _ _ = ()
+  tickChainDepState _ _ _ = TickedLeiosTestChainDepState
+
+  -- 'LeiosProtocol' requires the rejection of a certificate exactly when
+  -- 'leiosAnnouncementToCertify' gives 'Left'.
+  updateChainDepState cfg hdr slot st = do
+    checkValidity hdr
+    when (getContainsLeiosCert (Proxy @LeiosTestProtocol) hdr) $
+      case leiosAnnouncementToCertify cfg slot st of
+        Left _ -> throwError LeiosTestInvalidHeader
+        Right _ -> pure ()
+    pure $ latestAnnouncement hdr
+  reupdateChainDepState _ hdr _ _ = latestAnnouncement hdr
 
 instance LeiosProtocol LeiosTestProtocol where
   getLeiosAnnouncement _proxy hdr =
@@ -368,13 +409,28 @@ instance LeiosProtocol LeiosTestProtocol where
           }
   getContainsLeiosCert _proxy hdr = case lthLeiosCert hdr of
     NoLeiosTestCert -> False
-    HasLeiosTestCert -> True
+    HasLeiosTestCert{} -> True
   validateLeiosAnnouncement _cfg hdr _slot _st = do
     checkValidity hdr
     pure $ case lthCounter hdr of
       HeaderCounterNotBelowImmTips -> FreshOCIN
       HeaderCounterBelowImmTips -> StaleOCIN
+  getCertifiableLeiosAnnouncement _proxy (LeiosTestChainDepState mbAnn) =
+    strictMaybeToMaybe mbAnn
+
+  -- The test protocol has no epochs and no certification gap.
+  leiosAnnouncementToCertify _cfg _slot (TickedLeiosTestChainDepState (LeiosTestChainDepState mbAnn)) =
+    case mbAnn of
+      SNothing -> Left $ NoCertifiableAnnouncement NothingAnnounced
+      SJust ann -> Right ann
   getLeiosLedgerView _proxy = Just
+
+-- | The chain-dependent state as of this header
+latestAnnouncement :: Header LeiosTestBlock -> LeiosTestChainDepState
+latestAnnouncement =
+  LeiosTestChainDepState
+    . maybeToStrictMaybe
+    . getLeiosAnnouncement (Proxy @LeiosTestProtocol)
 
 instance PerasProtocol LeiosTestProtocol where
   getPerasLedgerView = defaultGetPerasLedgerView
@@ -397,11 +453,17 @@ instance BlockSupportsProtocol LeiosTestBlock where
   Ledger
 -------------------------------------------------------------------------------}
 
-newtype instance LedgerState LeiosTestBlock mk = LeiosTestLedger
+data instance LedgerState LeiosTestBlock mk = LeiosTestLedger
   { ltlsTip :: Point LeiosTestBlock
+  , ltlsAnnouncement :: Maybe LeiosPoint
+  -- ^ The endorser block the tip announced, as a ledger records it.
   }
   deriving stock (Eq, Show, Generic)
   deriving anyclass (NoThunks, Serialise)
+
+instance Serialise LeiosPoint where
+  encode = encodeLeiosPoint
+  decode = decodeLeiosPoint
 
 newtype instance Ticked LedgerState LeiosTestBlock mk = TickedLeiosTestLedger
   { getTickedLeiosTestLedger :: LedgerState LeiosTestBlock mk
@@ -490,14 +552,14 @@ leiosTestInitExtLedger cfg =
     , perasState = initPerasState cfg ledgerState headerState
     }
  where
-  ledgerState = LeiosTestLedger GenesisPoint
-  headerState = genesisHeaderState ()
+  ledgerState = LeiosTestLedger GenesisPoint Nothing
+  headerState = genesisHeaderState (LeiosTestChainDepState SNothing)
 
 type instance TxIn LeiosTestBlock = Void
 type instance TxOut LeiosTestBlock = Void
 
 instance LedgerTablesAreTrivial LedgerState LeiosTestBlock where
-  convertMapKind (LeiosTestLedger tip) = LeiosTestLedger tip
+  convertMapKind (LeiosTestLedger tip ann) = LeiosTestLedger tip ann
 instance LedgerTablesAreTrivial (Ticked LedgerState) LeiosTestBlock where
   convertMapKind (TickedLeiosTestLedger x) = TickedLeiosTestLedger $ convertMapKind x
 deriving via
@@ -545,7 +607,12 @@ instance ApplyBlock LedgerState LeiosTestBlock where
       | blockPrevHash blk /= pointHash ltlsTip =
           throwError $ LeiosTestInvalidHash (pointHash ltlsTip) (blockPrevHash blk)
       | otherwise =
-          pure $ pureLedgerResult $ trackingToDiffs $ LeiosTestLedger (blockPoint blk)
+          pure $
+            pureLedgerResult $
+              trackingToDiffs $
+                LeiosTestLedger
+                  (blockPoint blk)
+                  ((\(ebHash, _size) -> MkLeiosPoint (blockSlot blk) ebHash) <$> lthAnnouncement (ltbHeader blk))
 
   applyBlockLedgerResult = defaultApplyBlockLedgerResult
   reapplyBlockLedgerResult =
@@ -567,6 +634,7 @@ instance ValidateEnvelope LeiosTestBlock
 
 instance LedgerSupportsProtocol LeiosTestBlock where
   protocolLedgerView cfg _st = ltlcLeios cfg
+  ledgerViewAtTip cfg _st = ltlcLeios cfg
   ledgerViewForecastAt cfg st =
     constantForecastInRange (Just (ltlcForecastRange cfg)) (ltlcLeios cfg) (getTipSlot st)
 
@@ -574,11 +642,10 @@ instance StateSupportsPerasEpochContext LeiosTestBlock where
   type MaybeEraIndexedEpochToPerasRoundInfo LeiosTestBlock = EpochToPerasRoundInfo
   toMaybeEraIndexedEpochToPerasRoundInfo _ = forgetEraIndex
   fromMaybeEraIndexedEpochToPerasRoundInfo _ = id
-  getPerasPoolDistrFromLedger _ = dummyPoolDistr
-  getPerasPoolDistrFromTickedLedger _ = dummyPoolDistr
-  getPerasNonceFromHeaderState _ = NeutralNonce
-  getPerasNonceFromTickedHeaderState _ = NeutralNonce
-  mkBoundedPerasEpochContext = mkBoundedPerasEpochContextWith mkMockPerasVotingCommitteeInput
+  mkBoundedPerasEpochContextFromTickedState epochToPerasRoundInfo params _ _ =
+    mkMockBoundedPerasEpochContext epochToPerasRoundInfo params
+  mkBoundedPerasEpochContextFromUntickedState epochToPerasRoundInfo params _ _ =
+    mkMockBoundedPerasEpochContext epochToPerasRoundInfo params
   mkPerasParamsFromLedger _ _ = Right defaultPerasParams
   mkPerasParamsFromTickedLedger _ _ = Right defaultPerasParams
 
@@ -764,8 +831,8 @@ instance DecodeDisk LeiosTestBlock (LedgerState LeiosTestBlock EmptyMK)
 instance EncodeDiskDep (NestedCtxt Header) LeiosTestBlock
 instance DecodeDiskDep (NestedCtxt Header) LeiosTestBlock
 
-instance EncodeDisk LeiosTestBlock ()
-instance DecodeDisk LeiosTestBlock ()
+instance EncodeDisk LeiosTestBlock LeiosTestChainDepState
+instance DecodeDisk LeiosTestBlock LeiosTestChainDepState
 
 instance SerialiseDiskConstraints LeiosTestBlock
 
@@ -777,8 +844,8 @@ deriving via
 {-------------------------------------------------------------------------------
   Mempool
 
-  'RunNode' demands a mempool even of a node that never forges. This one
-  rejects every transaction.
+  'RunNode' demands a mempool. This one rejects every transaction, so a forged
+  block holds none.
 -------------------------------------------------------------------------------}
 
 data instance GenTx LeiosTestBlock = LeiosTestGenTx
@@ -817,6 +884,8 @@ instance LedgerSupportsMempool LeiosTestBlock where
   txForgetValidated = forgetValidatedLeiosTestGenTx
   getTransactionKeySets _tx = emptyLedgerTables
   mkMempoolApplyTxError = nothingMkMempoolApplyTxError
+  txLeiosMemoizedHashAndBytes = nothingTxLeiosMemoizedHashAndBytes
+  tickedLedgerMajorProtocolVersionWord16 = fixedTickedLedgerMajorProtocolVersionWord16 minBound
 
 instance TxLimits LeiosTestBlock where
   type TxMeasurePhase1 LeiosTestBlock = IgnoringOverflow ByteSize32
@@ -877,6 +946,17 @@ instance NodeInitStorage LeiosTestBlock where
 instance BlockSupportsMetrics LeiosTestBlock where
   isSelfIssued = isSelfIssuedConstUnknown
 
+instance BlockSupportsLeios LeiosTestBlock where
+  blockLeiosCert (LeiosTestBlock hdr) = case lthLeiosCert hdr of
+    NoLeiosTestCert -> Nothing
+    HasLeiosTestCert cert -> Just cert
+
+  ledgerAnnouncedLeiosPoint = ltlsAnnouncement
+
+  -- The ledger has no transactions, so an endorser block applies nothing,
+  -- whatever transactions it references.
+  applyEndorserBlock _cfg _readTables _serialised = pure . Right . convertMapKind
+
 instance BlockSupportsSanityCheck LeiosTestBlock where
   configAllSecurityParams = pure . configSecurityParam
 
@@ -926,8 +1006,8 @@ instance SerialiseNodeToClientConstraints LeiosTestBlock
 
 instance RunNode LeiosTestBlock
 
--- | The node under test has no credentials, so it never forges; these exist
--- only because 'RunNode' asks for them.
+-- | A test's block forging has no credentials, so nothing can stop it from
+-- forging. These exist only because 'RunNode' asks for them.
 type instance CannotForge LeiosTestBlock = Void
 
 type instance ForgeStateInfo LeiosTestBlock = ()

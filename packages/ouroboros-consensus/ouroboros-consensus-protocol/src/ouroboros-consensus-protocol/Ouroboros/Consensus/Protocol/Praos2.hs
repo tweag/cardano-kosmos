@@ -43,6 +43,8 @@ import Ouroboros.Consensus.Peras.Protocol (PerasLedgerView (..), PerasProtocol (
 import Ouroboros.Consensus.Protocol.Abstract
 import Ouroboros.Consensus.Protocol.PolyPraos
   ( WhyNotCertifiable (..)
+  , certifiablePolyPraos
+  , getCertifiableLeiosAnnouncementPolyPraos
   , getContainsLeiosCertPolyPraos
   , getLeiosAnnouncementPolyPraos
   , getLeiosLedgerViewPolyPraos
@@ -156,8 +158,12 @@ instance HasMaxMajorProtVer (Praos2 c) where
 instance LeiosCrypto c => LeiosProtocol (Praos2 c) where
   getLeiosAnnouncement _proxy = getLeiosAnnouncementPolyPraos
   getContainsLeiosCert _proxy = getContainsLeiosCertPolyPraos
+  getCertifiableLeiosAnnouncement _proxy = getCertifiableLeiosAnnouncementPolyPraos
   validateLeiosAnnouncement (LeiosConfig (PraosConfig prms _ei)) b _slot =
     validateLeiosAnnouncementPolyPraos prms b
+  leiosAnnouncementToCertify (LeiosConfig (PraosConfig _prms ei)) slot st =
+    case certifiablePolyPraos ei slot st of
+      Praos2HasLeios certifiable -> certifiable
   getLeiosLedgerView _proxy = getLeiosLedgerViewPolyPraos
 
 instance LeiosCrypto c => PerasProtocol (Praos2 c) where

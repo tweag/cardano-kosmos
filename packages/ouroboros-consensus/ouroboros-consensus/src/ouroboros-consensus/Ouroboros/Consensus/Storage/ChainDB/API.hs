@@ -29,8 +29,6 @@ module Ouroboros.Consensus.Storage.ChainDB.API
   , AddPerasVoteResult (..)
   , addPerasCertSync
   , addPerasVoteSync
-  , WithBoostedBlockStatus (..)
-  , forgetBoostedBlockStatus
 
     -- * Peras stateful handles
   , PerasVotingViewError (..)
@@ -93,6 +91,7 @@ module Ouroboros.Consensus.Storage.ChainDB.API
 import Control.Monad (void)
 import Control.ResourceRegistry
 import Data.Map (Map)
+import Data.Maybe.Strict (StrictMaybe (SNothing))
 import Data.Set (Set)
 import Data.Typeable (Typeable)
 import GHC.Generics (Generic)
@@ -105,6 +104,8 @@ import Ouroboros.Consensus.HeaderStateHistory
 import Ouroboros.Consensus.HeaderValidation (HeaderWithTime (..))
 import Ouroboros.Consensus.Ledger.Abstract
 import Ouroboros.Consensus.Ledger.Extended
+import Ouroboros.Consensus.Leios.Protocol (CertRbInfo)
+import Ouroboros.Consensus.Leios.Types (LeiosPoint)
 import Ouroboros.Consensus.Peras.Cert.Inclusion
   ( PerasCertInclusionRulesDecision
   , PerasCertInclusionView
@@ -126,12 +127,7 @@ import Ouroboros.Consensus.Storage.LedgerDB
   , ReadOnlyForker'
   , Statistics
   )
-import Ouroboros.Consensus.Storage.PerasCertDB.API
-  ( AddPerasCertResult (..)
-  , PerasCertTicketNo
-  , WithBoostedBlockStatus (..)
-  , forgetBoostedBlockStatus
-  )
+import Ouroboros.Consensus.Storage.PerasCertDB.API (AddPerasCertResult (..))
 import Ouroboros.Consensus.Storage.PerasVoteDB.API
   ( AddPerasVoteResult (..)
   , PerasVoteTicketNo
@@ -178,8 +174,16 @@ import System.FS.API.Types (FsError)
 -- The ChainDB instantiates all the various type parameters of these databases
 -- to conform to the unified interface we provide here.
 data ChainDB m blk = ChainDB
-  { addBlockAsync :: InvalidBlockPunishment m -> blk -> m (AddBlockPromise m blk)
+  { addBlockAsync ::
+      InvalidBlockPunishment m ->
+      StrictMaybe CertRbInfo ->
+      blk ->
+      m (AddBlockPromise m blk)
   -- ^ Add a block to the heap of blocks
+  --
+  -- If the block contains a Leios certificate, then the caller also supplies
+  -- what checking it takes, as validating the block's header revealed it, so
+  -- that the certificate can be checked as soon as the block arrives.
   --
   -- We do /not/ assume that the block is valid (under the legder rules);
   -- it is the responsibility of the Chain DB itself to only select chains
@@ -456,7 +460,7 @@ data ChainDB m blk = ChainDB
   -- ^ Get the 'PerasWeightSnapshot', representing the Peras weight boosts for
   -- all blocks newer than the current immutable tip.
   , getLatestPerasCertSeen ::
-      STM m (Maybe (WithBoostedBlockStatus (WithArrivalTime (ValidatedPerasCert blk))))
+      STM m (Maybe (WithArrivalTime (ValidatedPerasCert blk)))
   -- ^ Get the latest Peras certificate that has been seen by this node.
   , getLatestPerasCertOnChainRound :: STM m (Maybe PerasRoundNo)
   -- ^ Get the round number of the latest Peras certificate on the currently
@@ -468,8 +472,8 @@ data ChainDB m blk = ChainDB
   -- ^ Asynchronously insert a certificate to the DB. If this leads to a fork to
   -- be weightier than our current selection, this will trigger a fork switch.
   , getPerasCertsAfter ::
-      PerasCertTicketNo ->
-      STM m (Map PerasCertTicketNo (m (WithArrivalTime (ValidatedPerasCert blk))))
+      PerasRoundNo ->
+      STM m (Map PerasRoundNo (m (WithArrivalTime (ValidatedPerasCert blk))))
   -- ^ Get all known Peras certs with a ticket number strictly greater than the
   -- given one, in ascending order. The values are 'm' actions to allow
   -- implementations with on-disk storage.
@@ -594,9 +598,15 @@ data AddBlockResult blk
 
 -- | Add a block synchronously: wait until the block has been written to disk
 -- (see 'blockWrittenToDisk').
-addBlockWaitWrittenToDisk :: IOLike m => ChainDB m blk -> InvalidBlockPunishment m -> blk -> m Bool
-addBlockWaitWrittenToDisk chainDB punish blk = do
-  promise <- addBlockAsync chainDB punish blk
+addBlockWaitWrittenToDisk ::
+  IOLike m =>
+  ChainDB m blk ->
+  InvalidBlockPunishment m ->
+  StrictMaybe CertRbInfo ->
+  blk ->
+  m Bool
+addBlockWaitWrittenToDisk chainDB punish certRb blk = do
+  promise <- addBlockAsync chainDB punish certRb blk
   atomically $ blockWrittenToDisk promise
 
 -- | Add a block synchronously: wait until the block has been processed (see
@@ -606,17 +616,30 @@ addBlockWaitWrittenToDisk chainDB punish blk = do
 -- Note: this is a partial function, only to support tests.
 --
 -- PRECONDITION: the block to be added must not be from the future. See 'addBlockAsync'.
-addBlock :: IOLike m => ChainDB m blk -> InvalidBlockPunishment m -> blk -> m (AddBlockResult blk)
-addBlock chainDB punish blk = do
-  promise <- addBlockAsync chainDB punish blk
+addBlock ::
+  IOLike m =>
+  ChainDB m blk ->
+  InvalidBlockPunishment m ->
+  StrictMaybe CertRbInfo ->
+  blk ->
+  m (AddBlockResult blk)
+addBlock chainDB punish certRb blk = do
+  promise <- addBlockAsync chainDB punish certRb blk
   atomically $ blockProcessed promise
 
 -- | Add a block synchronously. Variant of 'addBlock' that doesn't return the
 -- new tip of the ChainDB.
 --
 -- Note: this is a partial function, only to support tests.
-addBlock_ :: IOLike m => ChainDB m blk -> InvalidBlockPunishment m -> blk -> m ()
-addBlock_ = void ..: addBlock
+addBlock_ ::
+  IOLike m =>
+  ChainDB m blk ->
+  InvalidBlockPunishment m ->
+  StrictMaybe CertRbInfo ->
+  blk ->
+  m ()
+addBlock_ chainDB punish certRb =
+  void . addBlock chainDB punish certRb
 
 -- | Alias for naming consistency.
 -- The short name was chosen to avoid a larger diff from alignment changes.
@@ -816,7 +839,7 @@ fromChain ::
   m (ChainDB m blk)
 fromChain openDB chain = do
   chainDB <- openDB
-  mapM_ (addBlock_ chainDB noPunishment) $ Chain.toOldestFirst chain
+  mapM_ (addBlock_ chainDB noPunishment SNothing) $ Chain.toOldestFirst chain
   return chainDB
 
 {-------------------------------------------------------------------------------
@@ -1068,6 +1091,9 @@ data ChainDbFailure blk
     --
     -- Thrown when we are not sure in which DB the block /should/ have been.
     ChainDbMissingBlock (RealPoint blk)
+  | -- | An endorser block that a block on the chain certifies is missing from
+    -- the LeiosDB, or some of its transactions are
+    ChainDbMissingEndorserBlock LeiosPoint
 
 deriving instance StandardHash blk => Show (ChainDbFailure blk)
 
@@ -1075,6 +1101,7 @@ instance (Typeable blk, StandardHash blk) => Exception (ChainDbFailure blk) wher
   displayException = \case
     LgrDbFailure fse -> fsError fse
     ChainDbMissingBlock{} -> corruption
+    ChainDbMissingEndorserBlock{} -> corruption
    where
     corruption =
       "The database got corrupted, full validation will be enabled for the next startup"

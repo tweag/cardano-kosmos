@@ -12,11 +12,13 @@ module Ouroboros.Consensus.NodeKernel.Forge
   ( forge
   ) where
 
+import Cardano.Crypto.Leios (LeiosCert)
 import Control.Monad
 import Control.Monad.Except
 import Control.Tracer
 import qualified Data.List.NonEmpty as NE
 import Data.Maybe (isJust)
+import Data.Maybe.Strict (StrictMaybe, maybeToStrictMaybe)
 import qualified Data.Measure as Measure
 import Data.Proxy
 import Ouroboros.Consensus.Block hiding (blockMatchesHeader)
@@ -33,7 +35,15 @@ import Ouroboros.Consensus.Ledger.Extended
 import Ouroboros.Consensus.Ledger.SupportsMempool
 import Ouroboros.Consensus.Ledger.SupportsProtocol
 import Ouroboros.Consensus.Ledger.Tables.Utils (forgetLedgerTables)
-import Ouroboros.Consensus.Leios.Types (EndorserBlock)
+import Ouroboros.Consensus.Leios.Protocol
+  ( CertRbInfo (..)
+  , LeiosAnnouncement (..)
+  , LeiosLedgerView (..)
+  , LeiosProtocol (getLeiosLedgerView, leiosAnnouncementToCertify)
+  , NotCertifiable (..)
+  , WhyNotCertifiable (..)
+  )
+import Ouroboros.Consensus.Leios.Types (ForgedEndorserBlock (..))
 import Ouroboros.Consensus.Mempool
 import Ouroboros.Consensus.Mempool.API (MempoolMeasure (..))
 import Ouroboros.Consensus.Node.Run
@@ -68,16 +78,22 @@ forge ::
   ChainDB m blk ->
   Mempool m blk ->
   BlockForging m blk ->
+  -- | The Leios certificate that the forged block contains, if any. The
+  -- arguments are the point of the forged block's predecessor and the
+  -- announcement in the predecessor's header. 'forge' calls this function
+  -- only when 'leiosAnnouncementToCertify' gives that announcement.
+  (RealPoint blk -> LeiosAnnouncement -> m (Maybe LeiosCert)) ->
+  -- | 'forge' calls this function after 'forgeBlock' and before
+  -- 'addBlockToChainDB'. The arguments are the header of the forged ranking
+  -- block, the Leios part of the ledger view at its slot, and the endorser
+  -- block that it announces.
+  (Header blk -> StrictMaybe LeiosLedgerView -> ForgedEndorserBlock -> m ()) ->
   -- | Check whether a Peras cert should be included. This is called only
   -- when we are actually forging a block.
   (SlotNo -> m (Maybe (PerasCert blk))) ->
-  -- | 'forge' calls this function after 'forgeBlock' and before
-  -- 'addBlockToChainDB'. The arguments are the header of the forged ranking
-  -- block and the endorser block that it announces.
-  (Header blk -> EndorserBlock -> m ()) ->
   SlotNo ->
   WithEarlyExit m ()
-forge forgeEventTracer forgeStateInfoTracer cfg chainDB mempool blockForging includePerasCert onForgedLeiosEb currentSlot = do
+forge forgeEventTracer forgeStateInfoTracer cfg chainDB mempool blockForging getLeiosCert onForgedLeiosEb includePerasCert currentSlot = do
   let trace :: TraceForgeEvent blk -> WithEarlyExit m ()
       trace =
         lift
@@ -95,7 +111,7 @@ forge forgeEventTracer forgeStateInfoTracer cfg chainDB mempool blockForging inc
   -- 'ChainDB.withReadOnlyForkerAtPoint', we switched to a fork where 'bcPrevPoint'
   -- is no longer on our chain. When that happens, we simply give up on the
   -- chance to produce a block.
-  (fbArgs, selectedTxs, forgingOnTopOf) <-
+  (fbArgs, selectedTxs, forgingOnTopOf, leiosView, certifiedBy) <-
     ChainDB.withReadOnlyForkerAtPoint chainDB (SpecificPoint bcPrevPoint) $ \case
       Left _ -> do
         trace $ TraceNoLedgerState currentSlot bcPrevPoint
@@ -120,18 +136,32 @@ forge forgeEventTracer forgeStateInfoTracer cfg chainDB mempool blockForging inc
 
         tickedLedgerState <- getTickedLedgerState trace cfg currentSlot bcPrevPoint unticked
 
-        traceForgingMempoolSnapshot trace mempool currentSlot bcPrevPoint
-
+        leiosCertified <-
+          case certifiableTip cfg currentSlot bcPrevPoint tickedChainDepState of
+            Left notCertifiable -> do
+              trace $ TraceForgeNotCertifiable currentSlot notCertifiable
+              pure Nothing
+            Right (announcingPoint, announcement) ->
+              fmap (\cert -> (cert, (announcingPoint, announcement)))
+                <$> lift (getLeiosCert announcingPoint announcement)
+        let leiosCert = fst <$> leiosCertified
         mbPerasCert <- lift $ includePerasCert currentSlot
 
-        selectedTxs <-
-          getTransactionsToForge
-            cfg
-            mempool
-            currentSlot
-            tickedLedgerState
-            forker
-            mbPerasCert
+        selectedTxs <- case leiosCert of
+          -- A certifying block carries no transactions of its own, and it
+          -- announces no endorser block: the mempool's transactions were
+          -- validated without the certified ones. So 'forge' does not select
+          -- any, which saves the mempool revalidation of 'getSnapshotFor'.
+          Just _ -> pure noTransactionsToForge
+          Nothing -> do
+            traceForgingMempoolSnapshot trace mempool currentSlot bcPrevPoint
+            getTransactionsToForge
+              cfg
+              mempool
+              currentSlot
+              tickedLedgerState
+              forker
+              mbPerasCert
         let fbArgs =
               Block.ForgeBlockArgs
                 { Block.fbConfig = cfg
@@ -142,11 +172,15 @@ forge forgeEventTracer forgeStateInfoTracer cfg chainDB mempool blockForging inc
                 , Block.fbTxs = rankingBlockTxs selectedTxs
                 , Block.fbEbTxs = endorserBlockTxs selectedTxs
                 , Block.fbIsLeader = proof
+                , Block.fbLeiosCert = leiosCert
                 }
         pure
           ( fbArgs
           , selectedTxs
           , ledgerTipPoint (ledgerState unticked)
+          , maybeToStrictMaybe $
+              getLeiosLedgerView (Proxy @(BlockProtocol blk)) ledgerView
+          , snd <$> leiosCertified
           )
 
   -- Actually produce the block
@@ -155,7 +189,7 @@ forge forgeEventTracer forgeStateInfoTracer cfg chainDB mempool blockForging inc
   lift $
     whenJust
       (Block.endorserBlock forgeRes)
-      (onForgedLeiosEb (getHeader (Block.rankingBlock forgeRes)))
+      (onForgedLeiosEb (getHeader (Block.rankingBlock forgeRes)) leiosView)
 
   trace $
     TraceForgedBlock
@@ -165,15 +199,56 @@ forge forgeEventTracer forgeStateInfoTracer cfg chainDB mempool blockForging inc
       (forgingMempoolSize selectedTxs)
       (rankingBlockMeasure selectedTxs)
 
+  whenJust certifiedBy $ \(announcingPoint, announcement) ->
+    trace $
+      TraceForgedCertifyingBlock
+        currentSlot
+        (blockHash (Block.rankingBlock forgeRes))
+        announcingPoint
+        (announcementEbHash announcement)
+
   whenJust (Block.endorserBlock forgeRes) $ \eb ->
     trace $
       TraceForgedEndorserBlock
         currentSlot
         (blockHash (Block.rankingBlock forgeRes))
-        eb
+        (forgedEbBody eb)
         (endorserBlockMeasure selectedTxs)
 
-  addBlockToChainDB trace chainDB mempool currentSlot (fbTxs fbArgs) (Block.rankingBlock forgeRes)
+  addBlockToChainDB
+    trace
+    chainDB
+    mempool
+    currentSlot
+    (fbTxs fbArgs)
+    ( MkCertRbInfo
+        <$> maybeToStrictMaybe (withOriginToMaybe (pointSlot forgingOnTopOf))
+        <*> maybeToStrictMaybe (snd <$> certifiedBy)
+        <*> leiosView
+    )
+    (Block.rankingBlock forgeRes)
+
+-- | The announcement that a block in this slot on top of this point may
+-- certify, with the point of the block that announced it, or why it may
+-- certify none.
+--
+-- It asks 'leiosAnnouncementToCertify', so that the forger applies the same
+-- rule as header validation, on the same ticked state.
+certifiableTip ::
+  RunNode blk =>
+  TopLevelConfig blk ->
+  SlotNo ->
+  Point blk ->
+  Ticked (ChainDepState (BlockProtocol blk)) ->
+  Either NotCertifiable (RealPoint blk, LeiosAnnouncement)
+certifiableTip cfg currentSlot prevPoint tickedChainDepState = do
+  announcement <-
+    leiosAnnouncementToCertify (configConsensus cfg) currentSlot tickedChainDepState
+  case prevPoint of
+    BlockPoint announcingSlot announcingHash ->
+      Right (RealPoint announcingSlot announcingHash, announcement)
+    -- The chain-dependent state at genesis holds no announcement.
+    GenesisPoint -> Left $ NoCertifiableAnnouncement NothingAnnounced
 
 -- | Context required to forge a block
 data BlockContext blk = BlockContext
@@ -296,9 +371,11 @@ addBlockToChainDB ::
   Mempool m blk ->
   SlotNo ->
   [Validated (GenTx blk)] ->
+  -- | What checking the block's Leios certificate takes, if it contains one
+  StrictMaybe CertRbInfo ->
   blk ->
   WithEarlyExit m ()
-addBlockToChainDB trace chainDB mempool currentSlot txs newBlock = do
+addBlockToChainDB trace chainDB mempool currentSlot txs certRb newBlock = do
   let noPunish = InvalidBlockPunishment.noPunishment -- no way to punish yourself
   -- Make sure that if an async exception is thrown while a block is
   -- added to the chain db, we will remove txs from the mempool.
@@ -308,7 +385,9 @@ addBlockToChainDB trace chainDB mempool currentSlot txs newBlock = do
   -- 'uninterruptibleMask_' to make sure that async exceptions do not
   -- interrupt it.
   uninterruptibleMask_ $ do
-    result <- lift $ ChainDB.addBlockAsync chainDB noPunish newBlock
+    result <-
+      lift $
+        ChainDB.addBlockAsync chainDB noPunish certRb newBlock
     -- Block until we have processed the block
     mbCurTip <- lift $ atomically $ ChainDB.blockProcessed result
 
@@ -345,8 +424,7 @@ addBlockToChainDB trace chainDB mempool currentSlot txs newBlock = do
     -- in the mempool. If this is not the case, this is a bug.
     -- Unfortunately, we can't
     -- assert this here because the ability to extract transactions from a
-    -- block, i.e., the @HasTxs@ class, is not implementable by all blocks,
-    -- e.g., @DualBlock@.
+    -- block is not implementable by all blocks, e.g., @DualBlock@.
     trace $ TraceAdoptedBlock currentSlot newBlock txs
 
 -- | Obtain the ticked ledger view for 'currentSlot', required in order to
@@ -493,6 +571,18 @@ data TransactionsToForge blk = TransactionsToForge
   , endorserBlockMeasure :: MempoolMeasure blk
   , forgingMempoolSize :: MempoolSize
   }
+
+-- | The selection of a block that takes no transactions from the mempool. Its
+-- 'forgingMempoolSize' is zero, because 'forge' reads no mempool snapshot.
+noTransactionsToForge :: TxLimits blk => TransactionsToForge blk
+noTransactionsToForge =
+  TransactionsToForge
+    { rankingBlockTxs = []
+    , rankingBlockMeasure = Measure.zero
+    , endorserBlockTxs = []
+    , endorserBlockMeasure = Measure.zero
+    , forgingMempoolSize = mempty
+    }
 
 -- | Get a snapshot of the mempool that is consistent with the given ticked
 -- ledger state. Select the transactions for the ranking block and for the

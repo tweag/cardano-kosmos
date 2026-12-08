@@ -2,28 +2,39 @@
 -- the bytes 'encodeEndorserBlock' writes.
 module Test.Consensus.Shelley.EndorserBlock (tests) where
 
+import Cardano.Base.Bytes (byteArrayToByteString)
 import Cardano.Binary (ToCBOR (..))
 import Cardano.Crypto.Hash (Hash (UnsafeHash))
 import Cardano.Ledger.Core (TopTx, Tx)
 import Cardano.Ledger.Dijkstra (DijkstraEra)
+import Cardano.Ledger.Hashes (extractHash, hashAnnotated, originalBytes)
 import qualified Codec.CBOR.Encoding as CBOR
 import Codec.CBOR.Write (toStrictByteString)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Short as SBS
-import Ouroboros.Consensus.Ledger.SupportsMempool (ByteSize32 (..))
+import NoThunks.Class (noThunks)
+import Ouroboros.Consensus.Ledger.SupportsMempool
+  ( ByteSize32 (..)
+  , GenTx
+  , LedgerSupportsMempool (..)
+  )
 import Ouroboros.Consensus.Leios.Types
   ( BytesSize
   , EndorserBlock
+  , LeiosTx (..)
   , TxHash
   , encodeEndorserBlock
+  , endorserBlockFromTxBytes
   , endorserBlockReferences
+  , hashLeiosTx
   , mkEndorserBlock
   , referencesCapacity
   , sizeEndorserBlockReference
   )
-import Ouroboros.Consensus.Shelley.Ledger.Forge (ebTxBytes)
+import Ouroboros.Consensus.Shelley.HFEras (StandardDijkstraBlock)
 import Ouroboros.Consensus.Shelley.Ledger.Mempool (txByteSizeWithOverhead)
 import Test.Cardano.Ledger.Dijkstra.Arbitrary ()
+import Test.Consensus.Shelley.MempoolTx (mkTestShelleyTx)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.QuickCheck
 
@@ -44,6 +55,12 @@ tests =
         "the tx size a forged endorser block records does not exceed the tx size the mempool records"
         -- Few runs: the generator of Dijkstra transactions is slow.
         (withNumTests 10 prop_dijkstraEbTxSizeBounded)
+    , testProperty
+        "a forged endorser block references a Dijkstra transaction by its hashAnnotated"
+        (withNumTests 10 prop_dijkstraEbTxHashIsLedgerHash)
+    , testProperty
+        "a Dijkstra transaction's Leios hash and bytes agree and have no thunks"
+        (withNumTests 10 prop_dijkstraTxLeiosMemoizedHashAndBytes)
     ]
 
 genTxHash :: Gen TxHash
@@ -93,7 +110,7 @@ prop_referenceSizeConsistent =
           (estimatedSize === fromIntegral (BS.length encoded))
 
 -- | Whatever 'encodeEndorserBlock' writes around the references stays within
--- the 'framing' that 'referencesCapacity' subtracts.
+-- 'maxFraming'.
 prop_ebFramingBounded :: Property
 prop_ebFramingBounded =
   forAll (genNumReferences >>= genEndorserBlock) $ \eb ->
@@ -108,9 +125,12 @@ prop_ebFramingBounded =
           ("references: " <> show (length (endorserBlockReferences eb)) <> ", framing: " <> show framing)
           (property $ actualSize >= itemsSize && framing <= maxFraming)
 
--- | The framing 'referencesCapacity' subtracts from a parameter.
+-- | The framing 'referencesCapacity' subtracts from a parameter. That amount is
+-- monotonic in the parameter, so 'maxBound' gives the most.
 maxFraming :: BytesSize
-maxFraming = maxBound - referencesCapacity maxBound
+maxFraming = capacity - referencesCapacity capacity
+ where
+  capacity = maxBound
 
 -- | A @maxEndorserBlockReferencesSize@ at or below the framing yields a zero
 -- references capacity, so nothing fits. It never wraps around to \"no limit\",
@@ -135,16 +155,48 @@ prop_referencesCapacityFloorsAtZero =
       , (1, chooseEnum (maxFraming + 1, maxBound))
       ]
 
--- | The length of the 'ebTxBytes' of a Dijkstra transaction never exceeds
--- its 'txByteSizeWithOverhead', which 'txEbMeasureDijkstra' reserves for the
--- reference.
+-- | The length of the 'originalBytes' of a Dijkstra transaction
+-- never exceeds its 'txByteSizeWithOverhead', which 'txEbMeasureDijkstra'
+-- reserves for the reference.
 --
--- The ledger computes 'sizeTxF' from one encoding and 'serialize'' uses
--- another, so a ledger change can make the two disagree.
+-- The ledger computes 'sizeTxF' from one encoding and 'originalBytes'
+-- uses another, so a ledger change can make the two disagree.
 prop_dijkstraEbTxSizeBounded :: Tx TopTx DijkstraEra -> Property
 prop_dijkstraEbTxSizeBounded tx =
   counterexample ("EB tx size: " <> show ebTxSize <> ", mempool tx size: " <> show mempoolTxSize) $
     ebTxSize <= mempoolTxSize
  where
-  ebTxSize = BS.length (ebTxBytes tx)
+  ebTxSize = BS.length (originalBytes tx)
   mempoolTxSize = fromIntegral (txByteSizeWithOverhead tx)
+
+-- | 'endorserBlockFromTxBytes' references a transaction by the hash of its
+-- 'originalBytes', which the Dijkstra ledger defines as the transaction's
+-- 'hashAnnotated'. Thus a node can check fetched bytes against the reference
+-- without decoding them. Fails for other bytes, for example the encoding of a
+-- 'MempoolTx', which drops the @is_valid@ flag.
+prop_dijkstraEbTxHashIsLedgerHash :: Tx TopTx DijkstraEra -> Property
+prop_dijkstraEbTxHashIsLedgerHash tx =
+  map
+    fst
+    ( endorserBlockReferences
+        (endorserBlockFromTxBytes (pure (originalBytes tx)))
+    )
+    === [extractHash (hashAnnotated tx)]
+
+-- | A Dijkstra transaction gives the mempool its memoized hash and the bytes
+-- a forged endorser block references. The pair and both fields are evaluated
+-- before the instance returns 'Just'.
+prop_dijkstraTxLeiosMemoizedHashAndBytes :: Tx TopTx DijkstraEra -> Property
+prop_dijkstraTxLeiosMemoizedHashAndBytes tx = case txLeiosMemoizedHashAndBytes genTx of
+  Nothing -> counterexample "no Leios hash and bytes for a Dijkstra transaction" False
+  Just hashAndBytes -> ioProperty $ do
+    thunks <- noThunks [] hashAndBytes
+    let (txHash, bytes) = hashAndBytes
+        encoded = byteArrayToByteString bytes
+    pure $
+      counterexample (show thunks) (property $ null thunks)
+        .&&. txHash === hashLeiosTx (MkLeiosTx encoded)
+        .&&. encoded === originalBytes tx
+ where
+  genTx :: GenTx StandardDijkstraBlock
+  genTx = mkTestShelleyTx tx

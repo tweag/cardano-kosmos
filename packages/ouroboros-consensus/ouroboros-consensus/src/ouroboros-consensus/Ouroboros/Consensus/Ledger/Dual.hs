@@ -63,7 +63,6 @@ module Ouroboros.Consensus.Ledger.Dual
   ) where
 
 import Cardano.Binary (FromCBOR, ToCBOR, enforceSize)
-import Cardano.Ledger.BaseTypes (Nonce (NeutralNonce))
 import Codec.CBOR.Decoding (Decoder)
 import Codec.CBOR.Encoding (Encoding, encodeListLen)
 import Codec.Serialise
@@ -96,7 +95,6 @@ import Ouroboros.Consensus.Ledger.SupportsProtocol
 import Ouroboros.Consensus.Ledger.Tables.Utils
 import Ouroboros.Consensus.Peras.Context
   ( StateSupportsPerasEpochContext (..)
-  , dummyPoolDistr
   )
 import Ouroboros.Consensus.Storage.Serialisation
 import Ouroboros.Consensus.Util (ShowProxy (..))
@@ -545,6 +543,7 @@ dualExtValidationErrorMain = \case
   ExtValidationErrorLedger e -> ExtValidationErrorLedger (dualLedgerErrorMain e)
   ExtValidationErrorHeader e -> ExtValidationErrorHeader (castHeaderError e)
   ExtValidationErrorPerasEpochContextResolver e -> ExtValidationErrorPerasEpochContextResolver e
+  ExtValidationErrorLeiosCert e -> ExtValidationErrorLeiosCert e
 
 {-------------------------------------------------------------------------------
   LedgerSupportsProtocol
@@ -578,6 +577,11 @@ instance Bridge m a => LedgerSupportsProtocol (DualBlock m a) where
     protocolLedgerView
       (dualLedgerConfigMain cfg)
       (tickedDualLedgerStateMain state)
+
+  ledgerViewAtTip cfg state =
+    ledgerViewAtTip
+      (dualLedgerConfigMain cfg)
+      (dualLedgerStateMain state)
 
   ledgerViewForecastAt cfg state =
     ledgerViewForecastAt
@@ -745,6 +749,10 @@ instance Bridge m a => LedgerSupportsMempool (DualBlock m a) where
     x <- mkMempoolApplyTxError tickedDualLedgerStateMain txt
     y <- mkMempoolApplyTxError tickedDualLedgerStateAux txt
     Just $ DualGenTxErr x y
+
+  txLeiosMemoizedHashAndBytes = txLeiosMemoizedHashAndBytes . dualGenTxMain
+
+  tickedLedgerMajorProtocolVersionWord16 = tickedLedgerMajorProtocolVersionWord16 . tickedDualLedgerStateMain
 
 instance Bridge m a => TxLimits (DualBlock m a) where
   type TxMeasurePhase1 (DualBlock m a) = TxMeasurePhase1 m
@@ -1236,11 +1244,8 @@ instance
   type MaybeEraIndexedEpochToPerasRoundInfo (DualBlock m a) = EpochToPerasRoundInfo
   toMaybeEraIndexedEpochToPerasRoundInfo _ = forgetEraIndex
   fromMaybeEraIndexedEpochToPerasRoundInfo _ = id
-  getPerasPoolDistrFromLedger _ = dummyPoolDistr
-  getPerasPoolDistrFromTickedLedger _ = dummyPoolDistr
-  getPerasNonceFromHeaderState _ = NeutralNonce
-  getPerasNonceFromTickedHeaderState _ = NeutralNonce
-  mkBoundedPerasEpochContext = error "mkBoundedPerasEpochContext: DualBlock does not support Peras"
+  mkBoundedPerasEpochContextFromTickedState _ _ _ _ = Left "DualBlock does not support Peras"
+  mkBoundedPerasEpochContextFromUntickedState _ _ _ _ = Left "DualBlock does not support Peras"
   mkPerasParamsFromLedger _ _ = Left "DualBlock does not support Peras"
   mkPerasParamsFromTickedLedger _ _ = Left "DualBlock does not support Peras"
 

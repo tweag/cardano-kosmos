@@ -5,13 +5,12 @@
 {-# LANGUAGE NamedFieldPuns #-}
 {-# LANGUAGE TypeApplications #-}
 
--- | One real node, the node under test (NUT), and a mocked environment around
--- it. The @nut@ prefix of names here abbreviates it.
+-- | One real node, the node under test, and a mocked environment around it.
 --
 -- The node is built by the node's own 'initNodeKernel' over a ChainDB on a
 -- mocked filesystem, so the code under test is the node's, not a
--- reimplementation of it. Its block is 'LeiosTestBlock'. It does not forge,
--- since the test gives it no block forging.
+-- reimplementation of it. Its block is 'LeiosTestBlock'. It forges only if the
+-- test calls 'setBlockForging'.
 --
 -- The node's node-to-node applications and the versions it offers them at are
 -- built by the node's own 'mkNodeToNodeApps' and
@@ -26,18 +25,26 @@ module Test.Consensus.Leios.NodeUnderTest
   , NodeVersions
   , PeerAddr (..)
   , Seeds (..)
+  , addBlocks
+  , addBlocksAfter
   , decodePeerAddr
   , encodePeerAddr
   , nodeVersionData
   , defaultNodeUnderTestConfig
   , maxEbBodySize
+  , withJumpingNode
   , withNode
+  , withNodeAgeLimits
+  , withNodeCommittee
   , withNodeForecastingOnly
+  , withNodeOver
+  , withNodeOverDBs
+  , withNodeOverDBsAfterUncleanShutdown
   , withNodeUnderTest
   ) where
 
-import Cardano.Ledger.BaseTypes (Milliseconds32 (..), knownNonZeroBounded)
-import Cardano.Ledger.State (emptyLeiosCommittee)
+import Cardano.Crypto.Leios (LeiosCommittee)
+import Cardano.Ledger.BaseTypes (Milliseconds32 (..), UnitInterval, knownNonZeroBounded)
 import Cardano.Network.Diffusion.Configuration
   ( defaultChainSyncIdleTimeout
   , defaultTxSubmissionLogicVersion
@@ -60,9 +67,14 @@ import Control.ResourceRegistry (ResourceRegistry, withRegistry)
 import Control.Tracer (nullTracer)
 import Data.ByteString.Lazy (ByteString)
 import Data.Hashable (Hashable)
+import Data.Map.Strict (Map)
+import qualified Data.Map.Strict as Map
+import Data.Maybe.Strict (StrictMaybe (SJust, SNothing))
 import Data.Proxy (Proxy (..))
+import Data.Set (Set)
+import qualified Data.Set as Set
 import qualified Network.Mux as Mux
-import Ouroboros.Consensus.Block (SlotNo)
+import Ouroboros.Consensus.Block (SlotNo, WithOrigin (..), blockSlot, getHeader)
 import Ouroboros.Consensus.BlockchainTime
   ( BackoffDelay (..)
   , BlockchainTime
@@ -76,18 +88,32 @@ import Ouroboros.Consensus.Config
   ( DiffusionPipeliningSupport (..)
   , SecurityParam (..)
   , TopLevelConfig
+  , configBlock
   , configLedger
   )
 import Ouroboros.Consensus.Config.SupportsNode (getNetworkMagic, getSystemStart)
 import qualified Ouroboros.Consensus.HardFork.History as HardFork
+import Ouroboros.Consensus.HeaderValidation (certRbInfo)
 import Ouroboros.Consensus.Ledger.Extended (ledgerState)
-import Ouroboros.Consensus.Leios.Protocol (LeiosLedgerView (..))
+import Ouroboros.Consensus.Leios.Acquisitions (LeiosAcquisitions, newLeiosAcquisitions)
+import Ouroboros.Consensus.Leios.Cert (LeiosClaim)
+import Ouroboros.Consensus.Leios.NewValidClaims (NewLeiosValidClaims (..), mkNewLeiosValidClaims)
+import Ouroboros.Consensus.Leios.Protocol (LeiosAnnouncement, LeiosLedgerView (..))
 import Ouroboros.Consensus.Leios.Types (BytesSize)
+import Ouroboros.Consensus.MiniProtocol.ChainSync.Client
+  ( CSJConfig (..)
+  , CSJEnabledConfig (..)
+  )
 import qualified Ouroboros.Consensus.MiniProtocol.ChainSync.Client.HistoricityCheck as HistoricityCheck
 import qualified Ouroboros.Consensus.MiniProtocol.ChainSync.Client.InFutureCheck as InFutureCheck
+import Ouroboros.Consensus.MiniProtocol.LeiosNotify.Client.Announcements.Validation
+  ( LeiosAnnouncementAgeLimits
+  , defaultLeiosAnnouncementAgeLimits
+  )
 import qualified Ouroboros.Consensus.Network.NodeToNode as NTN
 import Ouroboros.Consensus.Node
-  ( mkNodeKernelArgs
+  ( delaySnapshotsOnceCaughtUp
+  , mkNodeKernelArgs
   , mkNodeToNodeApps
   , mkNodeToNodeInitiatorResponderVersions
   , nodeKernelArgsEnforceInvariants
@@ -97,14 +123,15 @@ import Ouroboros.Consensus.Node
 import Ouroboros.Consensus.Node.ExitPolicy (NodeToNodeInitiatorResult)
 import qualified Ouroboros.Consensus.Node.GSM as GSM
 import Ouroboros.Consensus.Node.Genesis
-  ( disableGenesisConfig
+  ( GenesisConfig (..)
+  , disableGenesisConfig
   , mkGenesisNodeKernelArgs
   )
 import Ouroboros.Consensus.Node.NetworkProtocolVersion
   ( BlockNodeToNodeVersion
   , supportedNodeToNodeVersions
   )
-import Ouroboros.Consensus.Node.Tracers (nullTracers)
+import Ouroboros.Consensus.Node.Tracers (Tracers, nullTracers)
 import Ouroboros.Consensus.NodeKernel
   ( NodeKernel
   , NodeKernelArgs (..)
@@ -112,9 +139,10 @@ import Ouroboros.Consensus.NodeKernel
   )
 import Ouroboros.Consensus.Storage.ChainDB.API (ChainDB)
 import qualified Ouroboros.Consensus.Storage.ChainDB.API as ChainDB
+import Ouroboros.Consensus.Storage.ChainDB.API.Types.InvalidBlockPunishment (noPunishment)
 import qualified Ouroboros.Consensus.Storage.ChainDB.Impl.Args as ChainDB
 import Ouroboros.Consensus.Storage.LedgerDB.V2.InMemory (mkInMemoryArgs)
-import Ouroboros.Consensus.Storage.LeiosDB (newLeiosDBInMemory)
+import Ouroboros.Consensus.Storage.LeiosDB (LeiosDbHandle, newLeiosDBInMemory)
 import Ouroboros.Consensus.Util.IOLike
 import Ouroboros.Network.ConnectionId (ConnectionId)
 import qualified Ouroboros.Network.Diffusion.Policies as Diffusion
@@ -132,6 +160,7 @@ import System.FS.API.Types (mkFsPath)
 import System.FS.Sim.MockFS (MockFS)
 import System.FS.Sim.STM (simHasFS)
 import System.Random (StdGen, mkStdGen, random, splitGen)
+import Test.Consensus.Leios.Committee (testCommittee, testQuorumStakeThreshold)
 import Test.Consensus.Leios.TestBlock
 import Test.Util.ChainDB (NodeDBs (..), emptyNodeDBs)
 import Test.Util.FS.Subdirectory (subdirectoryHasFS)
@@ -141,18 +170,26 @@ type Blk = LeiosTestBlock
 
 -- | What a test can vary about the node.
 data NodeUnderTestConfig = NodeUnderTestConfig
-  { nutcSecurityParam :: SecurityParam
-  , nutcLedgerConfig :: LeiosTestLedgerConfig
-  , nutcRandomness :: StdGen
+  { nodeConfigSecurityParam :: SecurityParam
+  , nodeConfigLedger :: LeiosTestLedgerConfig
+  , nodeConfigRandomness :: StdGen
   -- ^ The root of all the test's randomness; see 'Seeds'.
+  , nodeConfigAnnouncementAgeLimits :: LeiosAnnouncementAgeLimits
+  , nodeConfigLastShutDownWasClean :: Bool
+  -- ^ If not, the ChainDB validates all it holds when it opens, as a node's
+  -- does after a crash.
+  , nodeConfigCsj :: CSJConfig
   }
 
 defaultNodeUnderTestConfig :: SecurityParam -> LeiosTestLedgerConfig -> NodeUnderTestConfig
-defaultNodeUnderTestConfig nutcSecurityParam nutcLedgerConfig =
+defaultNodeUnderTestConfig nodeConfigSecurityParam nodeConfigLedger =
   NodeUnderTestConfig
-    { nutcSecurityParam
-    , nutcLedgerConfig
-    , nutcRandomness = mkStdGen 0
+    { nodeConfigSecurityParam
+    , nodeConfigLedger
+    , nodeConfigRandomness = mkStdGen 0
+    , nodeConfigAnnouncementAgeLimits = defaultLeiosAnnouncementAgeLimits
+    , nodeConfigLastShutDownWasClean = True
+    , nodeConfigCsj = CSJDisabled
     }
 
 -- | All the randomness of a Leios node-vs-environment test.
@@ -174,8 +211,8 @@ data Seeds a = Seeds
 splitSeeds :: StdGen -> Seeds StdGen
 splitSeeds = evalState (mapM (\() -> state splitGen) (Seeds () () () () () ()))
 
-nodeSeeds :: NodeUnderTestConfig -> Seeds StdGen
-nodeSeeds = splitSeeds . nutcRandomness
+configSeeds :: NodeUnderTestConfig -> Seeds StdGen
+configSeeds = splitSeeds . nodeConfigRandomness
 
 -- | The peer address these tests use: a peer is just a number.
 newtype PeerAddr = PeerAddr Int
@@ -185,13 +222,55 @@ newtype PeerAddr = PeerAddr Int
 -- | A running node, and the handles a test needs on it for its gray-box
 -- predicates.
 data NodeUnderTest m = NodeUnderTest
-  { nutChainDB :: ChainDB m Blk
-  , nutTopLevelConfig :: TopLevelConfig Blk
-  , nutKernel :: NodeKernel m PeerAddr (ConnectionId ()) Blk
-  , nutApps :: BlockNodeToNodeVersion Blk -> NodeApps m
-  , nutVersions :: NodeVersions m
-  , nutSeeds :: Seeds StdGen
+  { nodeChainDB :: ChainDB m Blk
+  , nodeTopLevelConfig :: TopLevelConfig Blk
+  , nodeKernel :: NodeKernel m PeerAddr (ConnectionId ()) Blk
+  , nodeApps :: BlockNodeToNodeVersion Blk -> NodeApps m
+  , nodeVersions :: NodeVersions m
+  , nodeSeeds :: Seeds StdGen
+  , nodeLeiosAcquisitions :: LeiosAcquisitions m
+  -- ^ Where a test emits the endorser blocks and closures the node
+  -- acquires, as the node's LeiosFetch would.
+  , nodeNewLeiosValidClaims :: STM m (Map LeiosClaim LeiosAnnouncement)
+  -- ^ The claim of each new Leios certification the node's ChainDB has
+  -- validated since the node started, with the announcement it certifies
+  , nodeConnectedPeers :: StrictTVar m (Set PeerAddr)
+  -- ^ The peers the node has a connection to.
   }
+
+-- | Add a chain to the node's ChainDB, oldest first, starting at genesis
+addBlocks :: IOLike m => NodeUnderTest m -> [Blk] -> m ()
+addBlocks node = addBlocksAfter node Origin
+
+-- | Add a chain to the node's ChainDB, oldest first, given its first block's
+-- predecessor
+--
+-- A 'LeiosTestBlock''s ledger view is the same at every slot.
+addBlocksAfter :: IOLike m => NodeUnderTest m -> WithOrigin Blk -> [Blk] -> m ()
+addBlocksAfter node predecessor blks =
+  sequence_ $
+    zipWith
+      ( \prev blk ->
+          ChainDB.addBlock_
+            (nodeChainDB node)
+            noPunishment
+            (certRb prev blk)
+            blk
+      )
+      (predecessor : map NotOrigin blks)
+      blks
+ where
+  cfg = nodeTopLevelConfig node
+  leiosView = SJust (ltlcLeios (configLedger cfg))
+  certRb prev blk = case prev of
+    Origin -> SNothing
+    NotOrigin p ->
+      certRbInfo
+        (configBlock cfg)
+        (getHeader blk)
+        (NotOrigin (blockSlot p))
+        leiosView
+        (latestAnnouncement (getHeader p))
 
 -- | The node's node-to-node applications, at every mini-protocol's bytes.
 type NodeApps m =
@@ -233,32 +312,47 @@ type NodeVersions m =
 -- subdirectory. The ledger and GSM file systems go unused.
 withNodeUnderTest ::
   NodeUnderTestConfig ->
+  Tracers (IOSim s) (ConnectionId PeerAddr) (ConnectionId ()) Blk ->
   NodeDBs (StrictTMVar (IOSim s) MockFS) ->
+  LeiosDbHandle (IOSim s) ->
   (NodeUnderTest (IOSim s) -> IOSim s a) ->
   IOSim s a
-withNodeUnderTest cfg nodeDBs body = do
-  -- What a node with Genesis disabled, the default, runs with.
-  (genesisArgs, updateChainDbArgs) <- mkGenesisNodeKernelArgs disableGenesisConfig
-  let seeds = nodeSeeds cfg
+withNodeUnderTest cfg tracers nodeDBs leiosDB body = do
+  -- Genesis is off, as it is by default, but some tests enable ChainSync
+  -- jumping ('nodeConfigCsj').
+  let genesisConfig = disableGenesisConfig{gcCSJConfig = nodeConfigCsj cfg}
+  (genesisArgs, updateChainDbArgs) <- mkGenesisNodeKernelArgs genesisConfig
+  let seeds = configSeeds cfg
+  hasBeenCaughtUp <- GSM.newHasBeenCaughtUp
+  leiosAcquisitions <- newLeiosAcquisitions
+  newLeiosValidClaims <- mkNewLeiosValidClaims
+  validClaimsSinceStart <- newTVarIO Map.empty
+  let onNewLeiosValidClaim claim ann = do
+        modifyTVar validClaimsSinceStart (Map.insert claim ann)
+        recordNewLeiosValidClaim newLeiosValidClaims claim ann
   -- The ChainDB and the node each get their own resource registry. The node's
   -- registry is nested inside the ChainDB's, and the body runs inside both. So
   -- on the way out, the body finishes first, then the node's threads stop, and
   -- only then does the ChainDB close.
   withRegistry $ \dbRegistry -> do
-    leiosDB <- newLeiosDBInMemory
     bracket
       ( fst
           <$> openChainDB
             dbRegistry
             (topLevelConfigOf cfg)
-            (leiosTestInitExtLedger (nutcLedgerConfig cfg))
+            (leiosTestInitExtLedger (nodeConfigLedger cfg))
             (mountedIn (nodeDBsImm nodeDBs))
             (mountedIn (nodeDBsVol nodeDBs))
             (seedSnapshotDelay seeds)
             (fst (mkInMemoryArgs ()))
             leiosDB
+            leiosAcquisitions
+            onNewLeiosValidClaim
             ChainDB.defaultArgs
-            updateChainDbArgs
+            ( (if nodeConfigLastShutDownWasClean cfg then id else ChainDB.ensureValidateAll)
+                . updateChainDbArgs
+                . delaySnapshotsOnceCaughtUp hasBeenCaughtUp
+            )
       )
       ChainDB.closeDB
       $ \chainDB -> withRegistry $ \kernelRegistry -> do
@@ -266,14 +360,16 @@ withNodeUnderTest cfg nodeDBs body = do
         publicPeerSelectionStateVar <- makePublicPeerSelectionStateVar
         kernelArgs <-
           nodeKernelArgsEnforceInvariants
+            . (\args -> args{leiosAnnouncementAgeLimits = nodeConfigAnnouncementAgeLimits cfg})
             <$> mkNodeKernelArgs
               kernelRegistry
               (mkUnsafeSalt (fst (random (seedBlockFetchSalt seeds))))
+              (0, 1) -- Deterministic cache salt for the simulation.
               (seedGsmAntiThunderingHerd seeds)
               (seedKeepAliveAndPeerSharing seeds)
               (topLevelConfigOf cfg)
               mempty
-              nullTracers
+              tracers
               btime
               nodeSystemTime
               InFutureCheck.defaultClockSkew
@@ -281,24 +377,35 @@ withNodeUnderTest cfg nodeDBs body = do
               (\_getGsmState -> HistoricityCheck.noCheck)
               chainDB
               leiosDB
+              leiosAcquisitions
+              (consumeNewLeiosValidClaims newLeiosValidClaims)
               -- How long the node stays caught up at least, which does not
               -- matter, since it never leaves.
               0
-              -- The node starts caught up, as one that was caught up when it
-              -- last shut down does, and never judges its selection too old, so
-              -- it stays caught up however far the simulated clock runs ahead of
-              -- the test's chain.
+              -- Without ChainSync jumping, the node starts caught up, as one
+              -- that was caught up when it last shut down does, and never judges
+              -- its selection too old, so it stays caught up however far the
+              -- simulated clock runs ahead of the test's chain.
+              --
+              -- ChainSync jumping ignores a peer that connects while the node is
+              -- caught up, so with it, the node instead starts syncing. It stays
+              -- so, since nothing tells it that it has the peers it needs to
+              -- leave.
               Nothing
               GSM.MarkerFileView
                 { GSM.touchMarkerFile = pure ()
                 , GSM.removeMarkerFile = pure ()
-                , GSM.hasMarkerFile = pure True
+                , GSM.hasMarkerFile = pure $ case nodeConfigCsj cfg of
+                    CSJDisabled -> True
+                    CSJEnabled{} -> False
                 }
+              hasBeenCaughtUp
               (pure DontUseBootstrapPeers)
               publicPeerSelectionStateVar
               genesisArgs
               DiffusionPipeliningOn
               Nothing
+              defaultTxSubmissionLogicVersion
               NoTxSubmissionInitDelay
         kernel <- initNodeKernel kernelArgs
         peerMetrics <- newPeerMetric Diffusion.peerMetricsConfiguration
@@ -307,61 +414,144 @@ withNodeUnderTest cfg nodeDBs body = do
                 (seedNodeToNodeApps seeds)
                 NTN.nullTracers
                 defaultChainSyncIdleTimeout
-                disableGenesisConfig
-                defaultTxSubmissionLogicVersion
+                genesisConfig
                 kernelArgs
                 kernel
                 peerMetrics
                 (const encodePeerAddr)
                 (const decodePeerAddr)
+        connectedPeers <- newTVarIO Set.empty
         body
           NodeUnderTest
-            { nutChainDB = chainDB
-            , nutTopLevelConfig = topLevelConfigOf cfg
-            , nutKernel = kernel
-            , nutApps = apps
-            , nutVersions =
+            { nodeChainDB = chainDB
+            , nodeTopLevelConfig = topLevelConfigOf cfg
+            , nodeKernel = kernel
+            , nodeApps = apps
+            , nodeVersions =
                 mkNodeToNodeInitiatorResponderVersions
                   (featureFlags kernelArgs)
                   (miniProtocolParameters kernelArgs)
                   nodeVersionData
                   (supportedNodeToNodeVersions (Proxy @Blk))
                   apps
-            , nutSeeds = seeds
+            , nodeSeeds = seeds
+            , nodeLeiosAcquisitions = leiosAcquisitions
+            , nodeNewLeiosValidClaims = readTVar validClaimsSinceStart
+            , nodeConnectedPeers = connectedPeers
             }
 
 -- | A node whose ledger view forecasts further ahead than any test runs.
 withNode :: (NodeUnderTest (IOSim s) -> IOSim s a) -> IOSim s a
 withNode = withNodeForecastingOnly 100000
 
+-- | 'withNode', with ChainSync jumping, of this many slots at a time.
+withJumpingNode :: SlotNo -> (NodeUnderTest (IOSim s) -> IOSim s a) -> IOSim s a
+withJumpingNode jumpSize body = do
+  nodeDBs <- emptyNodeDBs
+  leiosDB <- newLeiosDBInMemory
+  withNodeUnderTest
+    (forecastingOnly testCommittee testQuorumStakeThreshold 100000)
+      { nodeConfigCsj = CSJEnabled CSJEnabledConfig{csjcJumpSize = jumpSize}
+      }
+    nullTracers
+    nodeDBs
+    leiosDB
+    body
+
 -- | A node whose ledger view forecasts this many slots past its immutable tip.
 withNodeForecastingOnly :: SlotNo -> (NodeUnderTest (IOSim s) -> IOSim s a) -> IOSim s a
 withNodeForecastingOnly range body = do
   nodeDBs <- emptyNodeDBs
-  withNodeUnderTest cfg nodeDBs body
+  leiosDB <- newLeiosDBInMemory
+  withNodeUnderTest
+    (forecastingOnly testCommittee testQuorumStakeThreshold range)
+    nullTracers
+    nodeDBs
+    leiosDB
+    body
+
+-- | 'withNode', but with these announcement age limits.
+withNodeAgeLimits ::
+  LeiosAnnouncementAgeLimits -> (NodeUnderTest (IOSim s) -> IOSim s a) -> IOSim s a
+withNodeAgeLimits limits body = do
+  nodeDBs <- emptyNodeDBs
+  leiosDB <- newLeiosDBInMemory
+  withNodeUnderTest
+    (forecastingOnly testCommittee testQuorumStakeThreshold 100000)
+      { nodeConfigAnnouncementAgeLimits = limits
+      }
+    nullTracers
+    nodeDBs
+    leiosDB
+    body
+
+-- | 'withNodeForecastingOnly', but with this committee in the node's ledger
+-- view, and the largest quorum stake threshold.
+withNodeCommittee ::
+  LeiosCommittee -> SlotNo -> (NodeUnderTest (IOSim s) -> IOSim s a) -> IOSim s a
+withNodeCommittee committee range body = do
+  nodeDBs <- emptyNodeDBs
+  leiosDB <- newLeiosDBInMemory
+  withNodeUnderTest (forecastingOnly committee maxBound range) nullTracers nodeDBs leiosDB body
+
+-- | 'withNode' over the given LeiosDB, which a test can fill before the node
+-- starts.
+withNodeOver :: LeiosDbHandle (IOSim s) -> (NodeUnderTest (IOSim s) -> IOSim s a) -> IOSim s a
+withNodeOver leiosDB body = do
+  nodeDBs <- emptyNodeDBs
+  withNodeOverDBs nodeDBs leiosDB body
+
+-- | 'withNode' over the given databases, which a test can fill before the node
+-- starts, or reuse to restart it.
+withNodeOverDBs ::
+  NodeDBs (StrictTMVar (IOSim s) MockFS) ->
+  LeiosDbHandle (IOSim s) ->
+  (NodeUnderTest (IOSim s) -> IOSim s a) ->
+  IOSim s a
+withNodeOverDBs =
+  withNodeUnderTest
+    (forecastingOnly testCommittee testQuorumStakeThreshold 100000)
+    nullTracers
+
+-- | 'withNodeOverDBs', after a crash of the node that last used the databases.
+withNodeOverDBsAfterUncleanShutdown ::
+  NodeDBs (StrictTMVar (IOSim s) MockFS) ->
+  LeiosDbHandle (IOSim s) ->
+  (NodeUnderTest (IOSim s) -> IOSim s a) ->
+  IOSim s a
+withNodeOverDBsAfterUncleanShutdown =
+  withNodeUnderTest
+    (forecastingOnly testCommittee testQuorumStakeThreshold 100000)
+      { nodeConfigLastShutDownWasClean = False
+      }
+    nullTracers
+
+-- | The configuration of a node whose ledger view has this committee and quorum
+-- stake threshold and forecasts this many slots past its immutable tip.
+forecastingOnly :: LeiosCommittee -> UnitInterval -> SlotNo -> NodeUnderTestConfig
+forecastingOnly committee quorumStakeThreshold range =
+  defaultNodeUnderTestConfig
+    k
+    LeiosTestLedgerConfig
+      { ltlcHardForkParams =
+          HardFork.defaultEraParams k (slotLengthFromSec 1) HardFork.NoPerasEnabled
+      , ltlcForecastRange = range
+      , ltlcLeios =
+          MkLeiosLedgerView
+            { llvCommittee = committee
+            , llvQuorumStakeThreshold = quorumStakeThreshold
+            , llvAnnouncementPeriod = Milliseconds32 1000
+            , llvVotePeriod = Milliseconds32 4000
+            , llvDiffusionPeriod = Milliseconds32 1000
+            , llvMaxEbBodySize = maxEbBodySize
+            , llvMaxEbTxsSize = maxEbBodySize
+            }
+      }
  where
   k = SecurityParam $ knownNonZeroBounded @10
-  cfg =
-    defaultNodeUnderTestConfig
-      k
-      LeiosTestLedgerConfig
-        { ltlcHardForkParams =
-            HardFork.defaultEraParams k (slotLengthFromSec 1) HardFork.NoPerasEnabled
-        , ltlcForecastRange = range
-        , ltlcLeios =
-            MkLeiosLedgerView
-              { llvCommittee = emptyLeiosCommittee
-              , llvQuorumStakeThreshold = maxBound
-              , llvAnnouncementPeriod = Milliseconds32 1000
-              , llvVotePeriod = Milliseconds32 4000
-              , llvDiffusionPeriod = Milliseconds32 1000
-              , llvMaxEbBodySize = maxEbBodySize
-              , llvMaxEbTxsSize = maxEbBodySize
-              }
-        }
 
 -- | The largest endorser block, and total size of the transactions it
--- references, that the NUT's ledger admits.
+-- references, that the node's ledger admits.
 maxEbBodySize :: BytesSize
 maxEbBodySize = 5000
 
@@ -400,8 +590,8 @@ mkBlockchainTime cfg registry chainDB =
       }
 
 topLevelConfigOf :: NodeUnderTestConfig -> TopLevelConfig Blk
-topLevelConfigOf NodeUnderTestConfig{nutcSecurityParam, nutcLedgerConfig} =
-  singleNodeLeiosTestConfig nutcLedgerConfig nutcSecurityParam
+topLevelConfigOf NodeUnderTestConfig{nodeConfigSecurityParam, nodeConfigLedger} =
+  singleNodeLeiosTestConfig nodeConfigLedger nodeConfigSecurityParam
 
 -- | A node's database directory, mounting each database in its own
 -- subdirectory as 'stdMkChainDbHasFS' does, but on a mock file system.

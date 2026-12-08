@@ -25,7 +25,8 @@ module Ouroboros.Consensus.Shelley.Ledger.Block
   , ShelleyHash (..)
 
     -- * Shelley Compatibility
-  , ShelleyCompatible
+  , ShelleyCompatible (..)
+  , bodyLeiosCert
   , mkShelleyBlock
   , mkShelleyHeader
 
@@ -42,6 +43,7 @@ module Ouroboros.Consensus.Shelley.Ledger.Block
   ) where
 
 import qualified Cardano.Crypto.Hash as Crypto
+import Cardano.Crypto.Leios (LeiosCert)
 import Cardano.Ledger.Binary
   ( Annotator (..)
   , DecCBOR (..)
@@ -52,18 +54,24 @@ import Cardano.Ledger.Binary
 import qualified Cardano.Ledger.Binary.Plain as Plain
 import qualified Cardano.Ledger.Block as SL (EraBlockHeader)
 import Cardano.Ledger.Core as SL
-  ( EraBlockBody (..)
-  , eraDecoder
+  ( eraDecoder
   , eraProtVerLow
   , toEraCBOR
   )
-import qualified Cardano.Ledger.Core as SL (TranslationContext)
+import qualified Cardano.Ledger.Core as SL
+  ( BlockBody
+  , TranslationContext
+  , hashBlockBody
+  , txSeqBlockBodyL
+  )
+import Cardano.Ledger.Dijkstra.BlockBody (leiosCertBlockBodyL)
 import Cardano.Ledger.Hashes (HASH)
 import qualified Cardano.Ledger.Shelley.API as SL
 import Cardano.Protocol.Crypto (Crypto)
 import qualified Cardano.Protocol.TPraos.BlockHeader as SL
 import qualified Data.ByteString.Lazy as Lazy
 import Data.Coerce (coerce)
+import Data.Maybe.Strict (StrictMaybe (..), isSJust)
 import Data.Typeable (Typeable)
 import GHC.Generics (Generic)
 import Lens.Micro ((^.))
@@ -81,6 +89,7 @@ import Ouroboros.Consensus.Peras.Context
 import Ouroboros.Consensus.Protocol.Abstract
 import Ouroboros.Consensus.Protocol.Praos.Common
   ( PraosTiebreakerView
+  , WhenLeios
   )
 import Ouroboros.Consensus.Protocol.Signed (SignedHeader)
 import Ouroboros.Consensus.Shelley.Eras
@@ -142,10 +151,21 @@ class
   , -- Peras constraints
     StateSupportsPerasEpochContext (ShelleyBlock proto era)
   , BlockSupportsPeras (ShelleyBlock proto era)
+  , -- Peras certificates need to be serialisable for the PerasCertDB. This
+    -- cannot be discharged by the generic 'SerialiseDiskConstraints' instance,
+    -- as 'PerasCert' only reduces for concrete eras.
+    EncodeDisk (ShelleyBlock proto era) (PerasCert (ShelleyBlock proto era))
+  , DecodeDisk (ShelleyBlock proto era) (PerasCert (ShelleyBlock proto era))
   , MaybeEraIndexedEpochToPerasRoundInfo (ShelleyBlock proto era) ~ EpochToPerasRoundInfo
   , ShelleyPerasCertCompatibleWithLedger proto era
   ) =>
   ShelleyCompatible proto era
+  where
+  -- | The era's 'LeiosEraDict', if the protocol has Leios.
+  --
+  -- A protocol with Leios can have an instance only for an era that has a
+  -- 'LeiosEraDict', so code that has Leios also has the era's Leios fields.
+  protocolLeiosEraDict :: WhenLeios proto (LeiosEraDict era)
 
 instance ConvertRawHash (ShelleyBlock proto era) where
   -- 'HASH' is currently 'Blake2b_256', whose digest is 256 bits, i.e. 32 bytes,
@@ -232,10 +252,17 @@ instance ShelleyCompatible proto era => GetHeader (ShelleyBlock proto era) where
    where
     ShelleyHeader{shelleyHeaderRaw = shelleyHdr} = hdr
     ShelleyBlock{shelleyBlockRaw = SL.Block _ blockBody} = blk
-    bodyContainsCert = blockBodyContainsLeiosCert blockBody
+    bodyContainsCert = isSJust (bodyLeiosCert blockBody)
     bodyContainsTxs = not (null (blockBody ^. SL.txSeqBlockBodyL))
 
   headerIsEBB = const Nothing
+
+-- | The Leios certificate of a block body. Only an era with a 'LeiosEraDict'
+-- has a certificate field.
+bodyLeiosCert :: forall era. ShelleyBasedEra era => SL.BlockBody era -> StrictMaybe LeiosCert
+bodyLeiosCert blockBody = case getLeiosEraDict (Proxy @era) of
+  Just LeiosEraDict -> blockBody ^. leiosCertBlockBodyL
+  Nothing -> SNothing
 
 mkShelleyHeader ::
   ShelleyCompatible proto era =>
@@ -289,14 +316,14 @@ type LedgerPerasCertError = String
 class ShelleyPerasCertCompatibleWithLedger proto era where
   -- | Extract a Peras certificate from a Shelley block body, if present
   extractPerasCertFromShelleyBlockBody ::
-    BlockBody era ->
+    SL.BlockBody era ->
     Either LedgerPerasCertError (Maybe (PerasCert (ShelleyBlock proto era)))
 
   -- | Inject a Peras certificate into a Shelley block body
   injectPerasCertIntoShelleyBlockBody ::
     PerasCert (ShelleyBlock proto era) ->
-    BlockBody era ->
-    BlockBody era
+    SL.BlockBody era ->
+    SL.BlockBody era
 
 {-------------------------------------------------------------------------------
   Conversions

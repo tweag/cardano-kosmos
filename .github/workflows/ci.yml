@@ -48,13 +48,19 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cabal-
 
+      # Evaluate the CI dev shell once; the next steps source it, instead of
+      # each running `nix develop` (which evaluates the flake again).
+      - name: Load CI dev shell
+        run: nix print-dev-env .#ci > "$RUNNER_TEMP/ci-env.sh"
+
       - name: Setup testnet
         env:
           PC_LOG_LEVEL: info 
           BUILDBUDDY_API_KEY: ${{ secrets.BUILDBUDDY_API_KEY }}
           UPLOAD_CACHE: ${{ github.ref == 'refs/heads/main' }}
-        shell: 'nix develop .#with-buck2 -c bash -e {0}'
+        shell: bash -e {0}
         run: |
+          source "$RUNNER_TEMP/ci-env.sh"
           ./scripts/setup-testnet-env.sh devnet-env
         
       - name: Run testnet
@@ -62,6 +68,7 @@ jobs:
           PC_LOG_LEVEL: info 
           BUILDBUDDY_API_KEY: ${{ secrets.BUILDBUDDY_API_KEY }}
           UPLOAD_CACHE: ${{ github.ref == 'refs/heads/main' }}
-        shell: 'nix develop .#with-buck2 -c bash -e {0}'
+        shell: bash -e {0}
         run: |
+          source "$RUNNER_TEMP/ci-env.sh"
           ./scripts/wait-until-peras.sh 300 # non-persistent voter rotation takes some time

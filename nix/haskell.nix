@@ -8,6 +8,7 @@
 , windowsCompilerNixName
 , herald
 , ouroboros-consensus-src
+, cabal-buck2-src
 }:
 let
 
@@ -88,7 +89,12 @@ let
         withHoogle = false;
 
         tools = {
-          cabal-buck2 = "0.6.0.0";
+          # Built from the cabal-buck2-src flake input, since the release
+          # that we need isn't on Hackage.
+          cabal-buck2 = {
+            version = "0.7.0.0";
+            src = cabal-buck2-src;
+          };
         };
 
         # https://github.com/channable/alfred-margaret/pull/76

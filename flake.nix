@@ -19,6 +19,14 @@
       flake = false;
     };
 
+    # cabal-buck2 is built from this source rather than from Hackage. The
+    # package's data files are a copy of the haskell-buck2 rules, which are a
+    # git submodule of the repository, so the submodules are fetched too.
+    cabal-buck2-src = {
+      url = "git+https://github.com/simonmar/cabal-buck2?ref=master&submodules=1";
+      flake = false;
+    };
+
     CHaP = {
       url = "github:intersectmbo/cardano-haskell-packages?ref=index-only";
       flake = false;
@@ -285,6 +293,7 @@
             inherit (final) haskell-nix;
             inherit CHaP incl windowsCompilerNixName;
             ouroboros-consensus-src = input.ouroboros-consensus-src;
+            cabal-buck2-src = input.cabal-buck2-src;
             macOS-security = macOS-security (final.pkgs);
             # buildPlatform, not hostPlatform: herald is a developer tool that
             # runs on the machine, so cross shells (e.g. windows) must not try

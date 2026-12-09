@@ -39,12 +39,15 @@ module Cardano.Benchmarking.Script.Env (
         , askNixSvcOpts
         , askEnvThreads
         , traceDebug
+        , traceWarning
         , traceError
         , traceBenchTxSubmit
         , getBenchTracers
         , setBenchTracers
         , getEnvGenesis
         , setEnvGenesis
+        , getEnvShelleyGenesisDir
+        , setEnvShelleyGenesisDir
         , getEnvKeys
         , setEnvKeys
         , getEnvNetworkId
@@ -61,9 +64,13 @@ module Cardano.Benchmarking.Script.Env (
         , setEnvWallets
         , getEnvSummary
         , setEnvSummary
+        , ScriptSet (..)
+        , getEnvScriptSet
+        , getEnvScriptSets
+        , setEnvScriptSet
 ) where
 
-import           Cardano.Api (File (..), SocketPath)
+import           Cardano.Api (File (..), ScriptInAnyLang, SocketPath, TxIn)
 
 import           Cardano.Benchmarking.GeneratorTx
 import qualified Cardano.Benchmarking.LogTypes as Tracer
@@ -75,11 +82,13 @@ import           Cardano.Logging
 import           Cardano.Network.NodeToClient (IOManager)
 import           Cardano.Node.Protocol.Types (SomeConsensusProtocol)
 import           Cardano.TxGenerator.PlutusContext (PlutusBudgetSummary)
+import           Cardano.TxGenerator.ScriptVariants (VariantIx)
 import           Cardano.TxGenerator.Setup.NixService as Nix (NixServiceOptions)
 import           Cardano.TxGenerator.Types (TxGenError (..))
 
 import           Prelude
 
+import           Control.Concurrent.MVar (MVar)
 import           Control.Concurrent.STM (STM)
 import qualified Control.Concurrent.STM as STM (TVar, atomically, newTVar, readTVar, writeTVar)
 import           Control.Monad.IO.Class
@@ -101,25 +110,39 @@ data Env = Env { -- | 'Cardano.Api.ProtocolParameters' is ultimately
                  -- a sort of custom 'Maybe'.
                  protoParams :: Maybe ProtocolParameterMode
                , envGenesis :: Maybe ShelleyGenesis
+               , envShelleyGenesisDir :: Maybe FilePath
                , envProtocol :: Maybe SomeConsensusProtocol
                , envNetworkId :: Maybe NetworkId
                , envSocketPath :: Maybe FilePath
                , envKeys :: Map String (SigningKey PaymentKey)
                , envWallets :: Map String WalletRef
                , envSummary :: Maybe PlutusBudgetSummary
+               , envScriptSets :: Map String ScriptSet
                }
+
+-- | The variants of a script, built by
+-- 'Cardano.Benchmarking.Script.Types.DefineScriptSet', and the reference
+-- outputs 'Cardano.Benchmarking.Script.Types.PublishScripts' has created for
+-- them, by variant. Outputs are recorded when their transaction is built, like
+-- the funds in a wallet.
+data ScriptSet = ScriptSet
+  { scriptSetVariants   :: ![ScriptInAnyLang]
+  , scriptSetReferences :: !(MVar (Map VariantIx TxIn))
+  }
 -- | `Env` uses `Maybe` to represent values that might be uninitialized.
 -- This being empty means `Nothing` is used across the board, along with
 -- all of the `Map.Map` structures being `Map.empty`.
 emptyEnv :: Env
 emptyEnv = Env { protoParams = Nothing
                , envGenesis = Nothing
+               , envShelleyGenesisDir = Nothing
                , envKeys = Map.empty
                , envProtocol = Nothing
                , envNetworkId = Nothing
                , envSocketPath = Nothing
                , envWallets = Map.empty
                , envSummary = Nothing
+               , envScriptSets = Map.empty
                }
 
 newEnvConsts :: IOManager -> Maybe Nix.NixServiceOptions -> STM Tracer.EnvConsts
@@ -192,6 +215,11 @@ setBenchTracers val = do
 setEnvGenesis :: ShelleyGenesis -> ActionM ()
 setEnvGenesis val = modifyEnv (\e -> e { envGenesis = Just val })
 
+-- | Write accessor for `envShelleyGenesisDir`: the directory containing the
+-- Shelley genesis file, which extraConfig file injections resolve against.
+setEnvShelleyGenesisDir :: FilePath -> ActionM ()
+setEnvShelleyGenesisDir val = modifyEnv (\e -> e { envShelleyGenesisDir = Just val })
+
 -- | Write accessor for `envKeys`.
 setEnvKeys :: String -> SigningKey PaymentKey -> ActionM ()
 setEnvKeys key val = modifyEnv (\e -> e { envKeys = Map.insert key val (envKeys e) })
@@ -217,6 +245,10 @@ setEnvThreads abc = do
 -- | Write accessor for `envWallets`.
 setEnvWallets :: String -> WalletRef -> ActionM ()
 setEnvWallets key val = modifyEnv (\e -> e { envWallets = Map.insert key val (envWallets e) })
+
+-- | Write accessor for `envScriptSets`.
+setEnvScriptSet :: String -> ScriptSet -> ActionM ()
+setEnvScriptSet key val = modifyEnv (\e -> e { envScriptSets = Map.insert key val (envScriptSets e) })
 
 -- | Write accessor for `envSummary`.
 setEnvSummary :: PlutusBudgetSummary -> ActionM ()
@@ -266,6 +298,10 @@ getBenchTracers = do
 getEnvGenesis :: ActionM ShelleyGenesis
 getEnvGenesis = getEnvVal envGenesis "Genesis"
 
+-- | Read accessor for `envShelleyGenesisDir`.
+getEnvShelleyGenesisDir :: ActionM FilePath
+getEnvShelleyGenesisDir = getEnvVal envShelleyGenesisDir "ShelleyGenesisDir"
+
 -- | Read accessor for `envKeys`.
 getEnvKeys :: String -> ActionM (SigningKey PaymentKey)
 getEnvKeys = getEnvMap envKeys
@@ -292,6 +328,14 @@ getEnvThreads = do
 getEnvWallets :: String -> ActionM WalletRef
 getEnvWallets = getEnvMap envWallets
 
+-- | Read accessor for `envScriptSets`.
+getEnvScriptSet :: String -> ActionM ScriptSet
+getEnvScriptSet = getEnvMap envScriptSets
+
+-- | All script sets, by name.
+getEnvScriptSets :: ActionM (Map String ScriptSet)
+getEnvScriptSets = lift (RWS.gets envScriptSets)
+
 -- | Read accessor for `envSummary`.
 getEnvSummary :: ActionM (Maybe PlutusBudgetSummary)
 getEnvSummary = lift (RWS.gets envSummary)
@@ -305,6 +349,10 @@ traceBenchTxSubmit tag msg = do
 -- | Submit an error message to the `Tracer.BenchTracers`.
 traceError :: String -> ActionM ()
 traceError = traceBenchTxSubmit (Tracer.TraceBenchTxSubError . Text.pack)
+
+-- | Submit a warning to the `Tracer.BenchTracers`.
+traceWarning :: String -> ActionM ()
+traceWarning = traceBenchTxSubmit (Tracer.TraceBenchTxSubWarning . Text.pack)
 
 -- | Submit a debug message to the `Tracer.BenchTracers`.
 traceDebug :: String -> ActionM ()

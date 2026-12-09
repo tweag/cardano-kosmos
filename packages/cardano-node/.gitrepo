@@ -4,9 +4,9 @@
 ; git-subrepo command. See https://github.com/ingydotnet/git-subrepo#readme
 ;
 [subrepo]
-	remote = git@github.com:tweag/cardano-node.git
-	branch = df5e84e85ebbb4012fced1e7af010161449aa80d
-	commit = df5e84e85ebbb4012fced1e7af010161449aa80d
-	parent = 16bb80cda4b90659078e44e1da70bc2b2175429f
+	remote = git@github.com:IntersectMBO/cardano-node.git
+	branch = dd57d0dbe258dc39e6938bc8b5c526e59b7d759f
+	commit = dd57d0dbe258dc39e6938bc8b5c526e59b7d759f
+	parent = 705137bf5c66c8bad78ffbb896f56eb5d00748d8
 	method = merge
 	cmdver = 0.4.9

@@ -1,8 +1,9 @@
-{-# OPTIONS_GHC -Wno-deprecations #-}
 {-# LANGUAGE DerivingStrategies #-}
+{-# LANGUAGE FlexibleContexts #-}
 {-# LANGUAGE NamedFieldPuns #-}
 {-# LANGUAGE RankNTypes #-}
 {-# LANGUAGE ScopedTypeVariables #-}
+{-# LANGUAGE TupleSections #-}
 {-# LANGUAGE TypeApplications #-}
 
 {- HLINT ignore "Use map with tuple-section" -}
@@ -12,6 +13,7 @@
 module Cardano.TxGenerator.Genesis
   ( genesisInitialFunds
   , genesisInitialFundForKey
+  , genesisWithResolvedInitialFunds
   , genesisTxInput
   , genesisExpenditure
   , genesisSecureInitialFund
@@ -20,20 +22,31 @@ module Cardano.TxGenerator.Genesis
 where
 
 import           Cardano.Api hiding (ShelleyGenesis)
+import           Cardano.Api.Compatible (CompatibleTxBodyContent (..), createCompatibleTx,
+                   defaultCompatibleTxBodyContent)
+import qualified Cardano.Api.Compatible as Compatible (addWitnesses)
+import qualified Cardano.Api.Experimental as Exp
+import qualified Cardano.Api.Experimental.Tx as Exp
 
 import           Cardano.Ledger.BaseTypes (StrictMaybe (..))
 import qualified Cardano.Ledger.Coin as L
+import qualified Cardano.Ledger.Core as L (bodyTxL)
 import           Cardano.Ledger.Shelley.API (Addr (..))
-import           Cardano.Ledger.Shelley.Genesis (InjectionData (..), ShelleyExtraConfig (..))
+import           Cardano.Ledger.Shelley.Genesis (InjectionData (..), ShelleyExtraConfig (..),
+                   foldInjectionData)
 import           Cardano.TxGenerator.Fund
 import           Cardano.TxGenerator.Types
 import           Cardano.TxGenerator.Utils
+import           Cardano.TxGenerator.UTxO (mkTxOutToAddress)
 import           Ouroboros.Consensus.Shelley.Node (validateGenesis)
 
-import           Data.Bifunctor (bimap, second)
-import           Data.Function ((&))
+import           Control.Exception (SomeException, displayException, evaluate, try)
+import           Data.Bifunctor (first)
 import           Data.List (find)
-import qualified Data.ListMap as ListMap (toList)
+import qualified Data.ListMap as ListMap (fromList, toList)
+import           Lens.Micro ((^.))
+import           System.FS.API.Types (MountPoint (..))
+import           System.FS.IO (ioHasFS)
 
 
 genesisValidate ::  ShelleyGenesis -> Either String ()
@@ -46,16 +59,13 @@ genesisSecureInitialFund :: forall era. IsShelleyBasedEra era =>
   -> SigningKey PaymentKey
   -> SigningKey PaymentKey
   -> TxGenTxParams
-  -> Either TxGenError (Tx era, Fund)
+  -> Either TxGenError (Exp.SignedTx era, Fund)
 genesisSecureInitialFund networkId genesis srcKey destKey TxGenTxParams{txParamFee, txParamTTL} = do
   mFund <- genesisInitialFundForKey @era networkId genesis srcKey
   case mFund of
     Nothing             -> Left $ TxGenError "genesisSecureInitialFund: no fund found for given key in genesis"
     Just (_, lovelace)  ->
-      let
-        txOutValue :: TxOutValue era
-        txOutValue = lovelaceToTxOutValue (shelleyBasedEra @era) $ lovelace - txParamFee
-      in genesisExpenditure networkId srcKey destAddr txOutValue txParamFee txParamTTL destKey
+      genesisExpenditure networkId srcKey destAddr (lovelace - txParamFee) txParamFee txParamTTL destKey
   where
     destAddr = keyAddress @era networkId destKey
 
@@ -86,9 +96,39 @@ embeddedInitialFunds g =
           Left $ TxGenError "genesisInitialFunds: both initialFunds and extraConfig.initialFunds are populated; please use only one source"
       EmbeddedInjection lm -> Right (ListMap.toList lm)
       InjectionFromFile{}  ->
-        Left $ TxGenError "genesisInitialFunds: file-based initial-funds injection is unsupported; expected embedded funds in extraConfig.initialFunds or initialFunds"
+        Left $ TxGenError "genesisInitialFunds: unresolved file-based initial-funds injection; use genesisWithResolvedInitialFunds"
  where
   legacy = ListMap.toList $ sgInitialFunds g
+
+-- | 'genesisWithResolvedInitialFunds' runs a pure computation on the genesis with a
+-- file-based @extraConfig.initialFunds@ injection resolved into an embedded
+-- one, so the pure functions in this module can consume it unchanged. Any other
+-- genesis is passed to the computation as is.
+--
+-- The first argument is the directory containing the Shelley genesis file; the
+-- node mounts its 'System.FS.API.HasFS' for injection files at that same
+-- directory, and reading, hashing and parsing are delegated to ledger's
+-- 'foldInjectionData', so resolution matches the node's.
+--
+-- The resolved genesis never escapes: the caller's genesis keeps its original
+-- field, and the result is forced to WHNF before returning, so the (potentially
+-- huge) resolved funds become garbage right after. However, if the result @a@
+-- keeps a reference to the resolved genesis or its funds -- directly, or via a
+-- thunk not yet evaluated -- they stay on the heap for as long as @a@ is
+-- reachable; e.g. throughout the process lifetime when @a@ is stored in a
+-- long-lived environment.
+genesisWithResolvedInitialFunds :: FilePath -> ShelleyGenesis -> (ShelleyGenesis -> Either TxGenError a) -> IO (Either TxGenError a)
+genesisWithResolvedInitialFunds shelleyGenesisDir g k =
+  case sgExtraConfig g of
+    SJust extraConfig | source@InjectionFromFile{} <- secInitialFunds extraConfig -> do
+      let hasFS = ioHasFS (MountPoint shelleyGenesisDir)
+      res <- try @SomeException $ foldInjectionData hasFS source (flip (:)) []
+      case res of
+        Left err    -> pure $ Left $ TxGenError $ "genesisWithResolvedInitialFunds: " ++ displayException err
+        Right funds ->
+          let embedded = EmbeddedInjection $ ListMap.fromList $ reverse funds
+          in evaluate $ k g { sgExtraConfig = SJust extraConfig { secInitialFunds = embedded } }
+    _ -> evaluate (k g)
 
 genesisInitialFundForKey :: forall era. IsShelleyBasedEra era
   => NetworkId
@@ -110,50 +150,56 @@ genesisTxInput networkId
     . getVerificationKey
     . castKey
 
-genesisExpenditure ::
+genesisExpenditure :: forall era.
      IsShelleyBasedEra era
   => NetworkId
   -> SigningKey PaymentKey
   -> AddressInEra era
-  -> TxOutValue era
+  -> L.Coin
   -> L.Coin
   -> SlotNo
   -> SigningKey PaymentKey
-  -> Either TxGenError (Tx era, Fund)
+  -> Either TxGenError (Exp.SignedTx era, Fund)
 genesisExpenditure networkId inputKey addr value fee ttl outputKey
-  = second (\tx -> (tx, Fund $ InAnyCardanoEra cardanoEra $ fund tx)) eTx
+  = (\tx -> (tx, Fund $ InAnyCardanoEra (cardanoEra @era) $ fund $ txIdFromSignedTx tx)) <$> eTx
  where
-  eTx         = mkGenesisTransaction (castKey inputKey) ttl fee [pseudoTxIn] [txout]
-  txout       = TxOut addr value TxOutDatumNone ReferenceScriptNone
+  eTx         = mkGenesisTransaction (shelleyBasedEra @era) (castKey inputKey) ttl fee [pseudoTxIn] [txout]
+  txout       = mkTxOutToAddress addr value
   pseudoTxIn  = genesisTxInput networkId inputKey
 
-  fund tx = FundInEra {
-    _fundTxIn = TxIn (getTxId $ getTxBody tx) (TxIx 0)
-  , _fundWitness = KeyWitness KeyWitnessForSpending
+  fund txid = FundInEra {
+    _fundTxIn = TxIn txid (TxIx 0)
+  , _fundWitness = Exp.AnyKeyWitnessPlaceholder
   , _fundVal  = value
   , _fundSigningKey = Just outputKey
   }
 
-mkGenesisTransaction :: forall era .
-     IsShelleyBasedEra era
-  => SigningKey GenesisUTxOKey
+-- | Builds and signs the genesis-import transaction, for every era, with
+-- 'Cardano.Api.Compatible.createCompatibleTx'.
+-- The TTL is passed through as 'compatibleTxValidityUpperBound'.
+mkGenesisTransaction ::
+     ShelleyBasedEra era
+  -> SigningKey GenesisUTxOKey
   -> SlotNo
   -> L.Coin
   -> [TxIn]
-  -> [TxOut CtxTx era]
-  -> Either TxGenError (Tx era)
-mkGenesisTransaction key ttl fee txins txouts
-  = bimap
-      ApiError
-      (\b -> signShelleyTransaction (shelleyBasedEra @era) b [WitnessGenesisUTxOKey key])
-      (createTransactionBody (shelleyBasedEra @era) txBodyContent)
- where
-  txBodyContent = defaultTxBodyContent shelleyBasedEra
-    & setTxIns (zip txins $ repeat $ BuildTxWith $ KeyWitness KeyWitnessForSpending)
-    & setTxOuts txouts
-    & setTxFee (mkTxFee fee)
-    & setTxValidityLowerBound TxValidityNoLowerBound
-    & setTxValidityUpperBound (mkTxValidityUpperBound ttl)
+  -> [Exp.TxOut (ShelleyLedgerEra era)]
+  -> Either TxGenError (Exp.SignedTx era)
+mkGenesisTransaction sbe key ttl fee txins txouts =
+  shelleyBasedEraConstraints sbe $ do
+    let bodyContent = (defaultCompatibleTxBodyContent sbe)
+          { compatibleTxIns = map (, Exp.AnyKeyWitnessPlaceholder) txins
+          , compatibleTxOuts = txouts
+          , compatibleTxFee = fee
+          , compatibleTxValidityUpperBound = Just ttl
+          }
+    unsignedTx@(ShelleyTx _ unsignedLedgerTx) <-
+      first ApiError $
+        createCompatibleTx sbe bodyContent
+    let ledgerBody = unsignedLedgerTx ^. L.bodyTxL
+        witVKey = makeShelleyKeyWitness' sbe ledgerBody (WitnessGenesisUTxOKey key)
+        ShelleyTx _ signedLedgerTx = Compatible.addWitnesses [witVKey] unsignedTx
+    Right $ Exp.SignedTx signedLedgerTx
 
 castKey :: SigningKey PaymentKey -> SigningKey GenesisUTxOKey
 castKey (PaymentSigningKey skey) = GenesisUTxOSigningKey skey

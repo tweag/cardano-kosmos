@@ -151,6 +151,25 @@
         "type": "github"
       }
     },
+    "cabal-buck2-src": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1796730860,
+        "narHash": "sha256-dyL8eurOrpgXissWCdAGj83TMY16b/KEbVE8M6B7Mv8=",
+        "ref": "master",
+        "rev": "0794720347395b853fbfac4327462019325d1520",
+        "revCount": 162,
+        "submodules": true,
+        "type": "git",
+        "url": "https://github.com/simonmar/cabal-buck2"
+      },
+      "original": {
+        "ref": "master",
+        "submodules": true,
+        "type": "git",
+        "url": "https://github.com/simonmar/cabal-buck2"
+      }
+    },
     "cardano-dev": {
       "inputs": {
         "haskellNix": "haskellNix",
@@ -1424,6 +1443,7 @@
     "root": {
       "inputs": {
         "CHaP": "CHaP",
+        "cabal-buck2-src": "cabal-buck2-src",
         "cardano-dev": "cardano-dev",
         "customConfig": "customConfig",
         "empty-flake": "empty-flake",

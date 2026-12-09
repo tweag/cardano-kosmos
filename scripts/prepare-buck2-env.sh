@@ -4,7 +4,38 @@ set -e
 
 echo "Preparing buck2 setup"
 
+# The revision of the haskell-buck2 rules that cabal-buck2 sets up the build
+# with. It must be for the same release of cabal-buck2 as the one in the
+# shell, because the rules refuse files that another release generated.
+HASKELL_BUCK2_REPO=https://github.com/tweag-ev-ak/haskell-buck2.git
+HASKELL_BUCK2_REV=00c94f7441c307a18f466463b6a6096fe7214b81
+
+# Put a git checkout of the rules at ./buck2. cabal-buck2 replaces ./buck2
+# with its own copy of the rules only when the directory holds the marker
+# file .cabal-buck2-unpacked, which a git checkout doesn't have.
+checkout_haskell_buck2() {
+  if [ -e buck2 ] && [ ! -d buck2/.git ]; then
+    if [ -f buck2/.cabal-buck2-unpacked ]; then
+      # cabal-buck2 unpacked this copy itself, so nothing is lost by
+      # deleting it.
+      rm -rf buck2
+    else
+      echo "buck2/ is neither a git checkout nor a copy that cabal-buck2 unpacked; move it away and try again" >&2
+      exit 1
+    fi
+  fi
+  if [ ! -d buck2 ]; then
+    git init -q buck2
+    git -C buck2 remote add origin "$HASKELL_BUCK2_REPO"
+  fi
+  if [ "$(git -C buck2 rev-parse -q --verify HEAD)" != "$HASKELL_BUCK2_REV" ]; then
+    git -C buck2 fetch -q --depth 1 origin "$HASKELL_BUCK2_REV"
+    git -C buck2 checkout -q --detach "$HASKELL_BUCK2_REV"
+  fi
+}
+
 if [ ! -d third-party ]; then
+  checkout_haskell_buck2
   cabal update
   cabal-buck2 --enable-tests --source-deps
 

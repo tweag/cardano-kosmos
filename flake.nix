@@ -214,9 +214,50 @@
             freshPkgs.envoy-bin
           ];
         });
+        # The haskell-buck2 rules that scripts/prepare-buck2-env.sh checks out
+        # need the buck2 release that BUCK2_RELEASE in buck2/version.bzl
+        # names. An older buck2 fails while it loads the prelude. That
+        # release can be newer than the one in nixpkgs, so the nixpkgs
+        # package is overridden to download it instead. When the rules move
+        # to another buck2 release, update the version and the hashes here.
+        # `nix store prefetch-file <url>` prints the hash of a binary.
+        buck2 = let
+          version = "2026-12-01";
+          hashes = {
+            aarch64-unknown-linux-gnu = {
+              buck2 = "sha256-Zaymrfrm1WZC6rWe7x9c1p8Ujo+L7y62AaCWNnR4Kh8=";
+              rust-project = "sha256-5tFAHbDBNG3AKqxaRF/SkC29SDHkR969YDPpVjApDrA=";
+              starlark_fmt = "sha256-bCKCCiMJHe4yQNr3aM4A2jSWMrne+qFdpov0vtRZvb8=";
+            };
+            x86_64-unknown-linux-gnu = {
+              buck2 = "sha256-vugRe3kLa/OfbJSuLE46EQXblAwv1O3i6GJLNKyw2Og=";
+              rust-project = "sha256-5UVQi7nYj2FLQHhEEumv+YQEhpcDvL69XK9/LyEm48E=";
+              starlark_fmt = "sha256-wu88gItm2nK+hbhopos9J8/W0/1z330UEIIuPA32T7g=";
+            };
+            aarch64-apple-darwin = {
+              buck2 = "sha256-S8XMu5u1NiORtQCXNeavsw9Zs7IkB92vWBm1ZtZ4+Tc=";
+              rust-project = "sha256-TfEIqTpZUVmEaBxMW5H/D4ZozWenwqpmmSaHTzmogD8=";
+              starlark_fmt = "sha256-bW4n3P2n/BaemOjiXEj1ZqHvJj6///V4OGMZkgf5QMM=";
+            };
+          };
+          # buck2 publishes binaries for these platforms only.
+          platform = {
+            aarch64-linux = "aarch64-unknown-linux-gnu";
+            x86_64-linux = "x86_64-unknown-linux-gnu";
+            aarch64-darwin = "aarch64-apple-darwin";
+          }.${system};
+        in
+          freshPkgs.buck2.overrideAttrs (old: {
+            inherit version;
+            srcs = map (binary:
+              freshPkgs.fetchurl {
+                url = "https://github.com/facebook/buck2/releases/download/${version}/${binary}-${platform}.zst";
+                hash = hashes.${platform}.${binary};
+              }) ["buck2" "rust-project" "starlark_fmt"];
+          });
         with-buck2 = extendedShell.overrideAttrs (attrs: {
           nativeBuildInputs = (attrs.nativeBuildInputs or []) ++ [
-            freshPkgs.buck2
+            buck2
           ];
 
           shellHook = ''

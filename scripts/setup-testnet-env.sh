@@ -77,6 +77,7 @@ read -r \
   proxy_mode \
   ip \
   node_ports_base \
+  peras_genesis \
   < <(echo $testnet_config | jq -r '[
     .nodes_arg,
     .testnet_magic,
@@ -90,7 +91,8 @@ read -r \
     
     .proxy,
     .ip,
-    .node_ports_base
+    .node_ports_base,
+    (.genesis.peras | tojson)
   ] | @tsv')
 
 echo "Running cardano_testnet create-env"
@@ -105,6 +107,7 @@ echo "Running cardano_testnet create-env"
 # generated config files
 shelleyGenesisFile="${DEVENV_PATH}/shelley-genesis.json"
 byronGenesisFile="${DEVENV_PATH}/byron-genesis.json"
+dijkstraGenesisFile="${DEVENV_PATH}/dijkstra-genesis.json"
 configurationFile="${DEVENV_PATH}/configuration.yaml"
 
 echo "Changing genesis params"
@@ -117,6 +120,17 @@ jq ".securityParam = $security_param_k |
     .extraConfig.initialFunds = $new_initial_funds" $shelleyGenesisFile | sponge $shelleyGenesisFile
 
 jq ".protocolConsts.k = $security_param_k" $byronGenesisFile | sponge $byronGenesisFile
+
+# create-testnet-data writes the full PlutusV4 parameter list, but the ledger's
+# Dijkstra genesis decoder only accepts the initial 251 parameters.
+jq --argjson peras "$peras_genesis" \
+  '.plutusV4CostModel |= .[:251] |
+   .perasCertBoost = $peras.cert_boost |
+   .perasHealingFactor = $peras.healing_factor |
+   .perasMinCandidateBlockAge = $peras.min_candidate_block_age_slots |
+   .perasTargetCommitteeSize = $peras.target_committee_size |
+   .perasQuorumThresholdSafetyMargin = $peras.quorum_threshold_safety_margin |
+   .perasBootstrapRound = $peras.bootstrap_round' $dijkstraGenesisFile | sponge $dijkstraGenesisFile
 
 echo "Changing configuration params"
 

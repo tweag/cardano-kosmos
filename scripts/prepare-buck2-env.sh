@@ -97,9 +97,12 @@ prebuilt_cxx_library(
 )
 EOF
 
-  # Add the usage of static zlib-c to haskell_prebuilt_library zlib
-  sed -i "/name = 'zlib',/,/^)/ { /':bytestring',/a\        ':zlib-c',
+  # Add the usage of static zlib-c to the haskell_prebuilt_library of zlib and
+  # of digest, which calls zlib's crc32 too
+  for lib in zlib digest; do
+    sed -i "/name = '$lib',/,/^)/ { /':bytestring',/a\        ':zlib-c',
 }" third-party/haskell/BUCK
+  done
 fi
 
 echo "

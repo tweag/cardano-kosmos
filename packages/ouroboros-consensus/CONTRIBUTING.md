@@ -401,9 +401,9 @@ The core contributors to consensus codebase are:
 
 -   [Damian Nadales](https://github.com/dnadales)
 
--   [Georgy Lukyanov](https://github.com/geo2a)
-
 -   [Drazen Popovic](https://github.com/bladyjoker)
+
+-   [Sebastian Nagel](https://github.com/ch1bo)
 
 # Code of conduct
 

@@ -517,7 +517,7 @@ implVerifyVote committee = \case
 -- | Compute the *normalized* vote weight of a committee member
 --
 -- Computation of the absolute vote weight follows the implementation note at
--- https://github.com/tweag/cardano-peras/blob/main/docs/weighted_fait_accompli_impl_note_2025_02.pdf
+-- https://github.com/tweag/cardano-peras/blob/main/docs/weighted_fait_accompli_impl_note_2026_02.pdf
 --
 -- We then normalize the absolute vote weight of the member by dividing by the
 -- total absolute stake (equal to the _targeted_ total absolute vote weight).
@@ -572,15 +572,21 @@ implEligiblePartyVoteWeight committee = \case
   -- absolute stake.
   -- So the normalized vote weight can be obtained by dividing the absolute vote
   -- weight of the voter by the total absolute stake.
+  -- NOTE: since non-persistent seats are granted by local sortition, the total
+  -- normalized vote weight across all voters of a given election is random:
+  -- it equals 1 in expectation, but can be slightly above or below.
   mkNormalizedVoteWeightFromAbsoluteVoteWeight absoluteVoteWeight =
-    -- Ensure the normalized vote weight is clamped between 0 and 1.
-    -- In particular, in extremely unlucky/skewed scenarios, a non-persistent
-    -- voter could obtain so much seats that its resulting absolute vote weight
-    -- would exceed the total stake, hence the need for clamping.
+    -- Ensure the normalized vote weight is clamped between 0 (implicitly true
+    -- since the input is positive) and 1.
+    -- The reason is that in extremely unlucky/skewed scenarios, a
+    -- non-persistent voter could obtain so much seats that its resulting
+    -- absolute vote weight would exceed the total stake, so the raw ratio would
+    -- exceed 1. Hence the need for clamping to 1.
+    -- Note that in such a case, even with clamping, the voter would still have
+    -- enough voting weight to reach quorum by itself.
     VoteWeight $
-      max 0 $
-        min 1 $
-          absoluteVoteWeight / (totPersistentStake + totNonPersistentStake)
+      min 1 $
+        absoluteVoteWeight / (totPersistentStake + totNonPersistentStake)
 
 -- | Forge a certificate attesting the winner of a given election
 implForgeCert ::

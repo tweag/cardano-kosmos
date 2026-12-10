@@ -304,6 +304,19 @@ instance
     f idx (FlipTickedLedgerState tlst) =
       K $ injectApplyTxErr idx <$> mkMempoolApplyTxError tlst txt
 
+  txLeiosMemoizedHashAndBytes =
+    hcollapse
+      . hcmap proxySingle (K . txLeiosMemoizedHashAndBytes)
+      . getOneEraGenTx
+      . getHardForkGenTx
+
+  tickedLedgerMajorProtocolVersionWord16 (TickedHardForkLedgerState _transition hardForkState) =
+    hcollapse $
+      hcmap
+        proxySingle
+        (\(FlipTickedLedgerState tlst) -> K (tickedLedgerMajorProtocolVersionWord16 tlst))
+        hardForkState
+
 instance CanHardFork xs => TxLimits (HardForkBlock xs) where
   type TxMeasurePhase1 (HardForkBlock xs) = HardForkTxMeasurePhase1 xs
   type TxMeasurePhase2 (HardForkBlock xs) = HardForkTxMeasurePhase2 xs
@@ -575,26 +588,6 @@ instance CanHardFork xs => HasTxId (GenTx (HardForkBlock xs)) where
 instance CanHardFork xs => HasRawTxId (TxId (GenTx (HardForkBlock xs))) where
   type RawTxId (TxId (GenTx (HardForkBlock xs))) = ShortByteString
   getRawTxId = rawHashNS . getOneEraGenTxId . getHardForkGenTxId
-
-{-------------------------------------------------------------------------------
-  HasTxs
-
-  This is not required by consensus itself, but is required by RunNode.
--------------------------------------------------------------------------------}
-
-instance All HasTxs xs => HasTxs (HardForkBlock xs) where
-  extractTxs =
-    hcollapse
-      . hcimap (Proxy @HasTxs) aux
-      . getOneEraBlock
-      . getHardForkBlock
-   where
-    aux ::
-      HasTxs blk =>
-      Index xs blk ->
-      I blk ->
-      K [GenTx (HardForkBlock xs)] blk
-    aux index = K . map (injectNS' (Proxy @GenTx) index) . extractTxs . unI
 
 {-------------------------------------------------------------------------------
   Auxiliary

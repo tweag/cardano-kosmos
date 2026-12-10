@@ -57,12 +57,15 @@ module Ouroboros.Consensus.Node
   , ChainSyncIdleTimeout (..)
 
     -- * Internal helpers
+  , delaySnapshotsOnceCaughtUp
   , mkNodeKernelArgs
   , nodeKernelArgsEnforceInvariants
   , openChainDB
   ) where
 
 import Cardano.Base.FeatureFlags (CardanoFeatureFlag)
+import Cardano.Crypto.Seed (readSeedFromSystemEntropy, runMonadRandomWithSeed)
+import Cardano.Crypto.Util (getRandomWord64)
 import qualified Cardano.Network.Diffusion as Cardano.Diffusion
 import Cardano.Network.Diffusion.Configuration (ChainSyncIdleTimeout (..))
 import qualified Cardano.Network.Diffusion.Configuration as Diffusion
@@ -78,11 +81,10 @@ import Cardano.Network.NodeToClient
 import Cardano.Network.NodeToNode
   ( DiffusionMode (..)
   , ExceptionInHandler (..)
-  , MiniProtocolParameters
+  , MiniProtocolParameters (..)
   , NodeToNodeVersionData (..)
   , RemoteAddress
-  , blockFetchPipeliningMax
-  , defaultMiniProtocolParameters
+  , mkDefaultMiniProtocolParameters
   )
 import Cardano.Network.NodeToNode.Version (getLocalPerasSupport)
 import Cardano.Network.PeerSelection (ChurnMode (ChurnMode), PeerTrustable, UseBootstrapPeers (..))
@@ -102,6 +104,7 @@ import Data.Functor (void)
 import Data.Functor.Contravariant (Predicate (..))
 import Data.Hashable (Hashable)
 import Data.Kind (Type)
+import Data.List.NonEmpty (NonEmpty)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe, isNothing)
@@ -109,6 +112,7 @@ import Data.Set (Set)
 import Data.Time (NominalDiffTime)
 import Data.Typeable (Typeable)
 import Data.Void (Void)
+import Data.Word (Word64)
 import qualified Network.Mux as Mux
 import Ouroboros.Consensus.Block
 import Ouroboros.Consensus.BlockchainTime hiding (getSystemStart)
@@ -116,12 +120,20 @@ import Ouroboros.Consensus.Config
 import Ouroboros.Consensus.Config.SupportsNode
 import Ouroboros.Consensus.Ledger.Abstract (ValuesMK)
 import Ouroboros.Consensus.Ledger.Extended (ExtLedgerState (..))
+import Ouroboros.Consensus.Leios.Acquisitions (LeiosAcquisitions (..), newLeiosAcquisitions)
+import Ouroboros.Consensus.Leios.Cert (LeiosClaim)
+import Ouroboros.Consensus.Leios.NewValidClaims (NewLeiosValidClaims (..), mkNewLeiosValidClaims)
+import Ouroboros.Consensus.Leios.Protocol (LeiosAnnouncement)
 import qualified Ouroboros.Consensus.Mempool as Mempool
 import Ouroboros.Consensus.MiniProtocol.ChainSync.Client.HistoricityCheck
   ( HistoricityCheck
   )
 import qualified Ouroboros.Consensus.MiniProtocol.ChainSync.Client.HistoricityCheck as HistoricityCheck
 import qualified Ouroboros.Consensus.MiniProtocol.ChainSync.Client.InFutureCheck as InFutureCheck
+import Ouroboros.Consensus.MiniProtocol.LeiosNotify.Client.Announcements.Validation
+  ( LeiosAnnouncementAgeLimits
+  , defaultLeiosAnnouncementAgeLimits
+  )
 import qualified Ouroboros.Consensus.Network.NodeToClient as NTC
 import qualified Ouroboros.Consensus.Network.NodeToNode as NTN
 import Ouroboros.Consensus.Node.DbLock
@@ -307,6 +319,10 @@ data LowLevelRunNodeArgs m addrNTN addrNTC blk
   , llrnRng :: StdGen
   -- ^ StdGen for various applications, e.g. keep-alive, chain-sync, gsm anti
   -- thundering herd
+  , llrnLeiosTxCacheSalt :: (Word64, Word64)
+  -- ^ Secret 128-bit salt for the Leios transaction cache. Generate it
+  -- independently of 'llrnRng'; 'stdLowLevelRunNodeArgsIO' reads OS entropy.
+  -- Simulations may supply a deterministic salt.
   , llrnCustomiseHardForkBlockchainTimeArgs ::
       HardForkBlockchainTimeArgs m blk ->
       HardForkBlockchainTimeArgs m blk
@@ -397,6 +413,10 @@ data StdRunNodeArgs m blk
   -- ^ Determine whether to use the system default mempool capacity or explicitly set
   -- capacity of the mempool.
   , srnChainSyncIdleTimeout :: ChainSyncIdleTimeout
+  , srnLeiosAnnouncementAgeLimits :: Maybe LeiosAnnouncementAgeLimits
+  -- ^ Overrides 'defaultLeiosAnnouncementAgeLimits', how old an announcement
+  -- the node relays or accepts. A network whose immutable tip is only minutes
+  -- old, such as a test network, has to set its own, smaller limits.
   , -- Ad hoc values to replace default ChainDB configurations
     srnSnapshotPolicyArgs :: SnapshotPolicyArgs
   , srnQueryBatchSize :: QueryBatchSize
@@ -531,6 +551,7 @@ runWith RunNodeArgs{..} encAddrNtN decAddrNtN LowLevelRunNodeArgs{..} =
 
           (genesisArgs, setLoEinChainDbArgs) <-
             mkGenesisNodeKernelArgs llrnGenesisConfig
+          hasBeenCaughtUp <- GSM.newHasBeenCaughtUp
 
           let maybeValidateAll
                 | lastShutDownWasClean =
@@ -547,6 +568,12 @@ runWith RunNodeArgs{..} encAddrNtN decAddrNtN LowLevelRunNodeArgs{..} =
           forM_ (sanityCheckSnapshotPolicyArgs (configSecurityParam cfg) snapshotPolicyArgs) $ \issue ->
             traceWith (consensusSanityCheckTracer rnTraceConsensus) issue
 
+          -- Where the node emits what it acquires, to the ChainDB among
+          -- others.
+          leiosAcquisitions <- newLeiosAcquisitions
+          -- Where the ChainDB passes the claim of each new Leios certification
+          -- it validates, for the node kernel, its only consumer.
+          newLeiosValidClaims <- mkNewLeiosValidClaims
           (chainDB, finalArgs) <-
             openChainDB
               registry
@@ -557,8 +584,11 @@ runWith RunNodeArgs{..} encAddrNtN decAddrNtN LowLevelRunNodeArgs{..} =
               snapshotDelayRng
               llrnLdbFlavorArgs
               leiosDB
+              leiosAcquisitions
+              (recordNewLeiosValidClaim newLeiosValidClaims)
               llrnChainDbArgsDefaults
               ( setLoEinChainDbArgs
+                  . delaySnapshotsOnceCaughtUp hasBeenCaughtUp
                   . maybeValidateAll
                   . llrnCustomiseChainDbArgs
               )
@@ -600,6 +630,7 @@ runWith RunNodeArgs{..} encAddrNtN decAddrNtN LowLevelRunNodeArgs{..} =
                 mkNodeKernelArgs
                   registry
                   llrnBfcSalt
+                  llrnLeiosTxCacheSalt
                   gsmAntiThunderingHerd
                   keepAliveRng
                   cfg
@@ -611,14 +642,18 @@ runWith RunNodeArgs{..} encAddrNtN decAddrNtN LowLevelRunNodeArgs{..} =
                   historicityCheck
                   chainDB
                   leiosDB
+                  leiosAcquisitions
+                  (consumeNewLeiosValidClaims newLeiosValidClaims)
                   llrnMaxCaughtUpAge
                   (Just durationUntilTooOld)
                   gsmMarkerFileView
+                  hasBeenCaughtUp
                   rnGetUseBootstrapPeers
                   llrnPublicPeerSelectionStateVar
                   genesisArgs
                   DiffusionPipeliningOn
                   rnMempoolTimeoutConfig
+                  rnTxSubmissionLogicVersion
                   rnTxSubmissionInitDelay
             nodeKernel <- initNodeKernel nodeKernelArgs
             rnNodeKernelHook registry nodeKernel
@@ -669,7 +704,6 @@ runWith RunNodeArgs{..} encAddrNtN decAddrNtN LowLevelRunNodeArgs{..} =
                     rnTraceNTN
                     llrnChainSyncIdleTimeout
                     llrnGenesisConfig
-                    rnTxSubmissionLogicVersion
                     nodeKernelArgs
                     nodeKernel
                     churnMetrics
@@ -826,7 +860,6 @@ mkNodeToNodeApps ::
   NTN.Tracers m addrNTN blk DeserialiseFailure ->
   ChainSyncIdleTimeout ->
   GenesisConfig ->
-  TxSubmissionLogicVersion ->
   NodeKernelArgs m addrNTN addrNTC blk ->
   NodeKernel m addrNTN addrNTC blk ->
   PeerMetrics m addrNTN ->
@@ -839,7 +872,6 @@ mkNodeToNodeApps
   traceNTN
   chainSyncIdleTimeout
   genesisConfig
-  txSubmissionLogicVersion
   nodeKernelArgs
   nodeKernel
   peerMetrics
@@ -856,7 +888,7 @@ mkNodeToNodeApps
       (gcChainSyncLoPBucketConfig genesisConfig)
       (gcCSJConfig genesisConfig)
       (reportMetric Diffusion.peerMetricsConfiguration peerMetrics)
-      (NTN.mkHandlers nodeKernelArgs nodeKernel txSubmissionLogicVersion)
+      (NTN.mkHandlers nodeKernelArgs nodeKernel)
 
 -- | The node's node-to-node applications for each version it supports, on
 -- connections where it is only the initiator.
@@ -974,12 +1006,17 @@ openChainDB ::
   LedgerDbBackendArgs m blk ->
   -- | The node's LeiosDB
   LeiosDbHandle m ->
+  -- | The node's Leios acquisitions
+  LeiosAcquisitions m ->
+  -- | Where the ChainDB passes the claim of each new Leios certification it
+  -- validates
+  (LeiosClaim -> LeiosAnnouncement -> STM m ()) ->
   -- | A set of default arguments (possibly modified from 'defaultArgs')
   Incomplete ChainDbArgs m blk ->
   -- | Customise the 'ChainDbArgs'
   (Complete ChainDbArgs m blk -> Complete ChainDbArgs m blk) ->
   m (ChainDB m blk, Complete ChainDbArgs m blk)
-openChainDB registry cfg initLedger fsImm fsVol delayRng flavorArgs leiosDB defArgs customiseArgs =
+openChainDB registry cfg initLedger fsImm fsVol delayRng flavorArgs leiosDB leiosAcquisitions onNewLeiosValidClaim defArgs customiseArgs =
   let args =
         customiseArgs $
           ChainDB.completeChainDbArgs
@@ -993,14 +1030,43 @@ openChainDB registry cfg initLedger fsImm fsVol delayRng flavorArgs leiosDB defA
             delayRng
             flavorArgs
             leiosDB
+            (subscribeLeiosAcquisitions leiosAcquisitions)
+            onNewLeiosValidClaim
             defArgs
    in (,args) <$> ChainDB.openDB args
+
+-- | Write requested ledger snapshots right away until the node has been caught
+-- up, and only wait out the randomised delay from then on, see
+-- 'ChainDB.cdbsDelaySnapshots'.
+--
+-- The delay spreads the writes of the nodes at the tip over time, which does
+-- not matter while syncing. It does cost memory then: the ledger state being
+-- snapshotted stays alive for the whole delay, and the current ledger state
+-- moves so far from it in that time that the two share little.
+--
+-- Once caught up, the node keeps delaying even if it falls behind again, for
+-- example because it lost its peers or was eclipsed.
+delaySnapshotsOnceCaughtUp ::
+  IOLike m =>
+  GSM.HasBeenCaughtUp m ->
+  ChainDbArgs f m blk ->
+  ChainDbArgs f m blk
+delaySnapshotsOnceCaughtUp hasBeenCaughtUp args =
+  args
+    { ChainDB.cdbsArgs =
+        (ChainDB.cdbsArgs args)
+          { ChainDB.cdbsDelaySnapshots =
+              atomically $ GSM.awaitHasBeenCaughtUp hasBeenCaughtUp
+          }
+    }
 
 mkNodeKernelArgs ::
   forall m addrNTN addrNTC blk.
   (RunNode blk, IOLike m) =>
   ResourceRegistry m ->
   Diffusion.Salt ->
+  -- | Secret Leios transaction-cache salt, independent of the PRNGs below.
+  (Word64, Word64) ->
   StdGen ->
   StdGen ->
   TopLevelConfig blk ->
@@ -1012,19 +1078,25 @@ mkNodeKernelArgs ::
   (m GSM.GsmState -> HistoricityCheck m blk) ->
   ChainDB m blk ->
   LeiosDbHandle m ->
+  LeiosAcquisitions m ->
+  STM m (NonEmpty (LeiosClaim, LeiosAnnouncement)) ->
   NominalDiffTime ->
   Maybe (GSM.WrapDurationUntilTooOld m blk) ->
   GSM.MarkerFileView m ->
+  -- | The one given to 'delaySnapshotsOnceCaughtUp' for the ChainDB
+  GSM.HasBeenCaughtUp m ->
   STM m UseBootstrapPeers ->
   StrictSTM.StrictTVar m (PublicPeerSelectionState addrNTN) ->
   GenesisNodeKernelArgs m blk ->
   DiffusionPipeliningSupport ->
   Maybe Mempool.MempoolTimeoutConfig ->
+  TxSubmissionLogicVersion ->
   TxSubmissionInitDelay ->
   m (NodeKernelArgs m addrNTN (ConnectionId addrNTC) blk)
 mkNodeKernelArgs
   registry
   bfcSalt
+  leiosTxCacheSalt
   gsmAntiThunderingHerd
   rng
   cfg
@@ -1036,18 +1108,26 @@ mkNodeKernelArgs
   chainSyncHistoricityCheck
   chainDB
   leiosDB
+  leiosAcquisitions
+  nextNewLeiosValidClaims
   maxCaughtUpAge
   gsmDurationUntilTooOld
   gsmMarkerFileView
+  gsmHasBeenCaughtUp
   getUseBootstrapPeers
   publicPeerSelectionStateVar
   genesisArgs
   getDiffusionPipeliningSupport
   mempoolTimeoutConfig
+  txLogicVersion
   txSubmissionInitDelay =
     do
       let (kaRng, rng') = splitGen rng
-          (psRng, _) = splitGen rng'
+          (psRng, lfRng) = splitGen rng'
+          miniProtocolParameters =
+            mkDefaultMiniProtocolParameters
+              txLogicVersion
+              Diffusion.defaultNodeTxSubmissionConfig
       return
         NodeKernelArgs
           { tracers
@@ -1066,18 +1146,25 @@ mkNodeKernelArgs
           , blockFetchSize = estimateBlockSize
           , mempoolCapacityOverride = NoMempoolCapacityBytesOverride
           , mempoolTimeoutConfig = mempoolTimeoutConfig
-          , miniProtocolParameters = defaultMiniProtocolParameters
-          , blockFetchConfiguration = Diffusion.defaultBlockFetchConfiguration bfcSalt
+          , miniProtocolParameters
+          , blockFetchConfiguration =
+              Diffusion.mkDefaultBlockFetchConfiguration miniProtocolParameters bfcSalt
           , gsmArgs =
               GsmNodeKernelArgs
                 { gsmAntiThunderingHerd
                 , gsmDurationUntilTooOld
                 , gsmMarkerFileView
                 , gsmMinCaughtUpDuration = maxCaughtUpAge
+                , gsmHasBeenCaughtUp
                 }
           , getUseBootstrapPeers
           , keepAliveRng = kaRng
           , peerSharingRng = psRng
+          , leiosAcquisitions
+          , nextNewLeiosValidClaims
+          , leiosFetchRng = lfRng
+          , leiosTxCacheSalt
+          , leiosAnnouncementAgeLimits = defaultLeiosAnnouncementAgeLimits
           , publicPeerSelectionStateVar
           , genesisArgs
           , getDiffusionPipeliningSupport
@@ -1100,7 +1187,7 @@ nodeKernelArgsEnforceInvariants nodeKernelArgs =
             blockFetchPipeliningMax =
               min
                 (blockFetchPipeliningMax miniProtocolParameters)
-                (blockFetchPipeliningMax defaultMiniProtocolParameters)
+                (blockFetchPipeliningMax defaultParameters)
           }
     , blockFetchConfiguration =
         blockFetchConfiguration
@@ -1113,6 +1200,10 @@ nodeKernelArgsEnforceInvariants nodeKernelArgs =
     }
  where
   NodeKernelArgs{..} = nodeKernelArgs
+  defaultParameters =
+    mkDefaultMiniProtocolParameters
+      (txSubmissionLogicVersion miniProtocolParameters)
+      (nodeTxSubmissionConfig miniProtocolParameters)
 
 {-------------------------------------------------------------------------------
   Arguments for use in the real node
@@ -1186,10 +1277,17 @@ stdLowLevelRunNodeArgsIO
     }
   $(SafeWildCards.fields 'StdRunNodeArgs) = do
     llrnBfcSalt <- stdBfcSaltIO
+    -- This salt protects against peer-chosen hash-table keys. Read fresh OS
+    -- entropy rather than deriving it from the StdGen used for peer-visible
+    -- protocols such as keep-alive. Entropy acquisition failure aborts startup.
+    cacheSeed <- readSeedFromSystemEntropy 16
+    let llrnLeiosTxCacheSalt =
+          runMonadRandomWithSeed cacheSeed ((,) <$> getRandomWord64 <*> getRandomWord64)
     (ldbBackendArgs, llrnRng) <- srnLedgerDbBackendArgs <$> newStdGen
     pure
       LowLevelRunNodeArgs
         { llrnBfcSalt
+        , llrnLeiosTxCacheSalt
         , llrnChainSyncIdleTimeout = srnChainSyncIdleTimeout
         , llrnGenesisConfig = rnGenesisConfig
         , llrnCustomiseHardForkBlockchainTimeArgs = id
@@ -1264,6 +1362,7 @@ stdLowLevelRunNodeArgsIO
     llrnCustomiseNodeKernelArgs =
       overBlockFetchConfiguration modifyBlockFetchConfiguration
         . modifyMempoolCapacityOverride
+        . modifyLeiosAnnouncementAgeLimits
      where
       modifyBlockFetchConfiguration =
         maybe
@@ -1279,6 +1378,11 @@ stdLowLevelRunNodeArgsIO
           id
           (\mc nka -> nka{mempoolCapacityOverride = mc})
           srnMaybeMempoolCapacityOverride
+      modifyLeiosAnnouncementAgeLimits =
+        maybe
+          id
+          (\limits nka -> nka{leiosAnnouncementAgeLimits = limits})
+          srnLeiosAnnouncementAgeLimits
 
     -- Limit the node version unless srnEnableInDevelopmentVersions is set
     limitToLatestReleasedVersion ::

@@ -1,7 +1,10 @@
+{-# LANGUAGE DataKinds #-}
 {-# LANGUAGE DeriveAnyClass #-}
 {-# LANGUAGE DeriveGeneric #-}
 {-# LANGUAGE DerivingStrategies #-}
 {-# LANGUAGE FlexibleContexts #-}
+{-# LANGUAGE LambdaCase #-}
+{-# LANGUAGE ScopedTypeVariables #-}
 
 -- | What a consensus protocol says about the Leios announcement a header may
 -- carry.
@@ -10,10 +13,16 @@ module Ouroboros.Consensus.Leios.Protocol
   , decodeLeiosAnnouncement
   , encodeLeiosAnnouncement
   , LeiosLedgerView (..)
+  , leiosEbByteSizeBounds
+  , CertRbInfo (..)
   , LeiosProtocol (..)
+  , NotCertifiable (..)
   , OCINStaleness (..)
+  , defaultGetCertifiableLeiosAnnouncement
+  , WhyNotCertifiable (..)
   , defaultGetContainsLeiosCert
   , defaultGetLeiosLedgerView
+  , defaultLeiosAnnouncementToCertify
   , defaultValidateLeiosAnnouncement
   , defaultGetLeiosAnnouncement
   ) where
@@ -30,7 +39,12 @@ import qualified Data.Text as T
 import GHC.Generics (Generic)
 import NoThunks.Class (NoThunks)
 import Ouroboros.Consensus.Block.Abstract (SlotNo)
-import Ouroboros.Consensus.Leios.Types (BytesSize, EndorserBlockHash)
+import Ouroboros.Consensus.Leios.Types
+  ( BytesSize
+  , EndorserBlockHash
+  , LeiosEbByteSizes (..)
+  , SizeRole (..)
+  )
 import Ouroboros.Consensus.Protocol.Abstract
 import Ouroboros.Consensus.Ticked (Ticked)
 
@@ -43,10 +57,12 @@ data LeiosAnnouncement = MkLeiosAnnouncement
   , announcementEbSize :: !BytesSize
   -- ^ the announced endorser block's size
   --
-  -- TODO Nothing reads it yet. A certifying ranking block's ChainSync
-  -- @MsgRollForward@ will be interpreted as an offer of the endorser block it
-  -- certifies, of this size, and Leios voting will confirm that the size is
-  -- accurate.
+  -- LeiosFetch takes a certifying ranking block's ChainSync @MsgRollForward@
+  -- as an offer of the endorser block it certifies, at this size.
+  --
+  -- TODO Leios voting will confirm that the size is accurate. Until then, if
+  -- it is not, a peer that serves the endorser block at its true size loses its
+  -- connection, though the node keeps the bytes.
   }
   deriving stock (Eq, Show, Generic)
   deriving anyclass NoThunks
@@ -59,6 +75,49 @@ decodeLeiosAnnouncement :: CBOR.Decoder s LeiosAnnouncement
 decodeLeiosAnnouncement =
   decodeRecordNamed (T.pack "LeiosAnnouncement") (const 3) $
     MkLeiosAnnouncement <$> fromCBOR <*> fromCBOR <*> CBOR.decodeWord32
+
+-- | Why the next header may certify no announcement.
+data WhyNotCertifiable
+  = -- | The most recently applied header carried none.
+    NothingAnnounced
+  | -- | It was announced in the previous era, and an endorser block may not be
+    -- certified across an era boundary.
+    AnnouncedInPreviousEra
+  | -- | It was announced in the previous epoch, and an endorser block may not be
+    -- certified across an epoch boundary.
+    --
+    -- (This restriction avoids some engineering complexity that wouldn't be
+    -- worthwhile, since this restriction only loses one EB opportunity per
+    -- epoch.)
+    AnnouncedInPreviousEpoch
+  deriving stock (Eq, Show, Generic)
+  deriving anyclass NoThunks
+
+-- | Keeps the more specific reason: 'NothingAnnounced', then
+-- 'AnnouncedInPreviousEra', then 'AnnouncedInPreviousEpoch'.
+--
+-- An era boundary is also an epoch boundary, and either may be crossed first,
+-- so neither may trample the other's more specific reason.
+instance Semigroup WhyNotCertifiable where
+  (<>) = minBy specificityRank
+   where
+    minBy f a b = if f a > f b then b else a
+
+    specificityRank = \case
+      NothingAnnounced -> 0 :: Word -- most specific
+      AnnouncedInPreviousEra -> 1
+      AnnouncedInPreviousEpoch -> 2 -- least specific
+
+-- | Why a header at a given slot may not certify an endorser block.
+data NotCertifiable
+  = -- | Its predecessor's state holds no announcement it may certify.
+    NoCertifiableAnnouncement !WhyNotCertifiable
+  | -- | The announcement, voting and diffusion periods have not all elapsed
+    -- since the announcement.
+    TooYoung
+      !SlotNo -- Slot of the announcing block
+      !SlotNo -- Earliest slot in which a header may certify
+  deriving stock (Eq, Show)
 
 -- | The Leios parameters a ledger view carries.
 --
@@ -84,6 +143,23 @@ data LeiosLedgerView = MkLeiosLedgerView
   deriving stock (Eq, Show, Generic)
   deriving anyclass NoThunks
 
+-- | What checking the Leios certificate in a block takes, beyond the block
+-- itself: the slot of the block's predecessor, the announcement the
+-- certificate certifies, which that predecessor made, and the Leios part of
+-- the ledger view at the block's slot, which seats the committee that signed
+-- the certificate.
+data CertRbInfo = MkCertRbInfo
+  { crbPredecessorSlot :: !SlotNo
+  , crbCertifiedAnnouncement :: !LeiosAnnouncement
+  , crbLeiosLedgerView :: !LeiosLedgerView
+  }
+  deriving stock (Eq, Show, Generic)
+  deriving anyclass NoThunks
+
+leiosEbByteSizeBounds :: LeiosLedgerView -> LeiosEbByteSizes SizeLimit
+leiosEbByteSizeBounds llv =
+  MkLeiosEbByteSizes (llvMaxEbBodySize llv) (fromIntegral (llvMaxEbTxsSize llv))
+
 -- | Whether an announcement's operational certificate issue number (OCIN) is
 -- at least the one our immutable tip records for its issuer.
 --
@@ -100,6 +176,19 @@ class ConsensusProtocol p => LeiosProtocol p where
   -- certificate, which certifies the endorser block its predecessor announced.
   getContainsLeiosCert :: proxy p -> ValidateView p -> Bool
 
+  -- | The announcement that a block extending a chain with this state may
+  -- certify, if any.
+  --
+  -- If a valid header claims that its block contains a Leios certificate, then
+  -- that certificate certifies exactly this announcement. Ticking the state can
+  -- still rule it out, at an epoch boundary for example.
+  --
+  -- Use this only for a header that header validation accepted. It does not
+  -- tick the state, so it does not apply the checks that depend on the slot.
+  -- To decide whether a new block can certify, use
+  -- 'leiosAnnouncementToCertify'.
+  getCertifiableLeiosAnnouncement :: proxy p -> ChainDepState p -> Maybe LeiosAnnouncement
+
   -- | The protocol-level validation of a relayed announcement's header, done
   -- out of context: against the immutable tip's chain-dependent state ticked to
   -- the header's slot, rather than against the header's predecessor.
@@ -115,6 +204,21 @@ class ConsensusProtocol p => LeiosProtocol p where
     Ticked (ChainDepState p) ->
     Except (ValidationErr p) OCINStaleness
 
+  -- | The announcement a header at this slot may certify, or why it may
+  -- certify none, given its predecessor's chain-dependent state ticked to
+  -- that slot.
+  --
+  -- The protocol's header validation rejects a header that contains a Leios
+  -- certificate exactly when this gives 'Left', so a forger that asks first
+  -- never forges a header that its own validation rejects. Unlike
+  -- 'getCertifiableLeiosAnnouncement', this also applies the checks that
+  -- depend on the slot.
+  leiosAnnouncementToCertify ::
+    ConsensusConfig p ->
+    SlotNo ->
+    Ticked (ChainDepState p) ->
+    Either NotCertifiable LeiosAnnouncement
+
   -- | The Leios parameters this ledger view carries, or 'Nothing' if the
   -- protocol has no Leios.
   getLeiosLedgerView :: proxy p -> LedgerView p -> Maybe LeiosLedgerView
@@ -129,6 +233,11 @@ defaultGetLeiosAnnouncement _proxy _view = Nothing
 defaultGetContainsLeiosCert :: proxy p -> ValidateView p -> Bool
 defaultGetContainsLeiosCert _proxy _view = False
 
+-- | 'getCertifiableLeiosAnnouncement' for a protocol whose headers never carry
+-- an announcement.
+defaultGetCertifiableLeiosAnnouncement :: proxy p -> ChainDepState p -> Maybe LeiosAnnouncement
+defaultGetCertifiableLeiosAnnouncement _proxy _st = Nothing
+
 -- | 'validateLeiosAnnouncement' for a protocol whose headers never carry an
 -- announcement, which is therefore never called.
 defaultValidateLeiosAnnouncement ::
@@ -138,6 +247,15 @@ defaultValidateLeiosAnnouncement ::
   Ticked (ChainDepState p) ->
   Except (ValidationErr p) OCINStaleness
 defaultValidateLeiosAnnouncement _cfg _view _slot _st = pure FreshOCIN
+
+-- | 'leiosAnnouncementToCertify' for a protocol whose headers never announce, so that
+-- no header may certify.
+defaultLeiosAnnouncementToCertify ::
+  ConsensusConfig p ->
+  SlotNo ->
+  Ticked (ChainDepState p) ->
+  Either NotCertifiable LeiosAnnouncement
+defaultLeiosAnnouncementToCertify _cfg _slot _st = Left $ NoCertifiableAnnouncement NothingAnnounced
 
 -- | 'getLeiosLedgerView' for a protocol that has no Leios.
 defaultGetLeiosLedgerView :: proxy p -> LedgerView p -> Maybe LeiosLedgerView

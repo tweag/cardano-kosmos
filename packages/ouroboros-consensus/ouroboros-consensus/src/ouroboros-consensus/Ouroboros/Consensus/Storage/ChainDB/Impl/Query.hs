@@ -4,6 +4,7 @@
 {-# LANGUAGE NamedFieldPuns #-}
 {-# LANGUAGE RecordWildCards #-}
 {-# LANGUAGE ScopedTypeVariables #-}
+{-# LANGUAGE TypeApplications #-}
 {-# LANGUAGE TypeOperators #-}
 
 -- | Queries
@@ -43,6 +44,7 @@ module Ouroboros.Consensus.Storage.ChainDB.Impl.Query
   , getAnyBlockComponent
   , getAnyKnownBlock
   , getAnyKnownBlockComponent
+  , getKnownEndorserBlock
   , getChainSelStarvation
   ) where
 
@@ -65,10 +67,10 @@ import Ouroboros.Consensus.HeaderStateHistory
   )
 import Ouroboros.Consensus.HeaderValidation (HeaderWithTime)
 import Ouroboros.Consensus.Ledger.Abstract (EmptyMK)
-import Ouroboros.Consensus.Ledger.Basics (LedgerConfig)
 import Ouroboros.Consensus.Ledger.Extended
 import Ouroboros.Consensus.Ledger.Peras (PerasState (..))
 import Ouroboros.Consensus.Ledger.SupportsProtocol (LedgerSupportsProtocol)
+import Ouroboros.Consensus.Leios.Types (SerialisedEndorserBlock (..))
 import Ouroboros.Consensus.Peras.Cert.Inclusion
   ( PerasCertInclusionView
   , mkPerasCertInclusionView
@@ -80,7 +82,6 @@ import Ouroboros.Consensus.Peras.Context
   )
 import Ouroboros.Consensus.Peras.Voting.View
   ( PerasVotingView
-  , WithBoostedBlockStatus
   , mkPerasVotingView
   , perasChainAtCandidateBlock
   , runPerasQry
@@ -100,11 +101,11 @@ import Ouroboros.Consensus.Storage.ChainDB.Impl.Types
 import Ouroboros.Consensus.Storage.ImmutableDB (ImmutableDB)
 import qualified Ouroboros.Consensus.Storage.ImmutableDB as ImmutableDB
 import qualified Ouroboros.Consensus.Storage.LedgerDB as LedgerDB
-import qualified Ouroboros.Consensus.Storage.PerasCertDB as PerasCertDB
-import Ouroboros.Consensus.Storage.PerasCertDB.API
-  ( PerasCertTicketNo
-  , forgetBoostedBlockStatus
+import Ouroboros.Consensus.Storage.LedgerDB.Forker (ResolveEndorserBlock)
+import Ouroboros.Consensus.Storage.LeiosDB.API
+  ( LeiosDbReader (..)
   )
+import qualified Ouroboros.Consensus.Storage.PerasCertDB as PerasCertDB
 import Ouroboros.Consensus.Storage.PerasVoteDB.API
   ( PerasVoteTicketNo
   )
@@ -373,13 +374,13 @@ getPerasWeightSnapshot CDB{..} = PerasCertDB.getWeightSnapshot cdbPerasCertDB
 
 getLatestPerasCertSeen ::
   ChainDbEnv m blk ->
-  STM m (Maybe (WithBoostedBlockStatus (WithArrivalTime (ValidatedPerasCert blk))))
+  STM m (Maybe (WithArrivalTime (ValidatedPerasCert blk)))
 getLatestPerasCertSeen CDB{..} = PerasCertDB.getLatestCertSeen cdbPerasCertDB
 
 getPerasCertsAfter ::
   ChainDbEnv m blk ->
-  PerasCertTicketNo ->
-  STM m (Map PerasCertTicketNo (m (WithArrivalTime (ValidatedPerasCert blk))))
+  PerasRoundNo ->
+  STM m (Map PerasRoundNo (m (WithArrivalTime (ValidatedPerasCert blk))))
 getPerasCertsAfter CDB{..} = PerasCertDB.getCertsAfter cdbPerasCertDB
 
 getPerasCertIds ::
@@ -433,13 +434,14 @@ getPerasVotingView roundNo env = case cdbPerasEpochContextResolverHandle env of
         currentChain <-
           getCurrentChain env
         summary <-
-          hardForkSummary (topLevelConfigLedger (cdbTopLevelConfig env)) . ledgerState
+          hardForkSummary (configLedger (cdbTopLevelConfig env)) . ledgerState
             <$> getCurrentLedger env
         let params = pecParams epochContext
         let blockMinSlots = perasBlockMinSlots params
+            blockMaxSlots = perasBlockMaxSlots params
         case ( runPerasQry summary $
                  mkPerasVotingView params roundNo latestCertSeen latestCertOnChainRoundNo
-                   =<< perasChainAtCandidateBlock blockMinSlots roundNo currentChain
+                   =<< perasChainAtCandidateBlock blockMinSlots blockMaxSlots roundNo currentChain
              ) of
           Left err ->
             pure $ Left $ PerasVotingViewQryException err
@@ -478,17 +480,17 @@ getPerasCertInclusionView roundNo env =
                   mkPerasCertInclusionView
                     (pecParams epochContext)
                     roundNo
-                    (forgetBoostedBlockStatus latestCertSeen)
+                    latestCertSeen
                     latestCertOnChainRoundNo
                     certsInChainDB
 
 getTimeResolutionContext ::
   MonadSTM m =>
-  LedgerConfig blk ->
   ChainDbEnv m blk ->
   STM m (TimeResolutionContext blk)
-getTimeResolutionContext ledgerConfig =
-  fmap (TimeResolutionContext ledgerConfig . ledgerState) . getCurrentLedger
+getTimeResolutionContext env =
+  TimeResolutionContext (configLedger (cdbTopLevelConfig env)) . ledgerState
+    <$> getCurrentLedger env
 
 -- | Wait until the slot of the given point is smaller or equal than the immutable tip slot,
 --   and then return:
@@ -542,6 +544,22 @@ getAnyKnownBlock ::
   m blk
 getAnyKnownBlock immutableDB volatileDB =
   getAnyKnownBlockComponent immutableDB volatileDB GetBlock
+
+-- | The endorser block a block on the chain certifies, which must be stored
+-- whole.
+--
+-- If it does not, this indicates disk failure.
+getKnownEndorserBlock ::
+  forall proxy blk m.
+  (IOLike m, HasHeader blk) =>
+  proxy blk ->
+  LeiosDbReader m ->
+  ResolveEndorserBlock m
+getKnownEndorserBlock _ reader point = do
+  body <- lookupEbBody reader point
+  txs <- lookupEbClosure reader point
+  maybe (throwIO $ ChainDbMissingEndorserBlock @blk point) pure $
+    MkSerialisedEndorserBlock <$> body <*> txs
 
 -- | Wrapper around 'getAnyBlockComponent' for blocks we know should exist.
 --

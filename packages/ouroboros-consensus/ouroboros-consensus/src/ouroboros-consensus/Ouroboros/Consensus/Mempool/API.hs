@@ -44,6 +44,7 @@ module Ouroboros.Consensus.Mempool.API
   , zeroTicketNo
   ) where
 
+import Data.Array.Byte (ByteArray)
 import Data.DerivingVia (InstantiatedAt (..))
 import qualified Data.List.NonEmpty as NE
 import Data.Measure (Measure)
@@ -53,6 +54,7 @@ import NoThunks.Class
 import Ouroboros.Consensus.Block (ChainHash, Point, SlotNo)
 import Ouroboros.Consensus.Ledger.Abstract
 import Ouroboros.Consensus.Ledger.SupportsMempool
+import Ouroboros.Consensus.Leios.Types (LeiosMempoolTxs)
 import qualified Ouroboros.Consensus.Mempool.Capacity as Cap
 import Ouroboros.Consensus.Mempool.TxSeq (TicketNo, zeroTicketNo)
 import Ouroboros.Consensus.Util.IOLike
@@ -184,12 +186,18 @@ data Mempool m blk = Mempool
   , getSnapshotFor ::
       SlotNo ->
       TickedLedgerState blk DiffMK ->
-      (LedgerTables blk KeysMK -> m (LedgerTables blk ValuesMK)) ->
+      ReadLedgerTables m blk ->
       m (MempoolSnapshot blk)
   -- ^ Get a snapshot of the mempool state that is valid with respect to
   -- the given ledger state
   --
   -- This does not update the state of the mempool.
+  --
+  -- NOTE: reapplying the mempool's transactions against the given ledger
+  -- state happens in steps under a time limit, so the snapshot may contain
+  -- only a /prefix/ of the mempool's transactions — the ones that were
+  -- reapplied before the time limit ran out (see
+  -- 'Ouroboros.Consensus.Mempool.Query.implGetSnapshotFor').
   --
   -- The arguments:
   --
@@ -213,6 +221,14 @@ data Mempool m blk = Mempool
   -- removed because they have become invalid.
   --
   -- This capacity excludes the `mempoolTimeoutCapacity`.
+  , getLeiosTxIndex :: STM m (LeiosMempoolTxs ByteArray)
+  -- ^ The bytes of the transactions in the mempool that an endorser block can
+  -- reference, by the hash of those bytes ('hashLeiosTx'), and the major
+  -- protocol version they were all validated under
+  -- ('tickedLedgerMajorProtocolVersionWord16').
+  --
+  -- Restrict the index to the requested hashes before converting the arrays
+  -- to @ByteString@s outside the STM transaction.
   , testTryAddTx ::
       DiffTime ->
       AddTxOnBehalfOf ->

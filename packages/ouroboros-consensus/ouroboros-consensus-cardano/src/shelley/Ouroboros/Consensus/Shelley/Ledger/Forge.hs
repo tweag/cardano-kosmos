@@ -4,48 +4,50 @@
 {-# LANGUAGE TypeApplications #-}
 
 module Ouroboros.Consensus.Shelley.Ledger.Forge
-  ( ebTxBytes
-  , forgeShelleyBlock
+  ( forgeShelleyBlock
   ) where
 
-import Cardano.Ledger.Binary (serialize')
+import Cardano.Ledger.BaseTypes (ProtVer (..))
 import Cardano.Ledger.Block (EbReferencesAnnouncement (..))
-import qualified Cardano.Ledger.Core as Core (EraTx, TopTx, Tx)
+import qualified Cardano.Ledger.Core as Core (TopTx, Tx)
 import qualified Cardano.Ledger.Core as SL
   ( blockBodySize
-  , eraProtVerLow
   , hashBlockBody
   , mkBasicBlockBody
+  , ppProtocolVersionL
   , txSeqBlockBodyL
   )
-import Cardano.Ledger.Hashes (unsafeMakeSafeHash)
+import Cardano.Ledger.Dijkstra.BlockBody (leiosCertBlockBodyL)
+import Cardano.Ledger.Hashes (originalBytes, unsafeMakeSafeHash)
 import qualified Cardano.Ledger.Shelley.API as SL (Block (..), extractValidatedTx)
 import qualified Cardano.Protocol.TPraos.BlockHeader as SL
 import Control.Exception
-import Data.ByteString (ByteString)
 import Data.Foldable (asum)
 import Data.List.NonEmpty (nonEmpty)
-import Data.Maybe.Strict (maybeToStrictMaybe)
+import Data.Maybe (isJust)
+import Data.Maybe.Strict (StrictMaybe (SJust), maybeToStrictMaybe)
 import qualified Data.Sequence.Strict as Seq
-import Lens.Micro ((&), (.~))
+import Lens.Micro ((&), (.~), (^.))
 import Ouroboros.Consensus.Block
 import Ouroboros.Consensus.Config
 import Ouroboros.Consensus.Ledger.Abstract
 import Ouroboros.Consensus.Ledger.SupportsMempool
 import Ouroboros.Consensus.Leios.Types
-  ( EndorserBlock
+  ( ForgedEndorserBlock (..)
   , encodeEndorserBlockSize
-  , endorserBlockFromTxBytes
   , endorserBlockHash
+  , forgeLeiosEb
   )
 import Ouroboros.Consensus.Protocol.Abstract (CanBeLeader)
 import Ouroboros.Consensus.Protocol.Ledger.HotKey (HotKey)
-import Ouroboros.Consensus.Protocol.Praos.Common (WhenLeios, pureLeiosOnly)
+import Ouroboros.Consensus.Protocol.Praos.Common (WhenLeios)
+import Ouroboros.Consensus.Shelley.Eras (LeiosEraDict (..))
 import Ouroboros.Consensus.Shelley.Ledger.Block
 import Ouroboros.Consensus.Shelley.Ledger.Config
   ( shelleyProtocolVersion
   )
 import Ouroboros.Consensus.Shelley.Ledger.Integrity
+import Ouroboros.Consensus.Shelley.Ledger.Ledger (getPParams, tickedShelleyLedgerState)
 import Ouroboros.Consensus.Shelley.Ledger.Mempool
 import Ouroboros.Consensus.Shelley.Protocol.Abstract
   ( ProtoCrypto
@@ -99,13 +101,21 @@ forgeShelleyBlock
     -- Only a protocol with Leios has a value in 'WhenLeios', so the other
     -- protocols build no endorser block. CIP-0164 does not allow an empty
     -- endorser block.
-    forgedEb :: WhenLeios proto (Maybe EndorserBlock)
+    forgedEb :: WhenLeios proto (Maybe ForgedEndorserBlock)
     forgedEb =
-      pureLeiosOnly @proto $
-        endorserBlockFromTxBytes . fmap (ebTxBytes . extractTx) <$> nonEmpty fbEbTxs
+      ( \LeiosEraDict ->
+          forgeLeiosEb validatedUnder . fmap (originalBytes . extractTx)
+            <$> nonEmpty fbEbTxs
+      )
+        <$> protocolLeiosEraDict @proto @era
 
-    -- TODO Forging does not yet certify endorser blocks.
-    leiosFields = (,) False . maybeToStrictMaybe . fmap announce <$> forgedEb
+    -- The mempool validated the transactions against this very state.
+    validatedUnder =
+      toVersionWord16 . pvMajor $
+        getPParams (tickedShelleyLedgerState fbCurrentTickedLedgerState) ^. SL.ppProtocolVersionL
+
+    leiosFields =
+      (,) (isJust fbLeiosCert) . maybeToStrictMaybe . fmap (announce . forgedEbBody) <$> forgedEb
 
     announce eb =
       EbReferencesAnnouncement
@@ -113,7 +123,17 @@ forgeShelleyBlock
         , ebReferencesAnnouncementSize = encodeEndorserBlockSize eb
         }
 
-    body =
+    -- A certifying block's transactions are the certified endorser block's, so
+    -- 'fbTxs' is empty then. Without Leios, 'fbLeiosCert' is always 'Nothing'.
+    body = case fbLeiosCert of
+      Nothing -> txsBody
+      Just cert ->
+        foldr
+          (\LeiosEraDict b -> b & leiosCertBlockBodyL .~ SJust cert)
+          txsBody
+          (protocolLeiosEraDict @proto @era)
+
+    txsBody =
       SL.mkBasicBlockBody
         & SL.txSeqBlockBodyL
           .~ Seq.fromList (fmap extractTx fbTxs)
@@ -130,12 +150,3 @@ forgeShelleyBlock
         . castHash
         . getTipHash
         $ fbCurrentTickedLedgerState
-
--- | The bytes of a transaction that an endorser block references.
---
--- The length of these bytes must not exceed 'txByteSizeWithOverhead'.
--- Otherwise the endorser block can exceed the size that
--- 'txEbMeasureDijkstra' reserved for it, and header validation rejects the
--- block with 'LeiosEbTooBig'.
-ebTxBytes :: forall era. Core.EraTx era => Core.Tx Core.TopTx era -> ByteString
-ebTxBytes = serialize' (SL.eraProtVerLow @era)

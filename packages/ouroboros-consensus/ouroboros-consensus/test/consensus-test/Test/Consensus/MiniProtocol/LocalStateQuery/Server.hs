@@ -260,6 +260,7 @@ initLedgerDB s c = do
               -- These tests do not use EBBs.
               IsNotEBB
               (\rpt -> pure $ fromMaybe (error "impossible") $ Chain.findBlock ((rpt ==) . blockRealPoint) c)
+              (\_ -> error "These tests do not use Leios certificates")
               (LedgerDB.praosGetVolatileSuffix s)
           pure (db, ())
       )
@@ -274,9 +275,9 @@ initLedgerDB s c = do
           BlockCache.empty
           0
           (NE.map getHeader chain)
-          (MkSuccessForkerAction $ join . atomically . LedgerDB.forkerCommit)
+          (MkSuccessForkerAction $ \_validated -> join . atomically . LedgerDB.forkerCommit)
       case result of
-        LedgerDB.ValidateSuccessful -> do
+        LedgerDB.ValidateSuccessful _ -> do
           pure ()
         LedgerDB.ValidateExceededRollBack _ ->
           error "impossible: rollback was 0"

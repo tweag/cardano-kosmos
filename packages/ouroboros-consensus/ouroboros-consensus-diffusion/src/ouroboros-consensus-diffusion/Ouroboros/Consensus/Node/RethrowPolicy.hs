@@ -13,12 +13,16 @@ import Data.Proxy (Proxy)
 import Data.Typeable (Typeable)
 import Ouroboros.Consensus.Block (BlockSupportsPeras (..), StandardHash)
 import Ouroboros.Consensus.BlockchainTime
+import Ouroboros.Consensus.Leios.TxCache.Optimized (ExnLeiosTxCacheConfig)
+import Ouroboros.Consensus.Leios.TxCache.Optimized.MutableHashTable (ExnMutableHashTable)
 import Ouroboros.Consensus.MiniProtocol.BlockFetch.Server
   ( BlockFetchServerException
   )
 import Ouroboros.Consensus.MiniProtocol.ChainSync.Client
   ( ChainSyncClientException
   )
+import Ouroboros.Consensus.MiniProtocol.LeiosFetch.Client.Replies (ExnLeiosFetchInvalidReply)
+import Ouroboros.Consensus.MiniProtocol.LeiosFetch.Kernel (ExnLeiosTwoCertificationClaims)
 import Ouroboros.Consensus.MiniProtocol.LeiosFetch.Server (ExnLeiosInvalidRequest)
 import Ouroboros.Consensus.Node.DbLock
 import Ouroboros.Consensus.Node.DbMarker (DbMarkerError)
@@ -28,6 +32,7 @@ import Ouroboros.Consensus.Storage.ChainDB.API
   )
 import Ouroboros.Consensus.Storage.ImmutableDB.API (ImmutableDBError)
 import qualified Ouroboros.Consensus.Storage.ImmutableDB.API as ImmutableDB
+import Ouroboros.Consensus.Storage.LedgerDB.Forker (ExnCannotApplyEndorserBlock)
 import Ouroboros.Consensus.Storage.LeiosDB.Exception (LeiosDbException)
 import Ouroboros.Consensus.Storage.PerasVoteDB.API (PerasVoteDbError (..))
 import Ouroboros.Consensus.Storage.VolatileDB.API (VolatileDBError)
@@ -69,6 +74,7 @@ consensusRethrowPolicy pb =
     <> mkRethrowPolicy (\_ctx (_ :: DbMarkerError) -> shutdownNode)
     <> mkRethrowPolicy (\_ctx (_ :: DbLocked) -> shutdownNode)
     <> mkRethrowPolicy (\_ctx (_ :: ChainDbFailure blk) -> shutdownNode)
+    <> mkRethrowPolicy (\_ctx (_ :: ExnCannotApplyEndorserBlock) -> shutdownNode)
     <> mkRethrowPolicy
       ( \_ctx (e :: VolatileDBError blk) ->
           case e of
@@ -85,6 +91,10 @@ consensusRethrowPolicy pb =
     -- Except for the LeiosDB: peers might provoke some of its failures, eg
     -- SQLite's BUSY, so these conservatively disconnect only the peer.
     <> mkRethrowPolicy (\_ctx (_ :: LeiosDbException) -> ShutdownPeer)
+    -- The tx cache is shared by all peers, and a failed mutation may have
+    -- changed it in place. Restarting the node gives it a fresh cache.
+    <> mkRethrowPolicy (\_ctx (_ :: ExnMutableHashTable) -> shutdownNode)
+    <> mkRethrowPolicy (\_ctx (_ :: ExnLeiosTxCacheConfig) -> shutdownNode)
     -- When the system clock moved back, we have to restart the node.
     <> mkRethrowPolicy (\_ctx (_ :: SystemClockMovedBackException) -> shutdownNode)
     -- Some chain DB errors are indicative of a bug in our code, others
@@ -122,6 +132,8 @@ consensusRethrowPolicy pb =
     <> mkRethrowPolicy (\_ctx (_ :: ChainSyncClientException) -> theyBuggyOrEvil)
     -- A LeiosFetch client requested what the node does not hold.
     <> mkRethrowPolicy (\_ctx (_ :: ExnLeiosInvalidRequest) -> theyBuggyOrEvil)
+    <> mkRethrowPolicy (\_ctx (_ :: ExnLeiosFetchInvalidReply) -> theyBuggyOrEvil)
+    <> mkRethrowPolicy (\_ctx (_ :: ExnLeiosTwoCertificationClaims) -> theyBuggyOrEvil)
     -- Dispatch on nested exception
     <> mkRethrowPolicy
       ( \ctx (ExceptionInLinkedThread _ e) ->

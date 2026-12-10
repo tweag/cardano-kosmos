@@ -350,7 +350,7 @@ testOverrideDelay systemStart slotLength maxClockRewind numSlots = do
       slotsVar <- uncheckedNewTVarM []
       withWatcher
         "testOverrideDelay"
-        ( knownSlotWatcher btime $ \slotNo -> do
+        ( knownSlotWatcher btime $ \slotNo _onset -> do
             atomically $ modifyTVar slotsVar (slotNo :)
         )
         $ do
@@ -636,6 +636,7 @@ instance MonadSay m => MonadSay (OverrideDelay m) where
   say = OverrideDelay . lift . say
 
 instance (IOLike m, MonadDelay (OverrideDelay m)) => IOLike (OverrideDelay m) where
+  checkIfIO _ = Nothing
   forgetSignKeyKES = OverrideDelay . lift . forgetSignKeyKES
 
 overrideDelay ::

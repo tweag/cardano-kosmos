@@ -32,7 +32,9 @@ import Ouroboros.Consensus.Genesis.Governor (TraceGDDEvent)
 import Ouroboros.Consensus.Ledger.Extended (ExtValidationError)
 import Ouroboros.Consensus.Ledger.SupportsMempool
 import Ouroboros.Consensus.Ledger.SupportsProtocol
-import Ouroboros.Consensus.Leios.Types (EndorserBlock)
+import Ouroboros.Consensus.Leios.Protocol (NotCertifiable)
+import Ouroboros.Consensus.Leios.Types (EndorserBlock, EndorserBlockHash)
+import Ouroboros.Consensus.Leios.VoteState (TraceLeiosVoteState)
 import Ouroboros.Consensus.Mempool (MempoolSize, TraceEventMempool)
 import Ouroboros.Consensus.Mempool.API (MempoolMeasure (..))
 import Ouroboros.Consensus.MiniProtocol.BlockFetch.Server
@@ -45,7 +47,11 @@ import qualified Ouroboros.Consensus.MiniProtocol.ChainSync.Client.Jumping as CS
 import Ouroboros.Consensus.MiniProtocol.ChainSync.Server
   ( TraceChainSyncServerEvent
   )
-import Ouroboros.Consensus.MiniProtocol.LeiosFetch.Trace (TraceLeiosFetchServerEvent)
+import Ouroboros.Consensus.MiniProtocol.LeiosFetch.Trace
+  ( TraceLeiosFetchClientEvent
+  , TraceLeiosFetchServerEvent
+  )
+import Ouroboros.Consensus.MiniProtocol.LeiosNotify.Trace (TraceLeiosNotifyClientEvent)
 import Ouroboros.Consensus.MiniProtocol.LocalTxSubmission.Server
   ( TraceLocalTxSubmissionServerEvent (..)
   )
@@ -84,8 +90,11 @@ data Tracers' remotePeer localPeer blk f = Tracers
   , blockFetchDecisionTracer :: f (TraceDecisionEvent remotePeer (Header blk))
   , blockFetchClientTracer :: f (TraceLabelPeer remotePeer (TraceFetchClientState (Header blk)))
   , blockFetchServerTracer :: f (TraceLabelPeer remotePeer (TraceBlockFetchServerEvent blk))
+  , leiosFetchClientTracer :: f (TraceLeiosFetchClientEvent remotePeer)
   , leiosFetchServerTracer :: f (TraceLabelPeer remotePeer TraceLeiosFetchServerEvent)
+  , leiosNotifyClientTracer :: f (TraceLabelPeer remotePeer TraceLeiosNotifyClientEvent)
   , leiosDbTracer :: f TraceLeiosDb
+  , leiosVoteStateTracer :: f TraceLeiosVoteState
   , txInboundTracer ::
       f (TraceLabelPeer remotePeer (TraceTxSubmissionInbound (GenTxId blk) (GenTx blk)))
   , txOutboundTracer ::
@@ -121,7 +130,10 @@ data Tracers' remotePeer localPeer blk f = Tracers
   }
 
 data TestnetTrace
-  = AdvertLog
+  = -- | log message
+    DebugLog
+      Text
+  | AdvertLog
       -- | number of certs
       Int
       -- | number of votes
@@ -150,8 +162,11 @@ instance
       , blockFetchDecisionTracer = f blockFetchDecisionTracer
       , blockFetchClientTracer = f blockFetchClientTracer
       , blockFetchServerTracer = f blockFetchServerTracer
+      , leiosFetchClientTracer = f leiosFetchClientTracer
       , leiosFetchServerTracer = f leiosFetchServerTracer
+      , leiosNotifyClientTracer = f leiosNotifyClientTracer
       , leiosDbTracer = f leiosDbTracer
+      , leiosVoteStateTracer = f leiosVoteStateTracer
       , txInboundTracer = f txInboundTracer
       , txOutboundTracer = f txOutboundTracer
       , localTxSubmissionServerTracer = f localTxSubmissionServerTracer
@@ -198,8 +213,11 @@ nullTracers =
     , blockFetchDecisionTracer = nullTracer
     , blockFetchClientTracer = nullTracer
     , blockFetchServerTracer = nullTracer
+    , leiosFetchClientTracer = nullTracer
     , leiosFetchServerTracer = nullTracer
+    , leiosNotifyClientTracer = nullTracer
     , leiosDbTracer = nullTracer
+    , leiosVoteStateTracer = nullTracer
     , txInboundTracer = nullTracer
     , txOutboundTracer = nullTracer
     , localTxSubmissionServerTracer = nullTracer
@@ -256,8 +274,11 @@ showTracers tr =
     , blockFetchDecisionTracer = show >$< tr
     , blockFetchClientTracer = show >$< tr
     , blockFetchServerTracer = show >$< tr
+    , leiosFetchClientTracer = show >$< tr
     , leiosFetchServerTracer = show >$< tr
+    , leiosNotifyClientTracer = show >$< tr
     , leiosDbTracer = show >$< tr
+    , leiosVoteStateTracer = show >$< tr
     , txInboundTracer = show >$< tr
     , txOutboundTracer = show >$< tr
     , localTxSubmissionServerTracer = show >$< tr
@@ -434,6 +455,8 @@ data TraceForgeEvent blk
     -- itself, the total size of the mempool snapshot at the time we produced
     -- the block (which may be significantly larger than the block, due to
     -- maximum block size), and the size of the txs included in the block.
+    -- Both sizes are zero for a block that contains a Leios certificate,
+    -- because 'forge' reads no mempool snapshot for it.
     --
     -- This will be followed by one of three messages:
     --
@@ -441,6 +464,26 @@ data TraceForgeEvent blk
     -- * TraceDidntAdoptBlock (rarely)
     -- * TraceForgedInvalidBlock (hopefully never -- this would indicate a bug)
     TraceForgedBlock SlotNo (Point blk) blk MempoolSize (MempoolMeasure blk)
+  | -- | We forged a block that contains a Leios certificate.
+    TraceForgedCertifyingBlock
+      -- | The current slot.
+      SlotNo
+      -- | The hash of the forged block.
+      (HeaderHash blk)
+      -- | The point of the block that announces the certified endorser block.
+      (RealPoint blk)
+      -- | The hash of the certified endorser block.
+      EndorserBlockHash
+  | -- | The block in this slot cannot certify an endorser block, because
+    -- 'leiosAnnouncementToCertify' gives this reason.
+    --
+    -- The node checks this first, in each slot where it leads.
+    TraceForgeNotCertifiable SlotNo NotCertifiable
+  | -- | The block in this slot can certify the endorser block that the block
+    -- at this point announces. But the node did not aggregate a quorum of
+    -- votes for it before the vote deadline ('voteUntil'), so it has no
+    -- certificate and the forged block certifies nothing.
+    TraceForgeNoLeiosCert (RealPoint blk)
   | -- | We forged an endorser block.
     TraceForgedEndorserBlock
       -- | The current slot.

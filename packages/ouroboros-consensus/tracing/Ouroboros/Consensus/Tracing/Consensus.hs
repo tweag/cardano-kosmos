@@ -96,8 +96,6 @@ import Ouroboros.Consensus.MiniProtocol.ObjectDiffusion.Outbound
 import Ouroboros.Consensus.Node.GSM
 import Ouroboros.Consensus.Node.Run (SerialiseNodeToNodeConstraints, estimateBlockSize)
 import Ouroboros.Consensus.Node.Tracers
-import qualified Ouroboros.Consensus.Peras.Cert.Inclusion as Peras
-import qualified Ouroboros.Consensus.Peras.Voting.Rules as Peras
 import qualified Ouroboros.Consensus.Protocol.Ledger.HotKey as HotKey
 import Ouroboros.Consensus.Protocol.Praos.AgentClient
 import Ouroboros.Consensus.Tracing.ConsensusStartupException ()
@@ -106,6 +104,7 @@ import Ouroboros.Consensus.Tracing.Formatting ()
 import Ouroboros.Consensus.Tracing.KESInfo (HasKESInfo (..))
 import Ouroboros.Consensus.Tracing.Render
 import Ouroboros.Consensus.Util.Enclose
+import Ouroboros.Consensus.Util.TimeBoundedLoop (DoneType (EndReached, TimeoutReached))
 import qualified Ouroboros.Network.AnchoredFragment as AF
 import qualified Ouroboros.Network.AnchoredSeq as AS
 import Ouroboros.Network.Block hiding (blockPrevHash)
@@ -1252,6 +1251,22 @@ instance
     mconcat
       [ "kind" .= String "TraceMempoolTipMovedBetweenSTMBlocks"
       ]
+  forMachine _dtal (TraceGetSnapshotFor timeLimit slotNo stHash duration mbStepsDone) =
+    mconcat $
+      [ "kind" .= String "TraceGetSnapshotFor"
+      , "timeLimit" .= timeLimit
+      , "slot" .= toJSON (unSlotNo slotNo)
+      , "ledgerState" .= String (renderChainHash @blk (renderHeaderHash (Proxy @blk)) stHash)
+      , "duration" .= duration
+      ]
+        <> case mbStepsDone of
+          Nothing ->
+            ["cached" .= True]
+          Just (steps, done) ->
+            [ "cached" .= False
+            , "steps" .= steps
+            , "done" .= String (Text.pack (show done))
+            ]
   forMachine _dtal (TraceMempoolCapacityChanged capBefore capAfter) =
     mconcat
       [ "kind" .= String "TraceMempoolCapacityChanged"
@@ -1285,6 +1300,20 @@ instance
         , CounterM txsSyncDurationTotalCounterName (Just (fromIntegral durationMs))
         ]
   asMetrics (TraceMempoolSynced RisingEdge) = []
+  asMetrics (TraceGetSnapshotFor _timeLimit _slot _stHash duration mbStepsDone) =
+    let durationMs = round (1000 * duration) :: Integer
+     in case mbStepsDone of
+          Nothing ->
+            [ IntM "mempoolGetSnapshotForLastDuration" durationMs
+            , CounterM "mempoolGetSnapshotForCacheHitCount" Nothing
+            ]
+          Just (stepCount, doneType) ->
+            [ IntM "mempoolGetSnapshotForLastDuration" durationMs
+            , IntM "mempoolGetSnapshotForLastStepCount" (fromIntegral stepCount)
+            , case doneType of
+                TimeoutReached -> CounterM "mempoolGetSnapshotForTimeoutReachedCount" Nothing
+                EndReached -> CounterM "mempoolGetSnapshotForEndReachedCount" Nothing
+            ]
   asMetrics TraceMempoolSyncNotNeeded{} = []
   asMetrics TraceMempoolAttemptingAdd{} = []
   asMetrics TraceMempoolTipMovedBetweenSTMBlocks{} = []
@@ -1324,6 +1353,7 @@ instance MetaTrace (TraceEventMempool blk) where
   namespaceFor TraceMempoolRemoveTxs{} = Namespace [] ["RemoveTxs"]
   namespaceFor TraceMempoolManuallyRemovedTxs{} = Namespace [] ["ManuallyRemovedTxs"]
   namespaceFor TraceMempoolSynced{} = Namespace [] ["Synced"]
+  namespaceFor TraceGetSnapshotFor{} = Namespace [] ["GetSnapshotFor"]
   namespaceFor TraceMempoolSyncNotNeeded{} = Namespace [] ["SyncNotNeeded"]
   namespaceFor TraceMempoolAttemptingAdd{} = Namespace [] ["AttemptAdd"]
   namespaceFor TraceMempoolTipMovedBetweenSTMBlocks{} = Namespace [] ["TipMovedBetweenSTMBlocks"]
@@ -1333,6 +1363,7 @@ instance MetaTrace (TraceEventMempool blk) where
   severityFor (Namespace _ ["RejectedTx"]) _ = Just Info
   severityFor (Namespace _ ["RemoveTxs"]) _ = Just Info
   severityFor (Namespace _ ["Synced"]) _ = Just Debug
+  severityFor (Namespace _ ["GetSnapshotFor"]) _ = Just Debug
   severityFor (Namespace _ ["ManuallyRemovedTxs"]) _ = Just Warning
   severityFor (Namespace _ ["SyncNotNeeded"]) _ = Just Debug
   severityFor (Namespace _ ["AttemptAdd"]) _ = Just Debug
@@ -1365,6 +1396,25 @@ instance MetaTrace (TraceEventMempool blk) where
       , "Cumulative time spent syncing the mempool in ms after block adoption"
       )
     ]
+  metricsDocFor (Namespace _ ["GetSnapshotFor"]) =
+    [ ("mempoolGetSnapshotForLastDuration", "Latest time to compute a mempool snapshot for forging in ms")
+    ,
+      ( "mempoolGetSnapshotForCacheHitCount"
+      , "Number of mempool snapshots served from the cached mempool state"
+      )
+    ,
+      ( "mempoolGetSnapshotForLastStepCount"
+      , "Number of reapplication steps of the latest mempool snapshot that was not served from the cache"
+      )
+    ,
+      ( "mempoolGetSnapshotForEndReachedCount"
+      , "Number of computed mempool snapshots that reapplied every transaction within the time limit"
+      )
+    ,
+      ( "mempoolGetSnapshotForTimeoutReachedCount"
+      , "Number of computed mempool snapshots cut short by the time limit, holding only a prefix of the mempool"
+      )
+    ]
   metricsDocFor _ = []
 
   documentFor (Namespace _ ["AddedTx"]) =
@@ -1392,6 +1442,15 @@ instance MetaTrace (TraceEventMempool blk) where
   documentFor (Namespace _ ["Synced"]) =
     Just
       "The mempool and the LedgerDB are syncing or in sync depending on the argument on the trace."
+  documentFor (Namespace _ ["GetSnapshotFor"]) =
+    Just $
+      mconcat
+        [ "A mempool snapshot for forging has been computed, either reusing"
+        , " the cached mempool state or by reapplying the mempool's"
+        , " transactions under a time limit. When the time limit cut the"
+        , " reapplication short, the forged block draws from a prefix of the"
+        , " mempool."
+        ]
   documentFor (Namespace _ ["AttemptAdd"]) =
     Just
       "Mempool is about to try to validate and add a transaction."
@@ -1409,6 +1468,7 @@ instance MetaTrace (TraceEventMempool blk) where
     , Namespace [] ["RemoveTxs"]
     , Namespace [] ["ManuallyRemovedTxs"]
     , Namespace [] ["Synced"]
+    , Namespace [] ["GetSnapshotFor"]
     , Namespace [] ["SyncNotNeeded"]
     , Namespace [] ["AttemptAdd"]
     , Namespace [] ["TipMovedBetweenSTMBlocks"]
@@ -1534,6 +1594,25 @@ instance
                 $ blockPrevHash blk
             )
       ]
+  forMachine _dtal (TraceForgedCertifyingBlock slotNo rbHash announcingPoint ebHash) =
+    mconcat
+      [ "kind" .= String "TraceForgedCertifyingBlock"
+      , "slot" .= toJSON (unSlotNo slotNo)
+      , "block" .= String (renderHeaderHash (Proxy @blk) rbHash)
+      , "announcingBlock" .= String (renderRealPoint announcingPoint)
+      , "endorserBlock" .= String (Crypto.hashToTextAsHex ebHash)
+      ]
+  forMachine _dtal (TraceForgeNotCertifiable slotNo notCertifiable) =
+    mconcat
+      [ "kind" .= String "TraceForgeNotCertifiable"
+      , "slot" .= toJSON (unSlotNo slotNo)
+      , "reason" .= String (showT notCertifiable)
+      ]
+  forMachine _dtal (TraceForgeNoLeiosCert announcingPoint) =
+    mconcat
+      [ "kind" .= String "TraceForgeNoLeiosCert"
+      , "announcingBlock" .= String (renderRealPoint announcingPoint)
+      ]
   forMachine _dtal (TraceForgedEndorserBlock slotNo rbHash eb ebMeasure) =
     mconcat
       [ "kind" .= String "TraceForgedEndorserBlock"
@@ -1657,6 +1736,23 @@ instance
       <> showT (unSlotNo mpSlot)
   forHuman (TraceForgedBlock slotNo _ _ _ _) =
     "Forged block in slot " <> showT (unSlotNo slotNo)
+  forHuman (TraceForgedCertifyingBlock slotNo _ announcingPoint ebHash) =
+    "Forged a block in slot "
+      <> showT (unSlotNo slotNo)
+      <> " that certifies endorser block "
+      <> Crypto.hashToTextAsHex ebHash
+      <> ", announced by "
+      <> renderRealPointAsPhrase announcingPoint
+  forHuman (TraceForgeNotCertifiable slotNo notCertifiable) =
+    "The block in slot "
+      <> showT (unSlotNo slotNo)
+      <> " cannot certify an endorser block: "
+      <> showT notCertifiable
+  forHuman (TraceForgeNoLeiosCert announcingPoint) =
+    "Not certifying the endorser block announced by "
+      <> renderRealPointAsPhrase announcingPoint
+      <> ", because the node did not aggregate a quorum of votes for it before"
+      <> " the vote deadline"
   forHuman (TraceForgedEndorserBlock slotNo rbHash eb _) =
     "Forged endorser block in slot "
       <> showT (unSlotNo slotNo)
@@ -1726,6 +1822,9 @@ instance
     [ IntM "forgedSlotLast" (fromIntegral $ unSlotNo slot)
     , CounterM "Forge.forged" Nothing
     ]
+  asMetrics TraceForgedCertifyingBlock{} = []
+  asMetrics TraceForgeNotCertifiable{} = []
+  asMetrics TraceForgeNoLeiosCert{} = []
   asMetrics TraceForgedEndorserBlock{} = []
   asMetrics (TraceDidntAdoptBlock _slot _) =
     [CounterM "Forge.didnt-adopt" Nothing]
@@ -1767,6 +1866,12 @@ instance MetaTrace (TraceForgeEvent blk) where
     Namespace [] ["ForgingMempoolSnapshot"]
   namespaceFor TraceForgedBlock{} =
     Namespace [] ["ForgedBlock"]
+  namespaceFor TraceForgedCertifyingBlock{} =
+    Namespace [] ["ForgedCertifyingBlock"]
+  namespaceFor TraceForgeNotCertifiable{} =
+    Namespace [] ["ForgeNotCertifiable"]
+  namespaceFor TraceForgeNoLeiosCert{} =
+    Namespace [] ["ForgeNoLeiosCert"]
   namespaceFor TraceForgedEndorserBlock{} =
     Namespace [] ["ForgedEndorserBlock"]
   namespaceFor TraceDidntAdoptBlock{} =
@@ -1793,6 +1898,9 @@ instance MetaTrace (TraceForgeEvent blk) where
   severityFor (Namespace _ ["ForgeTickedLedgerState"]) _ = Just Debug
   severityFor (Namespace _ ["ForgingMempoolSnapshot"]) _ = Just Debug
   severityFor (Namespace _ ["ForgedBlock"]) _ = Just Info
+  severityFor (Namespace _ ["ForgedCertifyingBlock"]) _ = Just Info
+  severityFor (Namespace _ ["ForgeNotCertifiable"]) _ = Just Debug
+  severityFor (Namespace _ ["ForgeNoLeiosCert"]) _ = Just Info
   severityFor (Namespace _ ["ForgedEndorserBlock"]) _ = Just Info
   severityFor (Namespace _ ["DidntAdoptBlock"]) _ = Just Error
   severityFor (Namespace _ ["ForgedInvalidBlock"]) _ = Just Error
@@ -1990,6 +2098,29 @@ instance MetaTrace (TraceForgeEvent blk) where
         , "\n"
         , "  * ForgedInvalidBlock (hopefully never, this would indicate a bug)"
         ]
+  documentFor (Namespace _ ["ForgedCertifyingBlock"]) =
+    Just $
+      mconcat
+        [ "We forged a block that contains a Leios certificate. We record the"
+        , " current slot number, the hash of the forged block, the point of the"
+        , " block that announces the certified endorser block, and the hash of"
+        , " that endorser block."
+        ]
+  documentFor (Namespace _ ["ForgeNotCertifiable"]) =
+    Just $
+      mconcat
+        [ "The block in this slot cannot certify an endorser block. We record"
+        , " the current slot number and the reason. The node checks this first,"
+        , " in each slot where it leads."
+        ]
+  documentFor (Namespace _ ["ForgeNoLeiosCert"]) =
+    Just $
+      mconcat
+        [ "The block in this slot can certify the endorser block that the block"
+        , " at this point announces. But the node did not aggregate a quorum of"
+        , " votes for it before the vote deadline, so it has no certificate and"
+        , " the forged block certifies nothing."
+        ]
   documentFor (Namespace _ ["ForgedEndorserBlock"]) =
     Just $
       mconcat
@@ -2047,6 +2178,9 @@ instance MetaTrace (TraceForgeEvent blk) where
     , Namespace [] ["ForgeTickedLedgerState"]
     , Namespace [] ["ForgingMempoolSnapshot"]
     , Namespace [] ["ForgedBlock"]
+    , Namespace [] ["ForgedCertifyingBlock"]
+    , Namespace [] ["ForgeNotCertifiable"]
+    , Namespace [] ["ForgeNoLeiosCert"]
     , Namespace [] ["ForgedEndorserBlock"]
     , Namespace [] ["DidntAdoptBlock"]
     , Namespace [] ["ForgedInvalidBlock"]
@@ -2601,6 +2735,14 @@ forMachineObjectDiffusionInbound = \case
       [ "kind" .= String "TraceObjectDiffusionInboundCannotRequestMoreObjects"
       , "payload" .= String (Text.pack . show $ payload)
       ]
+  TraceObjectDiffusionInboundAwaitReply ->
+    mconcat
+      [ "kind" .= String "TraceObjectDiffusionInboundAwaitReply"
+      ]
+  TraceObjectDiffusionInboundServerIdle ->
+    mconcat
+      [ "kind" .= String "TraceObjectDiffusionInboundServerIdle"
+      ]
 
 asMetricsObjectDiffusionInbound ::
   Text.Text ->
@@ -2646,6 +2788,10 @@ namespaceForObjectDiffusionInbound = \case
     Namespace [] ["TraceObjectDiffusionInboundCanRequestMoreObjects"]
   TraceObjectDiffusionInboundCannotRequestMoreObjects _ ->
     Namespace [] ["TraceObjectDiffusionInboundCannotRequestMoreObjects"]
+  TraceObjectDiffusionInboundAwaitReply ->
+    Namespace [] ["TraceObjectDiffusionInboundAwaitReply"]
+  TraceObjectDiffusionInboundServerIdle ->
+    Namespace [] ["TraceObjectDiffusionInboundServerIdle"]
 
 documentForObjectDiffusionInbound :: Namespace a -> Maybe Text.Text
 documentForObjectDiffusionInbound = \case
@@ -2668,6 +2814,13 @@ documentForObjectDiffusionInbound = \case
     Just
       "No more objects can be requested from the peer for now; the payload is how\
       \ many are already in flight."
+  Namespace _ ["TraceObjectDiffusionInboundAwaitReply"] ->
+    Just
+      "The server has no object IDs immediately available after its current cursor and will wait.\
+      \ All previously advertised objects have been processed before this caught-up event can be emitted."
+  Namespace _ ["TraceObjectDiffusionInboundServerIdle"] ->
+    Just
+      "The server's bounded wait expired without new object IDs, returning agency to the client."
   _ -> Nothing
 
 severityForObjectDiffusionInbound :: Namespace a -> Maybe SeverityS
@@ -2677,6 +2830,8 @@ severityForObjectDiffusionInbound = \case
   Namespace _ ["TraceObjectDiffusionInboundRecvControlMessage"] -> Just Info
   Namespace _ ["TraceObjectDiffusionInboundCanRequestMoreObjects"] -> Just Info
   Namespace _ ["TraceObjectDiffusionInboundCannotRequestMoreObjects"] -> Just Info
+  Namespace _ ["TraceObjectDiffusionInboundAwaitReply"] -> Just Info
+  Namespace _ ["TraceObjectDiffusionInboundServerIdle"] -> Just Info
   _ -> Nothing
 
 allNamespacesObjectDiffusionInbound :: [Namespace a]
@@ -2686,6 +2841,8 @@ allNamespacesObjectDiffusionInbound =
   , Namespace [] ["TraceObjectDiffusionInboundRecvControlMessage"]
   , Namespace [] ["TraceObjectDiffusionInboundCanRequestMoreObjects"]
   , Namespace [] ["TraceObjectDiffusionInboundCannotRequestMoreObjects"]
+  , Namespace [] ["TraceObjectDiffusionInboundAwaitReply"]
+  , Namespace [] ["TraceObjectDiffusionInboundServerIdle"]
   ]
 
 -- | Peras certificate diffusion, inbound side.
@@ -2728,6 +2885,14 @@ forMachineObjectDiffusionOutbound = \case
     mconcat
       [ "kind" .= String "TraceObjectDiffusionOutboundSendMsgReplyObjectIds"
       , "payload" .= String (Text.pack . show $ payload)
+      ]
+  TraceObjectDiffusionOutboundSendMsgAwaitReply ->
+    mconcat
+      [ "kind" .= String "TraceObjectDiffusionOutboundSendMsgAwaitReply"
+      ]
+  TraceObjectDiffusionOutboundSendMsgServerIdle ->
+    mconcat
+      [ "kind" .= String "TraceObjectDiffusionOutboundSendMsgServerIdle"
       ]
   TraceObjectDiffusionOutboundRecvMsgRequestObjects payload ->
     mconcat
@@ -2774,6 +2939,10 @@ namespaceForObjectDiffusionOutbound = \case
     Namespace [] ["TraceObjectDiffusionOutboundRecvMsgRequestObjectIds"]
   TraceObjectDiffusionOutboundSendMsgReplyObjectIds _ ->
     Namespace [] ["TraceObjectDiffusionOutboundSendMsgReplyObjectIds"]
+  TraceObjectDiffusionOutboundSendMsgAwaitReply ->
+    Namespace [] ["TraceObjectDiffusionOutboundSendMsgAwaitReply"]
+  TraceObjectDiffusionOutboundSendMsgServerIdle ->
+    Namespace [] ["TraceObjectDiffusionOutboundSendMsgServerIdle"]
   TraceObjectDiffusionOutboundRecvMsgRequestObjects _ ->
     Namespace [] ["TraceObjectDiffusionOutboundRecvMsgRequestObjects"]
   TraceObjectDiffusionOutboundSendMsgReplyObjects _ ->
@@ -2789,6 +2958,12 @@ documentForObjectDiffusionOutbound = \case
   Namespace _ ["TraceObjectDiffusionOutboundSendMsgReplyObjectIds"] ->
     Just
       "The object ids about to be sent to the peer in reply."
+  Namespace _ ["TraceObjectDiffusionOutboundSendMsgAwaitReply"] ->
+    Just
+      "No IDs are immediately available, so the server will wait."
+  Namespace _ ["TraceObjectDiffusionOutboundSendMsgServerIdle"] ->
+    Just
+      "No IDs became available before the bounded blocking wait expired."
   Namespace _ ["TraceObjectDiffusionOutboundRecvMsgRequestObjects"] ->
     Just
       "The peer asked for the objects with these ids."
@@ -2804,6 +2979,8 @@ severityForObjectDiffusionOutbound :: Namespace a -> Maybe SeverityS
 severityForObjectDiffusionOutbound = \case
   Namespace _ ["TraceObjectDiffusionOutboundRecvMsgRequestObjectIds"] -> Just Info
   Namespace _ ["TraceObjectDiffusionOutboundSendMsgReplyObjectIds"] -> Just Info
+  Namespace _ ["TraceObjectDiffusionOutboundSendMsgAwaitReply"] -> Just Info
+  Namespace _ ["TraceObjectDiffusionOutboundSendMsgServerIdle"] -> Just Info
   Namespace _ ["TraceObjectDiffusionOutboundRecvMsgRequestObjects"] -> Just Info
   Namespace _ ["TraceObjectDiffusionOutboundSendMsgReplyObjects"] -> Just Info
   Namespace _ ["TraceObjectDiffusionOutboundTerminated"] -> Just Info
@@ -2813,6 +2990,8 @@ allNamespacesObjectDiffusionOutbound :: [Namespace a]
 allNamespacesObjectDiffusionOutbound =
   [ Namespace [] ["TraceObjectDiffusionOutboundRecvMsgRequestObjectIds"]
   , Namespace [] ["TraceObjectDiffusionOutboundSendMsgReplyObjectIds"]
+  , Namespace [] ["TraceObjectDiffusionOutboundSendMsgAwaitReply"]
+  , Namespace [] ["TraceObjectDiffusionOutboundSendMsgServerIdle"]
   , Namespace [] ["TraceObjectDiffusionOutboundRecvMsgRequestObjects"]
   , Namespace [] ["TraceObjectDiffusionOutboundSendMsgReplyObjects"]
   , Namespace [] ["TraceObjectDiffusionOutboundTerminated"]
@@ -2869,10 +3048,14 @@ instance
         , "round" .= unPerasRoundNo roundNo
         , "decision" .= String (showT decision)
         ]
-    TracePerasCertInclusionNotEnabledForRound slotNo ->
+    TracePerasCertInclusionPerasNotEnabledInEraAtSlot slotNo ->
       mconcat
-        [ "kind" .= String "TracePerasCertInclusionNotEnabledForRound"
+        [ "kind" .= String "TracePerasCertInclusionPerasNotEnabledInEraAtSlot"
         , "slot" .= unSlotNo slotNo
+        ]
+    TracePerasCertInclusionPerasNotEnabledByNode ->
+      mconcat
+        [ "kind" .= String "TracePerasCertInclusionPerasNotEnabledByNode"
         ]
     TracePerasCertInclusionPastHorizonException slotNo err ->
       mconcat
@@ -2898,9 +3081,11 @@ instance
         <> showT (unSlotNo slotNo)
         <> ", round "
         <> showT (unPerasRoundNo roundNo)
-    TracePerasCertInclusionNotEnabledForRound slotNo ->
-      "Peras is not enabled for the round containing slot "
+    TracePerasCertInclusionPerasNotEnabledInEraAtSlot slotNo ->
+      "Peras is not enabled for the era containing slot "
         <> showT (unSlotNo slotNo)
+    TracePerasCertInclusionPerasNotEnabledByNode ->
+      "Peras is not enabled by the node."
     TracePerasCertInclusionPastHorizonException slotNo err ->
       "Encountered a past horizon exception while determining the Peras round for slot "
         <> showT (unSlotNo slotNo)
@@ -2911,21 +3096,16 @@ instance
         <> showT (unSlotNo slotNo)
         <> ": "
         <> showT err
-  asMetrics (TracePerasCertInclusionRulesDecision _slotNo _roundNo decision) =
-    case decision of
-      Peras.IncludeCert{} ->
-        [ CounterM "perasIncludeCertDecision" (Just 1) ]
-      Peras.DoNotIncludeCert{} ->
-        [ CounterM "perasDoNotIncludeCertDecision" (Just 1) ]
-  asMetrics _ = []
 
 instance MetaTrace (TracePerasCertInclusionEvent blk) where
   namespaceFor TracePerasCertInclusionNoCertToInclude{} =
     Namespace [] ["NoCertToInclude"]
   namespaceFor TracePerasCertInclusionRulesDecision{} =
     Namespace [] ["RulesDecision"]
-  namespaceFor TracePerasCertInclusionNotEnabledForRound{} =
-    Namespace [] ["NotEnabledForRound"]
+  namespaceFor TracePerasCertInclusionPerasNotEnabledInEraAtSlot{} =
+    Namespace [] ["NotEnabledInEraAtSlot"]
+  namespaceFor TracePerasCertInclusionPerasNotEnabledByNode =
+    Namespace [] ["NotEnabledByNode"]
   namespaceFor TracePerasCertInclusionPastHorizonException{} =
     Namespace [] ["PastHorizonException"]
   namespaceFor TracePerasCertInclusionError{} =
@@ -2933,7 +3113,8 @@ instance MetaTrace (TracePerasCertInclusionEvent blk) where
 
   severityFor (Namespace _ ["NoCertToInclude"]) _ = Just Debug
   severityFor (Namespace _ ["RulesDecision"]) _ = Just Info
-  severityFor (Namespace _ ["NotEnabledForRound"]) _ = Just Debug
+  severityFor (Namespace _ ["NotEnabledInEraAtSlot"]) _ = Just Debug
+  severityFor (Namespace _ ["NotEnabledByNode"]) _ = Just Info
   severityFor (Namespace _ ["PastHorizonException"]) _ = Just Warning
   severityFor (Namespace _ ["Error"]) _ = Just Error
   severityFor _ _ = Nothing
@@ -2945,25 +3126,21 @@ instance MetaTrace (TracePerasCertInclusionEvent blk) where
     Just
       "The decision taken by the Peras certificate inclusion rules, i.e. whether a\
       \ certificate is to be included in the block being forged, and why."
-  documentFor (Namespace _ ["NotEnabledForRound"]) =
-    Just "Peras is not enabled for the round containing the current slot."
+  documentFor (Namespace _ ["NotEnabledInEraAtSlot"]) =
+    Just "Peras is not enabled for the era containing the current slot."
+  documentFor (Namespace _ ["NotEnabledByNode"]) =
+    Just "Peras is not enabled by the current node."
   documentFor (Namespace _ ["PastHorizonException"]) =
     Just "A past horizon exception occurred while determining the current Peras round."
   documentFor (Namespace _ ["Error"]) =
     Just "An error occurred while evaluating Peras certificate inclusion rules."
   documentFor _ = Nothing
-  metricsDocFor (Namespace _ ["RulesDecision"]) =
-    [ ( "perasIncludeCertDecision"
-      , "number of occurences when Peras included certificate in block")
-    , ( "perasDoNotIncludeCertDecision"
-      , "number of occurences when Peras decided not to include certificate in block")
-    ]
-  metricsDocFor _ = []
 
   allNamespaces =
     [ Namespace [] ["NoCertToInclude"]
     , Namespace [] ["RulesDecision"]
-    , Namespace [] ["NotEnabledForRound"]
+    , Namespace [] ["NotEnabledInEraAtSlot"]
+    , Namespace [] ["NotEnabledByNode"]
     , Namespace [] ["PastHorizonException"]
     , Namespace [] ["Error"]
     ]
@@ -3026,6 +3203,15 @@ instance
         , "round" .= unPerasRoundNo roundNo
         , "error" .= String (showT err)
         ]
+    TracePerasVotingPerasNotEnabledInEraAtSlot currentSlot ->
+      mconcat
+        [ "kind" .= String "TracePerasVotingPerasNotEnabledInEraAtSlot"
+        , "slot" .= currentSlot
+        ]
+    TracePerasVotingPerasNotEnabledByNode ->
+      mconcat
+        [ "kind" .= String "TracePerasVotingPerasNotEnabledByNode"
+        ]
 
   forHuman = \case
     TracePerasVotingNoVoteAfterFirstSlotInRound roundNo slotInRound ->
@@ -3063,13 +3249,10 @@ instance
         <> showT (unPerasRoundNo roundNo)
         <> ": "
         <> showT err
-  asMetrics (TracePerasVotingRulesDecision _ decision) =
-    case decision of
-      Peras.Vote{} -> [CounterM "perasVotedForBlock" (Just 1)]
-      Peras.NoVote{} -> [CounterM "perasNotVotedForBlock" (Just 1)]
-  asMetrics (TracePerasVotingForgedVote _ _) =
-    [ CounterM "perasForgedVote" (Just 1)]
-  asMetrics _ = []
+    TracePerasVotingPerasNotEnabledInEraAtSlot currentSlot ->
+      "Peras is not enabled in the era at slot " <> showT currentSlot
+    TracePerasVotingPerasNotEnabledByNode ->
+      "Peras is not enabled by this node"
 
 instance MetaTrace (TracePerasVoteForgingEvent blk) where
   namespaceFor TracePerasVotingNoVoteAfterFirstSlotInRound{} =
@@ -3088,6 +3271,10 @@ instance MetaTrace (TracePerasVoteForgingEvent blk) where
     Namespace [] ["CantReadEnv"]
   namespaceFor TracePerasVotingViewError{} =
     Namespace [] ["ViewError"]
+  namespaceFor TracePerasVotingPerasNotEnabledInEraAtSlot{} =
+    Namespace [] ["PerasNotEnabledInEraAtSlot"]
+  namespaceFor TracePerasVotingPerasNotEnabledByNode{} =
+    Namespace [] ["PerasNotEnabledByNode"]
 
   severityFor (Namespace _ ["NoVoteAfterFirstSlotInRound"]) _ = Just Debug
   severityFor (Namespace _ ["NotAVoterInRound"]) _ = Just Debug
@@ -3097,6 +3284,8 @@ instance MetaTrace (TracePerasVoteForgingEvent blk) where
   severityFor (Namespace _ ["AddCertChainSelOutcome"]) _ = Just Info
   severityFor (Namespace _ ["CantReadEnv"]) _ = Just Error
   severityFor (Namespace _ ["ViewError"]) _ = Just Error
+  severityFor (Namespace _ ["PerasNotEnabledInEraAtSlot"]) _ = Just Info
+  severityFor (Namespace _ ["PerasNotEnabledByNode"]) _ = Just Info
   severityFor _ _ = Nothing
 
   documentFor (Namespace _ ["NoVoteAfterFirstSlotInRound"]) =
@@ -3125,15 +3314,11 @@ instance MetaTrace (TracePerasVoteForgingEvent blk) where
       "The Peras voting environment could not be read."
   documentFor (Namespace _ ["ViewError"]) =
     Just "The Peras voting view could not be obtained for the current round."
+  documentFor (Namespace _ ["PerasNotEnabledInEraAtSlot"]) =
+    Just "Peras is not enabled in the era at the current slot."
+  documentFor (Namespace _ ["PerasNotEnabledByNode"]) =
+    Just "Peras is not enabled by this node."
   documentFor _ = Nothing
-
-  metricsDocFor (Namespace _ ["RulesDecision"]) =
-    [ ( "perasVotedForBlock"
-      , "number of peras decisions to vote for a block")
-    , ( "perasNotVotedForBlock"
-      , "numbers of peras decisions not to vote for a block")
-    ]
-  metricsDocFor _ = []
 
   allNamespaces =
     [ Namespace [] ["NoVoteAfterFirstSlotInRound"]
@@ -3144,38 +3329,6 @@ instance MetaTrace (TracePerasVoteForgingEvent blk) where
     , Namespace [] ["AddCertChainSelOutcome"]
     , Namespace [] ["CantReadEnv"]
     , Namespace [] ["ViewError"]
+    , Namespace [] ["PerasNotEnabledInEraAtSlot"]
+    , Namespace [] ["PerasNotEnabledByNode"]
     ]
-
---------------------------------------------------------------------------------
--- Testnet Tracer
---------------------------------------------------------------------------------
-
-instance LogFormatting TestnetTrace where
-  forMachine _ (AdvertLog numCerts numVotes chainLen boost slotNo blockHashStr blockNum) =
-    mconcat
-      [ "kind" .= String "AdvertLog"
-      , "numCerts" .= numCerts
-      , "numVotes" .= numVotes
-      , "chainLength" .= chainLen
-      , "perasBoost" .= boost
-      , "slotNo" .= slotNo
-      , "headerHash" .= blockHashStr
-      , "blockNo" .= blockNum
-      ]
-
-instance MetaTrace TestnetTrace where
-  namespaceFor AdvertLog{} =
-    Namespace [] ["AdvertLog"]
-
-  severityFor (Namespace _ ["AdvertLog"]) _ = Just Info
-  severityFor _ _ = Nothing
-
-  documentFor (Namespace _ ["AdvertLog"]) =
-    Just
-      "Advertise to the testnet."
-  documentFor _ = Nothing
-
-  allNamespaces =
-    [ Namespace [] ["AdvertLog"]
-    ]
-

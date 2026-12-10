@@ -46,12 +46,15 @@ baseNoDataset =
   . P.initCooldown 5
   . P.analysisStandard
 
+-- Every profile here uses `genesis` or `genesisV12`, which differ only in what
+-- deriving a run's genesis from a cache entry patches (protocol version,
+-- Dijkstra): the cache key doesn't cover the other genesis fields.
 -- TODO: Move to `base`?
 genesis :: Types.Profile -> Types.Profile
-genesis = V.genesisVariantVoltaire64k
+genesis = V.genesisVariantVanRossem64k
 
 genesisV12 :: Types.Profile -> Types.Profile
-genesisV12 = P.v12Preview . P.v11Preview . V.genesisVariantVoltaire64k
+genesisV12 = P.v12Preview . genesis
 
 --------------------------------------------------------------------------------
 
@@ -128,29 +131,44 @@ profilesEmpty = map baseNoDataset
   ]
   ++
   ------------------------------------------------------------------------------
-  -- ci-test: FixedLoaded and "--shutdown-on-block-synced 3" with 2 nodes.
+  -- ci-test: FixedLoaded and "--shutdown-on-block-synced 8" with 2 nodes.
   ------------------------------------------------------------------------------
   let ciTest whichGenesis =
           P.empty & V.datasetEmpty . whichGenesis . ciTestDuration
         . P.uniCircle . V.hosts 2 . P.loopback
+      -- LoopV3, locking the benchmarking inputs at 20 variants of the script of
+      -- 4 KiB each in turn, with a fee that covers either source.
+      loopV3Variants source =
+          P.plutusVariants source 20 (Just 4096) . P.txFeeOverwrite 2000000 . V.plutusLoopV3
   in [
   -- Local
     ciTest genesis    & P.name "ci-test"          . V.valueLocal . P.traceForwardingOn
   , ciTest genesis    & P.name "ci-test-notracer" . V.valueLocal . P.traceForwardingOff
   , ciTest genesis    & P.name "ci-test-plutus"   . V.plutusLoop . P.traceForwardingOn   . P.analysisSizeSmall
   , ciTest genesisV12 & P.name "ci-test-v12"      . V.valueLocal . P.traceForwardingOn
+  -- Value workload whose transactions carry 4 sub-transactions of 2 inputs and 2 outputs each.
+  -- A fixed transaction count instead of tps times the duration, so that the UTxO setup
+  -- (10 UTxOs per transaction) takes about 2 blocks and the remaining blocks before the
+  -- shutdown at block 8 are full (about 45 of these transactions each); the rate keeps
+  -- the mempool topped up. This relies on the nodes taking a new peer's transactions
+  -- after 1 s (nodes.nix): with the default 60 s, about 3 of those blocks were empty.
+  , ciTest genesisV12 & P.name "ci-test-v12-nested" . V.valueLocal . P.subTxs 4 2 2 . P.txCount 300 . P.traceForwardingOn
+  -- Plutus workloads whose transactions spend outputs locked at script variants:
+  -- finding the scripts by reference to outputs a setup phase publishes them in,
+  -- or in their witnesses, for comparison.
+  , ciTest genesisV12 & P.name "ci-test-v12-plutus-ref"    . loopV3Variants Types.ScriptByReference . P.traceForwardingOn . P.analysisSizeSmall
+  , ciTest genesisV12 & P.name "ci-test-v12-plutus-inline" . loopV3Variants Types.ScriptInWitness   . P.traceForwardingOn . P.analysisSizeSmall
   ]
   ++
   ------------------------------------------------------------------------------
-  -- ci-test-hydra: FixedLoaded and "--shutdown-on-block-synced 3" with 2 nodes.
+  -- ci-test-hydra: FixedLoaded and "--shutdown-on-block-synced 8" with 2 nodes.
   ------------------------------------------------------------------------------
   let ciTestHydra =
-          P.empty & V.datasetEmpty . V.genesisVariantPreVoltaire . ciTestDuration
+          P.empty & V.datasetEmpty . genesis . ciTestDuration
         . P.uniCircle . V.hosts 2 . P.loopback
         . P.analysisSizeSmall
   in [
-     -- intricacies of fee calculation..., default fee works for ci-test-plutus and ci-bench-plutus
-    ciTestHydra & P.name "ci-test-hydra" . P.txFeeOverwrite 1380000 . V.plutusLoop . P.traceForwardingOn  . P.blocksize64k
+    ciTestHydra & P.name "ci-test-hydra" . V.plutusLoop . P.traceForwardingOn
   ]
   ++
   ------------------------------------------------------------------------------
@@ -181,11 +199,9 @@ profilesEmpty = map baseNoDataset
         -- TODO: The only one without 0 delegators.
         --       Fix and remove `baseNoDataset` (Same `base` for all).
         . P.utxo 0 . P.delegators 6 . P.dreps 0
-      value  = noCliStop & V.genesisVariantVoltaire64k
-      -- TODO: "fast-plutus" and "ci-test-plutus" use the value `genesis` variant, not `genesisVariantPreVoltaire`.
-      plutus = noCliStop & V.genesisVariantPreVoltaire
-      -- intricacies of fee calculation..., default fee works for ci-test-plutus and ci-bench-plutus
-      loop    = P.txFeeOverwrite 1380000 . V.plutusLoop
+      value  = noCliStop & genesis
+      plutus = noCliStop & genesis
+      loop    = V.plutusLoop
       ecdsa   = V.plutusSaturation . V.plutusTypeECDSA
       schnorr = V.plutusSaturation . V.plutusTypeSchnorr
   in [

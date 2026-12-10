@@ -22,6 +22,9 @@ module Testnet.Start.Types
   , RpcSupport(..)
   , RpcHttpOptions(..)
   , TraceSupport(..)
+  , NewEpochStateLogging(..)
+  , ChainStallWatchdog(..)
+  , ReadinessChecks(..)
   , creationNumPools
   , creationNumRelays
 
@@ -43,11 +46,11 @@ module Testnet.Start.Types
 
   , NodeLoggingFormat(..)
   , Conf(..)
-  , GenesisHashesPolicy (..)
   , NodeConfiguration
   , NodeConfigurationYaml
-  , mkConf
-  , mkConfigAbs
+  , mkConfig
+  , mkConfigAbsolute
+  , defaultTestnetDir
   ) where
 
 import           Cardano.Api hiding (cardanoEra)
@@ -69,16 +72,12 @@ import           Data.List.NonEmpty (NonEmpty ((:|)))
 import qualified Data.List.NonEmpty as NEL
 import qualified Data.Text as Text
 import           Data.Word
-import           GHC.Stack
 import qualified Network.HTTP.Simple as HTTP
 import           Network.Socket (PortNumber)
 import           System.Directory (createDirectory, doesDirectoryExist, makeAbsolute)
 import           System.FilePath (addTrailingPathSeparator)
 
 import           Testnet.Filepath
-
-import           Hedgehog (MonadTest)
-import qualified Hedgehog.Extras as H
 
 -- | The default value for the --testnet-magic option for `cardano-testnet`
 defaultTestnetMagic :: Int
@@ -96,7 +95,7 @@ data CardanoTestnetCliOptions
 -- is given: create a new environment and then start the testnet.
 data NoUserProvidedEnvOptions = NoUserProvidedEnvOptions
   { noEnvCreationOptions :: TestnetCreationOptions
-  , noEnvOutputDir :: Maybe FilePath -- ^ @--output-dir@, uses a temporary directory if absent
+  , noEnvOutputDir :: Maybe FilePath -- ^ @--output-dir@, uses @./testnet@ if absent
   , noEnvRuntimeOptions :: TestnetRuntimeOptions
   } deriving (Eq, Show)
 
@@ -196,6 +195,18 @@ data TraceSupport
       -- ^ Using this port for prometheus, when given. Choose randomly otherwise.
   deriving (Eq, Show)
 
+-- | Whether to log the ledger state at each new epoch, to @logs/ledger-epoch-state.log@.
+data NewEpochStateLogging = NewEpochStateLoggingDisabled | NewEpochStateLoggingEnabled
+  deriving (Eq, Show)
+
+-- | Whether to fail fast when the chain stops making blocks for good.
+data ChainStallWatchdog = ChainStallWatchdogDisabled | ChainStallWatchdogEnabled
+  deriving (Eq, Show)
+
+-- | Whether to check that the testnet works before handing it over.
+data ReadinessChecks = ReadinessChecksDisabled | ReadinessChecksEnabled
+  deriving (Eq, Show)
+
 -- | Options for creating a testnet environment (genesis files, topology, ports).
 -- Used by both the @cardano@ and @create-env@ subcommands, and by
 -- 'Testnet.Start.Cardano.createAndRunTestnet' in tests.
@@ -213,7 +224,7 @@ data TestnetCreationOptions = TestnetCreationOptions
 instance Default TestnetCreationOptions where
   def = TestnetCreationOptions
     { creationNodes = cardanoDefaultTestnetNodesWithOptions
-    , creationEra = AnyShelleyBasedEra ShelleyBasedEraConway
+    , creationEra = AnyShelleyBasedEra ShelleyBasedEraDijkstra
     , creationMaxSupply = 100_000_020_000_000
     , creationNumDReps = 3
     , creationGenesisOptions = def
@@ -224,24 +235,30 @@ instance Default TestnetCreationOptions where
 -- These are independent of how the environment was created (from scratch
 -- or from an existing @--node-env@ path).
 data TestnetRuntimeOptions = TestnetRuntimeOptions
-  { runtimeEnableNewEpochStateLogging :: Bool -- ^ if epoch state logging is enabled
+  { runtimeEnableNewEpochStateLogging :: NewEpochStateLogging -- ^ if epoch state logging is enabled
   , runtimeEnableRpc :: RpcSupport -- ^ Whether to enable gRPC endpoints in all testnet nodes
   , runtimeEnableTracer :: TraceSupport -- ^ Whether to enable cardano-tracer support for all testnet nodes
   , runtimeKESSource :: PraosCredentialsSource
-  , runtimeEnableChainStallWatchdog :: Bool
+  , runtimeEnableChainStallWatchdog :: ChainStallWatchdog
     -- ^ Whether to run a background watchdog that kills the testnet with a diagnosis as
     -- soon as the chain has provably stopped producing blocks forever (see
     -- "Testnet.ChainWatchdog"). On by default; disable it only for tests that
     -- legitimately halt all block production.
+  , runtimeEnableReadinessChecks :: ReadinessChecks
+    -- ^ Whether to check that the testnet works before returning: every node makes a
+    -- block, and the wallets and stake pools can be queried. The manifest is only written
+    -- after these checks. On by default; disable it only for tests whose nodes stop by
+    -- themselves.
   } deriving (Eq, Show)
 
 instance Default TestnetRuntimeOptions where
   def = TestnetRuntimeOptions
-    { runtimeEnableNewEpochStateLogging = False
+    { runtimeEnableNewEpochStateLogging = NewEpochStateLoggingEnabled
     , runtimeEnableRpc = RpcDisabled
     , runtimeEnableTracer = TraceDisabled
     , runtimeKESSource = def
-    , runtimeEnableChainStallWatchdog = True
+    , runtimeEnableChainStallWatchdog = ChainStallWatchdogEnabled
+    , runtimeEnableReadinessChecks = ReadinessChecksEnabled
     }
 
 -- | Options specific to the @--node-env@ path: the environment directory
@@ -341,36 +358,30 @@ data NodeConfiguration
 
 type NodeConfigurationYaml = File NodeConfiguration InOut
 
-data GenesisHashesPolicy = WithHashes | WithoutHashes
-  deriving (Eq, Show)
-
 data Conf = Conf
-  { genesisHashesPolicy :: GenesisHashesPolicy
-  , tempAbsPath :: TmpAbsolutePath
+  { tempAbsPath :: TmpAbsolutePath
   , updateTimestamps :: UpdateTimestamps
   } deriving (Eq, Show)
 
--- |  Same as mkConfig except that it renders the path
--- when failing in a property test.
-mkConf :: (HasCallStack, MonadTest m) => FilePath -> m Conf
-mkConf tempAbsPath' = withFrozenCallStack $ do
-  H.note_ tempAbsPath'
-  pure $ mkConfig tempAbsPath'
-
--- | Create a 'Conf' from a temporary absolute path, with Genesis Hashes enabled
--- and updating time stamps disabled.
+-- | Create a 'Conf' from a temporary absolute path, with updating time stamps
+-- disabled. This function is pure: the directory is
+-- neither created nor checked for existence.
 mkConfig :: FilePath -> Conf
 mkConfig tempAbsPath' =
   Conf
-    { genesisHashesPolicy = WithHashes
-    , tempAbsPath = TmpAbsolutePath (addTrailingPathSeparator tempAbsPath')
+    { tempAbsPath = TmpAbsolutePath (addTrailingPathSeparator tempAbsPath')
     , updateTimestamps = DontUpdateTimestamps
     }
 
--- | Create a 'Conf' from an absolute path, with Genesis Hashes enabled
--- and updating time stamps disabled.
-mkConfigAbs :: FilePath -> IO Conf
-mkConfigAbs userOutputDir = do
+-- | The directory of the testnet when none is given: the @cardano@ command
+-- creates it, and the @status@ command looks into it.
+defaultTestnetDir :: FilePath
+defaultTestnetDir = "./testnet"
+
+-- | Like 'mkConfig', except that the path is first made absolute, and the
+-- directory is created if it doesn't exist yet.
+mkConfigAbsolute :: FilePath -> IO Conf
+mkConfigAbsolute userOutputDir = do
   absUserOutputDir <-  makeAbsolute userOutputDir
   dirExists <- doesDirectoryExist absUserOutputDir
   let conf = mkConfig absUserOutputDir

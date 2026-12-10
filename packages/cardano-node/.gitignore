@@ -21,6 +21,7 @@ result*
 stack.yaml.lock
 .ghcid
 .claude/settings.local.json
+.direnv
 
 /.cache
 /db
@@ -77,7 +78,6 @@ cardano-tracer/cardano-tracer-test
 .idea/
 
 .codex
-
 .serena/
 
 # workbench run debris, dropped at the repo root by a cluster run.

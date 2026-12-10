@@ -20,6 +20,7 @@ import           Cardano.Benchmarking.Script.Types
 import           Cardano.Benchmarking.Tracer
 import           Cardano.TxGenerator.Setup.NodeConfig
 import           Cardano.TxGenerator.Types (TxGenError)
+import qualified Cardano.TxGenerator.Types as Types (TxGenError (TxGenError))
 
 import           Control.Monad.IO.Class
 import           Control.Monad.Trans.Except.Extra
@@ -50,6 +51,7 @@ action a = case a of
   CancelBenchmark -> cancelBenchmark
   WaitForEra era -> waitForEra era
   LogMsg txt -> traceDebug $ Text.unpack txt
+  DefineScriptSet name spec -> defineScriptSet name spec
   Reserved options -> reserved options
 
 -- | 'liftToAction' first lifts from IO, then converts an 'Either'
@@ -66,7 +68,11 @@ startProtocol configFile tracerSocket = do
   nodeConfig <- liftToAction $ mkNodeConfig configFile
   protocol <-  liftToAction $ mkConsensusProtocol nodeConfig
   setEnvProtocol protocol
-  setEnvGenesis $ getGenesis protocol
+  shelleyGenesisDir <- liftToAction $ pure $ case getShelleyGenesisDir nodeConfig of
+    Nothing  -> Left $ Types.TxGenError "startProtocol: no Shelley genesis file in node config"
+    Just dir -> Right dir
+  setEnvShelleyGenesisDir shelleyGenesisDir
+  setEnvGenesis $ getShelleyGenesis protocol
   iomgr <- askIOManager
 
   networkId <- liftIO $ protocolToNetworkId protocol

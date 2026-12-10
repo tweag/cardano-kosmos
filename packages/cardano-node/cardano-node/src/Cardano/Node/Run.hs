@@ -26,6 +26,7 @@ module Cardano.Node.Run
 import           Cardano.Api (File (..), FileDirection (..))
 import           Cardano.Api.Error (displayError)
 import qualified Cardano.Api as Api
+import           Cardano.Base.FeatureFlags (CardanoFeatureFlag (..))
 import           System.Random (randomIO)
 
 import qualified Cardano.Crypto.Init as Crypto
@@ -48,7 +49,7 @@ import           Cardano.Node.Protocol (ProtocolInstantiationError (..), mkConse
 import           Cardano.Node.Protocol.Byron (ByronProtocolInstantiationError (CredentialsError))
 import           Cardano.Node.Protocol.Cardano (CardanoProtocolInstantiationError (..))
 import           Cardano.Node.Protocol.Shelley (PraosLeaderCredentialsError (..),
-                   ShelleyProtocolInstantiationError (PraosLeaderCredentialsError), readGenesis)
+                   ShelleyProtocolInstantiationError (PraosLeaderCredentialsError))
 import           Cardano.Node.Protocol.Types
 import           Cardano.Node.Queries
 import           Cardano.Rpc.Server
@@ -69,6 +70,7 @@ import           Cardano.Slotting.Slot (WithOrigin (..))
 import           Cardano.Logging.Types (LogFormatting, TraceConfig)
 import           Cardano.Logging.Utils (showT)
 
+import           Ouroboros.Consensus.Block.Forging (MkBlockForging)
 import qualified Ouroboros.Consensus.Config as Consensus
 import           Ouroboros.Consensus.Config.SupportsNode (ConfigSupportsNode (..))
 import           Ouroboros.Consensus.Node (SnapshotPolicyArgs (..),
@@ -139,6 +141,7 @@ import           Control.Monad.IO.Class (MonadIO (..))
 import           Control.Monad.Trans.Except (ExceptT, runExceptT)
 import           Control.Monad.Trans.Except.Extra (left, hushM)
 import           Control.Monad.Trans.Maybe (MaybeT(runMaybeT, MaybeT), hoistMaybe)
+import           Control.ResourceRegistry (ResourceRegistry)
 import           "contra-tracer" Control.Tracer
 import           Data.Bits
 import           Data.Bifunctor (first)
@@ -174,10 +177,6 @@ import           System.Win32.File
 #endif
 import           Ouroboros.Consensus.Mempool (MempoolTimeoutConfig(..))
 import           GHC.Stack
-import Ouroboros.Consensus.Block (MkBlockForging(mkBlockForging))
-
-import Data.IORef (newIORef)
-import Cardano.Base.FeatureFlags (CardanoFeatureFlag (..))
 
 {- HLINT ignore "Fuse concatMap/map" -}
 {- HLINT ignore "Redundant <$>" -}
@@ -210,7 +209,7 @@ runNode cmdPc = do
   forM_ mShelleyVrfFile $
     runThrowExceptT . checkVRFFilePermissions earlyTracer . File
 
-  (consensusProtocol, _shelleyGenesisHash) <-
+  (consensusProtocol, shelleyGenesisHash) <-
     runThrowExceptT $
       mkConsensusProtocol
        ncProtocolConfig
@@ -218,7 +217,7 @@ runNode cmdPc = do
        -- don't need these.
        (Just ncProtocolFiles)
 
-  handleNodeWithTracers cmdPc nc rncTraceConfig consensusProtocol
+  handleNodeWithTracers cmdPc nc rncTraceConfig consensusProtocol shelleyGenesisHash
 
 runThrowExceptT :: Exception e => ExceptT e IO a -> IO a
 runThrowExceptT act = runExceptT act >>= either Exception.throwIO pure
@@ -230,9 +229,10 @@ handleNodeWithTracers
      -- ^ The tracing configuration, when the configuration parser resolved it
      -- too; 'Nothing' leaves it to trace-dispatcher to read the file.
   -> SomeConsensusProtocol
+  -> Api.GenesisHashShelley
   -> IO ()
-handleNodeWithTracers cmdPc nc mTrConfig (SomeConsensusProtocol blockType runP) = do
-  (ProtocolInfo{pInfoConfig}, mkBlockForging) <- Api.protocolInfo @IO runP
+handleNodeWithTracers cmdPc nc mTrConfig (SomeConsensusProtocol blockType runP) shelleyGenesisHash = do
+  (pInfo@ProtocolInfo{pInfoConfig}, mkBlockForging) <- Api.protocolInfo @IO runP
   let networkMagic :: Api.NetworkMagic = getNetworkMagic $ Consensus.configBlock pInfoConfig
   -- This IORef contains node kernel structure which holds node kernel.
   -- Used for ledger queries and peer connection status.
@@ -246,7 +246,7 @@ handleNodeWithTracers cmdPc nc mTrConfig (SomeConsensusProtocol blockType runP) 
   -- initial state is the one 'rnNodeKernelHook' below installs.
   forgingStateVar <- newForgingStateVar
                        (not (ncStartAsNonProducingNode nc) && not (null blockForging))
-  tracers <-
+  (tracers, startLedgerMetrics) <-
     initTraceDispatcher
       nc
       mTrConfig
@@ -267,10 +267,11 @@ handleNodeWithTracers cmdPc nc mTrConfig (SomeConsensusProtocol blockType runP) 
                                   then DisabledBlockForging
                                   else EnabledBlockForging))
 
-  handleSimpleNode blockType runP tracers forgingStateVar nc cmdPc networkMagic
-    (\nk -> do
+  handleSimpleNode blockType shelleyGenesisHash pInfo mkBlockForging tracers forgingStateVar nc cmdPc networkMagic
+    (\registry nk -> do
         setNodeKernel nodeKernelData nk
-        traceWith (nodeStateTracer tracers) NodeKernelOnline)
+        traceWith (nodeStateTracer tracers) NodeKernelOnline
+        startLedgerMetrics registry nk)
 
 -- | Currently, we trace only 'ShelleyBased'-info which will be asked
 --   by 'cardano-tracer' service as a datapoint. It can be extended in the future.
@@ -304,7 +305,9 @@ handleSimpleNode
     ( Api.Protocol IO blk
     )
   => Api.BlockType blk
-  -> Api.ProtocolInfoArgs IO blk
+  -> Api.GenesisHashShelley
+  -> ProtocolInfo blk
+  -> (Tracer IO KESAgentClientTrace -> IO [MkBlockForging IO blk])
   -> Tracers RemoteAddress LocalAddress blk IO
   -> ForgingStateVar
   -> NodeConfiguration
@@ -312,12 +315,12 @@ handleSimpleNode
   -- ^ Original CLI configuration, used for SIGHUP config reload so CLI
   -- overrides are preserved when re-reading the YAML file.
   -> NetworkMagic
-  -> (NodeKernel IO RemoteAddress LocalConnectionId blk -> IO ())
-  -- ^ Called on the 'NodeKernel' after creating it, but before the network
+  -> (ResourceRegistry IO -> NodeKernel IO RemoteAddress LocalConnectionId blk -> IO ())
+  -- ^ Called on the consensus resource registry and the 'NodeKernel' after creating it, but before the network
   -- layer is initialised.  This implies this function must not block,
   -- otherwise the node won't actually start.
   -> IO ()
-handleSimpleNode blockType runP tracers forgingStateVar nc cmdPc networkMagic onKernel = do
+handleSimpleNode blockType shelleyGenesisHash pInfo mkBlockForging tracers forgingStateVar nc cmdPc networkMagic onKernel = do
   logStartupWarnings
 
   logDeprecatedLedgerDBOptions
@@ -328,8 +331,6 @@ handleSimpleNode blockType runP tracers forgingStateVar nc cmdPc networkMagic on
   when (ncValidateDB nc) $
     traceWith (startupTracer tracers)
       StartupDBValidation
-
-  (pInfo, mkBlockForging) <- Api.protocolInfo @IO runP
 
   (publicIPv4SocketOrAddr, publicIPv6SocketOrAddr, localSocketOrPath) <- do
     result <- runExceptT (gatherConfiguredSockets $ ncSocketConfig nc)
@@ -425,12 +426,15 @@ handleSimpleNode blockType runP tracers forgingStateVar nc cmdPc networkMagic on
                 (shutdownTracer tracers)
                 registry
                 (Node.getChainDB nodeKernel)
-              onKernel nodeKernel
+              onKernel registry nodeKernel
           , rnPeerSharing    = ncPeerSharing nc
           , rnGetUseBootstrapPeers = readTVar useBootstrapVar
           , rnTxSubmissionLogicVersion = ncTxSubmissionLogicVersion nc
           , rnTxSubmissionInitDelay = ncTxSubmissionInitDelay nc
-          , rnFeatureFlags = Set.singleton PerasFlag
+          , rnFeatureFlags =
+              if ncPerasEnabled nc
+                then Set.singleton PerasFlag
+                else Set.empty
           }
 #ifdef UNIX
     -- initial `SIGHUP` handler, which rereads the topology file and the RPC config from the main configuration file
@@ -502,20 +506,8 @@ handleSimpleNode blockType runP tracers forgingStateVar nc cmdPc networkMagic on
                                      blockType nc cmdPc networkMagic nodeKernel localRootsVar publicRootsVar useLedgerVar
                                      useBootstrapVar ledgerPeerSnapshotPathVar ledgerPeerSnapshotVar
                                      rpcConfigVar
-                -- populate node kernel access for RPC server
-                (shelleyGenesisHash, shelleyGenesisFile) <- case ncProtocolConfig nc of
-                  NodeProtocolConfigurationCardano _ shelleyCfg _ _ _ _ _ ->
-                    runExceptT (readGenesis (npcShelleyGenesisFile shelleyCfg) (npcShelleyGenesisFileHash shelleyCfg)) >>=
-                      either
-                        (Exception.throwIO . FatalError . showT)
-                        ( pure .
-                          (\h ->
-                            ( Api.GenesisHashShelley . (\(GenesisHash g) -> g) $ h
-                            , File (unGenesisFile (npcShelleyGenesisFile shelleyCfg))
-                            )
-                          ) . snd
-                        )
                 rnNodeKernelHook nodeArgs registry nodeKernel
+                -- populate node kernel access for RPC server
                 mkNodeKernelAccess
                   (rpcTracer tracers)
                   shelleyGenesisHash
@@ -541,6 +533,12 @@ handleSimpleNode blockType runP tracers forgingStateVar nc cmdPc networkMagic on
             , srnLedgerDbBackendArgs          = selectorToArgs ldbBackend (nonImmutableDbPath dbPath)
             }
  where
+  shelleyGenesisFile :: Api.ShelleyGenesisFile In
+  shelleyGenesisFile =
+    case ncProtocolConfig nc of
+      NodeProtocolConfigurationCardano _ shelleyConfig _ _ _ _ _ ->
+        File . unGenesisFile $ npcShelleyGenesisFile shelleyConfig
+
   customizeChainSyncTimeout :: ChainSyncIdleTimeout
   customizeChainSyncTimeout = case ncChainSyncIdleTimeout nc of
     NoTimeoutOverride -> Configuration.defaultChainSyncIdleTimeout

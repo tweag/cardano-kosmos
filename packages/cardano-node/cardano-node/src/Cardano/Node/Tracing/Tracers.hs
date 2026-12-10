@@ -36,6 +36,7 @@ import           Cardano.Node.Tracing.Tracers.NodeVersion (getNodeVersion)
 import           Cardano.Node.Tracing.Tracers.Rpc ()
 import           Cardano.Node.Tracing.Tracers.Shutdown ()
 import           Cardano.Node.Tracing.Tracers.Startup ()
+import           Control.Tracer (nullTracer)
 import           Ouroboros.Consensus.Ledger.Inspect (LedgerEvent)
 import           Ouroboros.Consensus.MiniProtocol.ChainSync.Client (TraceChainSyncClientEvent)
 import qualified Ouroboros.Consensus.Network.NodeToClient as NodeToClient
@@ -55,11 +56,14 @@ import qualified Ouroboros.Network.Diffusion as Diffusion
 
 import           Codec.CBOR.Read (DeserialiseFailure)
 import           Control.Monad (unless)
+import           Cardano.Network.OrphanInstances ()
 import           Data.Aeson (ToJSON (..))
 import           Data.Proxy (Proxy (..))
 import           Network.Mux.Trace (TraceLabelPeer (..))
 import qualified Network.Mux.Trace as Mux
 import           Network.Mux.Tracing ()
+
+import Ouroboros.Consensus.Block.SupportsPeras (PerasError)
 
 -- | Construct tracers for all system components.
 --
@@ -381,6 +385,9 @@ mkConsensusTracers configReflection trBase trForward mbTrEKG _trDataPoint trConf
                 ["Peras", "Vote", "Forging"]
     configureTracers configReflection trConfig [perasVoteForgingTr]
 
+    !testnetTrac <- mkCardanoTracer trBase trForward mbTrEKG ["Testnet"]
+    configureTracers configReflection trConfig [testnetTrac]
+
     pure $ Consensus.Tracers
       { Consensus.chainSyncClientTracer = mkTracer $
           traceWith chainSyncClientTr
@@ -445,6 +452,9 @@ mkConsensusTracers configReflection trBase trForward mbTrEKG _trDataPoint trConf
           traceWith perasCertInclusionTr
       , Consensus.perasVoteForgingTracer = mkTracer $
           traceWith perasVoteForgingTr
+      , Consensus.leiosFetchServerTracer = nullTracer
+      , Consensus.leiosDbTracer = nullTracer
+      , Consensus.testnetTracer = mkTracer $ traceWith testnetTrac
       }
 
 mkNodeToClientTracers :: forall blk.
@@ -568,6 +578,8 @@ mkNodeToNodeTracers configReflection trBase trForward mbTrEKG _trDataPoint trCon
           traceWith txPerasCertDiffusion
       , NtN.tPerasVoteDiffusionTracer = mkTracer $
           traceWith txPerasVoteDiffusion
+      , NtN.tLeiosNotifyTracer = nullTracer
+      , NtN.tLeiosFetchTracer = nullTracer
       }
 
 mkDiffusionTracers ::

@@ -13,6 +13,7 @@ module Cardano.Benchmarking.Profile.Vocabulary (
 , genesisVariantLeios
 , genesisVariantLatest
 , genesisVariantPreVoltaire, genesisVariantVoltaire, genesisVariantVoltaire64k
+, genesisVariantVanRossem, genesisVariantVanRossem64k
 
 , fundsDefault, fundsDouble, fundsVoting, fundsQuadruple
 
@@ -22,7 +23,7 @@ module Cardano.Benchmarking.Profile.Vocabulary (
 , plutusBase, plutusLoop, plutusLoopV3
 , plutusSaturation, plutusDoubleSaturation, plutusDoublePlusSaturation
 
-, plutusTypeLoop, plutusTypeLoopV3, plutusTypeLoop2024, plutusTypeECDSA, plutusTypeSchnorr
+, plutusTypeLoop, plutusTypeLoopV3, plutusTypeLoopV4, plutusTypeLoop2024, plutusTypeECDSA, plutusTypeSchnorr
 , plutusTypeBLST, plutusTypeRIPEMD, plutusTypeRIPEMD_4tx, plutusTypeMultScalarMultG1
 , plutusTypeSchnorrV3
 , plutusTypeExpMod
@@ -121,6 +122,14 @@ genesisVariantVoltaire = P.pparamsEpoch 537
 genesisVariantVoltaire64k :: Types.Profile -> Types.Profile
 genesisVariantVoltaire64k = genesisVariantVoltaire . P.blocksize64k
 
+-- First protocol version 11 epoch (Van Rossem) in data/genesis/epoch-timeline.json.
+genesisVariantVanRossem :: Types.Profile -> Types.Profile
+genesisVariantVanRossem = P.pparamsEpoch 638
+
+-- `genesisVariantVanRossem` with a reduced 64k block size (the "blocksize64k" overlay).
+genesisVariantVanRossem64k :: Types.Profile -> Types.Profile
+genesisVariantVanRossem64k = genesisVariantVanRossem . P.blocksize64k
+
 -- Definition vocabulary: funds.
 --------------------------------
 
@@ -218,6 +227,13 @@ plutusTypeLoop =
 plutusTypeLoopV3 :: Types.Profile -> Types.Profile
 plutusTypeLoopV3 =
     P.plutusType "LimitSaturationLoop" . P.plutusScript "LoopV3"
+  . P.redeemerInt 1000000
+  . P.txFee 1452000
+
+-- | LoopV3 as a Plutus V4 script; it needs the v12 preview (Dijkstra).
+plutusTypeLoopV4 :: Types.Profile -> Types.Profile
+plutusTypeLoopV4 =
+    P.plutusType "LimitSaturationLoop" . P.plutusScript "LoopV4"
   . P.redeemerInt 1000000
   . P.txFee 1452000
 

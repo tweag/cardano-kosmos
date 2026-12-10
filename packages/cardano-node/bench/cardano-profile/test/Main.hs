@@ -353,6 +353,8 @@ ciTestBage = Types.Profile {
     , Types.heap_limit = Nothing
     , Types.shutdown_on_slot_synced = Nothing
     , Types.shutdown_on_block_synced = Just 8
+    , Types.snapshot_interval_override = Nothing
+    , Types.slot_offset_override = Nothing
   }
   , Types.generator = Types.Generator {
       Types.tps = 15
@@ -364,10 +366,12 @@ ciTestBage = Types.Profile {
         Types.plutusType = Nothing
       , Types.plutusScript = Nothing
       , Types.redeemer = Nothing
+      , Types.variants = Nothing
       }
     , Types.epochs = 2
     , Types.tx_count = Just 9000
     , Types.add_tx_size = 100
+    , Types.sub_txs = Nothing
   }
   , Types.workloads = []
   , Types.tracer = Types.Tracer {

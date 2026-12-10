@@ -58,6 +58,11 @@ baseVoting =
     baseVoltaire
   . P.voting
 
+-- "fast-nomadperf" and "ci-test-nomadperf": the genesis of the local
+-- `FixedLoaded` profiles (module "Empty"), defined here on its own.
+genesis :: Types.Profile -> Types.Profile
+genesis = V.genesisVariantVanRossem64k
+
 --------------------------------------------------------------------------------
 
 composeFiftytwo :: Types.Profile -> Types.Profile
@@ -144,6 +149,14 @@ profilesCloud =
       loop2024   = plutus     & plutusLoopBase   . V.plutusTypeLoop2024 . P.analysisSizeSmall
       loopVolt   = plutusVolt & plutusLoopBase   . V.plutusTypeLoop     . P.analysisSizeSmall
       loopV3Volt = plutusVolt & plutusLoopBase   . V.plutusTypeLoopV3   . P.analysisSizeSmall
+      -- A matched pair: LoopV3 as 200 variants of 15 KB, each input locked at
+      -- one, its script in the witnesses or by reference, and nothing else
+      -- different. Both publish the variants, both pay the fee of the dearer
+      -- witness discharge. Their blocks differ in size by the scripts, so no
+      -- size filter.
+      loopV3Script15k src =
+                   plutusVolt & P.plutusVariants src 200 (Just 15000) . P.txFeeOverwrite 2000000
+                              . plutusLoopBase . V.plutusTypeLoopV3
       -- steps-constrained
       ecdsa    = plutus     & plutusSecpBase   . V.plutusTypeECDSA    . P.analysisSizeModerate
       schnorr  = plutus     & plutusSecpBase   . V.plutusTypeSchnorr  . P.analysisSizeModerate
@@ -193,6 +206,8 @@ profilesCloud =
   , loopVolt    & P.name "plutus-volt-nomadperf"                           . P.dreps  10000
   , loopV3Volt  & P.name "plutusv3-volt-nomadperf"                         . P.dreps  10000
   , loopV3Volt  & P.name "plutusv3-voltv11-nomadperf"                      . P.dreps  10000 . P.v11Preview
+  , loopV3Script15k Types.ScriptInWitness   & P.name "plutusv3-volt-script15k-nomadperf"    . P.dreps 10000
+  , loopV3Script15k Types.ScriptByReference & P.name "plutusv3-volt-refscript15k-nomadperf" . P.dreps 10000
   , loopVolt    & P.name "plutus-volt-memx15-nomadperf"                    . P.dreps  10000 . blockMem15x
   , loopVolt    & P.name "plutus-volt-memx2-nomadperf"                     . P.dreps  10000 . blockMem2x
   , loopVolt    & P.name "plutus-volt-lsmt-nomadperf"                      . P.dreps  10000 . ephemeral . P.lsmt
@@ -254,14 +269,12 @@ profilesCloud =
         & E.fastDuration
         -- TODO: Inconsistency: "fast-nomadperf*" uses 52+Explorer nodes   and "ci-test-nomadperf" 2+Explorer nodes.
         . composeFiftytwo
-        -- TODO: Inconsistency: "fast-nomadperf*" uses the last know epoch and "ci-test-nomadperf" epoch 300.
-        . V.genesisVariantPreVoltaire
+        . genesis
       ciNP = valueCI
         & E.ciTestDuration
         -- TODO: Inconsistency: "ci-test-nomadperf" uses 2+Explorer nodes and "fast-nomadperf*" 52+Explorer nodes.
         . P.torus . V.hosts 2 . P.withExplorerNode
-        -- TODO: Inconsistency: "ci-test-nomadperf" uses epoch 300        and "fast-nomadperf*" the last know epoch.
-        . V.genesisVariantVoltaire64k
+        . genesis
   in [
     fastNP & P.name "fast-nomadperf"
   , ciNP   & P.name "ci-test-nomadperf"

@@ -4,7 +4,7 @@
 ; maintained by dude; run `dude help` for the workflow.
 ;
 [subrepo]
-	remote = git@github.com:tweag/cardano-ledger.git
-	branch = 0f1b3723ecbb6944f1bc0c701026afa69f9c1794
-	commit = 0f1b3723ecbb6944f1bc0c701026afa69f9c1794
-	tree = 751af2bd37153e040b8d4a66a45fe0b18cb4dcf3
+	remote = git@github.com:IntersectMBO/cardano-ledger.git
+	branch = cc2b0654c90f2b729a7b29a5dc0a6ea00ad2ebcd
+	commit = cc2b0654c90f2b729a7b29a5dc0a6ea00ad2ebcd
+	tree = 6489a8abd36db7ce9fa8f0a046c949eff2e0da02

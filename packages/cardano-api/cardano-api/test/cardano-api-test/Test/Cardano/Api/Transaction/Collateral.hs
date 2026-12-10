@@ -89,7 +89,6 @@ prop_make_transaction_body_autobalance_multi_asset_collateral = H.propertyOnce $
         pparams
         mempty
         mempty
-        mempty
         utxos
         content
         address
@@ -123,8 +122,7 @@ prop_calcReturnAndTotalCollateral = H.withTests 400 . H.property $ do
       era = convert beo
       address = AddressInEra (ShelleyAddressInEra sbe) (ShelleyAddress L.Testnet def L.StakeRefNull)
   feeCoin@(L.Coin fee) <- forAll genLovelace
-  pparams <-
-    H.readJsonFileOk "test/cardano-api-test/files/input/protocol-parameters/conway.json"
+  pparams <- H.eval conwayPParams
   requiredCollateralPct <- H.noteShow . fromIntegral $ pparams ^. L.ppCollateralPercentageL
   requiredCollateralAda <-
     H.noteShow . L.rationalToCoinViaCeiling $ (fee * requiredCollateralPct) % 100
@@ -177,12 +175,9 @@ prop_calcReturnAndTotalCollateral = H.withTests 400 . H.property $ do
         -- meet its own minimum UTxO value
         case txRetColl of
           TxReturnCollateral _ rcTxOut@(TxOut _ rcValue _ _)
-            | txOutValueToLovelace rcValue < calculateMinimumUTxO sbe pparams rcTxOut ->
-                Left
-                  ( ReturnCollateralBelowMinimumUTxO
-                      (txOutValueToLovelace rcValue)
-                      (calculateMinimumUTxO sbe pparams rcTxOut)
-                  )
+            | rcMinUTxO <- calculateMinimumUTxO sbe pparams rcTxOut
+            , txOutValueToLovelace rcValue < rcMinUTxO ->
+                Left (ReturnCollateralBelowMinimumUTxO (txOutValueToLovelace rcValue) rcMinUTxO)
                   === result
           _ -> Right (txRetColl, txTotColl) === result
     | totalCollateralAda < requiredCollateralAda ->
@@ -250,6 +245,11 @@ prop_calcReturnAndTotalCollateral = H.withTests 400 . H.property $ do
               "Unreachable: calcReturnAndTotalCollateral does not check for Plutus scripts, \
               \the balancing functions do before calling it"
             H.failure
+          Left err@MissingCollateralInputs{} -> do
+            H.annotateShow err
+            H.annotate
+              "The balancing functions check for missing collateral before calling calcReturnAndTotalCollateral"
+            H.failure
 
 -- | Regression test for: https://github.com/IntersectMBO/cardano-api/issues/1261
 --
@@ -306,7 +306,6 @@ prop_make_transaction_body_autobalance_fails_on_collateral_without_plutus = H.pr
     pparams
     mempty
     mempty
-    mempty
     utxos
     content
     address
@@ -355,7 +354,6 @@ prop_estimate_balanced_tx_body_fails_on_collateral_without_plutus = H.propertyOn
     meo
     content
     ledgerPParams
-    mempty
     mempty
     mempty
     mempty
@@ -444,7 +442,6 @@ prop_make_transaction_body_autobalance_return_collateral_with_tokens_below_min_u
     pparams
     mempty
     mempty
-    mempty
     utxos
     content
     address
@@ -524,7 +521,6 @@ prop_make_transaction_body_autobalance_folds_dust_into_total_collateral = H.prop
         pparams
         mempty
         mempty
-        mempty
         utxos
         content
         address
@@ -580,7 +576,6 @@ prop_estimate_balanced_tx_body_folds_dust_into_total_collateral = H.propertyOnce
         meo
         content
         ledgerPParams
-        mempty
         mempty
         mempty
         exUnitsMap

@@ -13,11 +13,17 @@
 
 module Cardano.Rpc.Server.Internal.UtxoRpc.Query
   ( readParamsMethod
+  , readParamsFill
   , readUtxosMethod
+  , readUtxosFill
   , searchUtxosMethod
+  , searchUtxosFill
   , readGenesisMethod
+  , readGenesisFill
   , readEraSummaryMethod
+  , readEraSummaryFill
   , paginateByTxIn
+  , parseStartToken
   )
 where
 
@@ -27,6 +33,7 @@ import Cardano.Api.Parser.Text qualified as P
 import Cardano.Rpc.Proto.Api.UtxoRpc.Query qualified as U5c
 import Cardano.Rpc.Proto.Api.UtxoRpc.Query qualified as UtxoRpc
 import Cardano.Rpc.Server.Internal.Error
+import Cardano.Rpc.Server.Internal.FieldMask
 import Cardano.Rpc.Server.Internal.Monad
 import Cardano.Rpc.Server.Internal.Orphans ()
 import Cardano.Rpc.Server.Internal.TimedCache (readThroughCache)
@@ -36,14 +43,14 @@ import Cardano.Rpc.Server.NodeKernelAccess
 
 import Cardano.Crypto.Hash.Class qualified as Crypto (hashToBytes)
 import Cardano.Ledger.Shelley.Genesis qualified as L (ShelleyGenesis, sgNetworkMagic)
+import Ouroboros.Consensus.Cardano.Block (CardanoEras)
+import Ouroboros.Consensus.HardFork.History qualified as History
 
 import RIO hiding (toList)
 
-import Control.Error.Util (hush)
-import Data.Default
 import Data.Map.Strict qualified as Map
 import Data.ProtoLens (defMessage)
-import Data.Text qualified as Text (pack)
+import Data.Text qualified as Text (null, pack)
 import Data.Time.Clock (UTCTime)
 import GHC.IsList
 import Network.GRPC.Spec
@@ -51,43 +58,45 @@ import System.FS.API (MountPoint (..), SomeHasFS (..))
 import System.FS.IO (ioHasFS)
 import System.FilePath (takeDirectory)
 
+import Proto.Google.Protobuf.FieldMask_Fields qualified as FieldMask (paths)
+
 -- | Handle the @ReadParams@ RPC method.
--- Queries the node for current protocol parameters and returns them
--- along with the ledger tip.
+-- Honours the field mask: protocol parameters and the era are queried only for @values@,
+-- chain tip queries only for @ledger_tip@.
 readParamsMethod
   :: MonadRpc e m
   => Proto UtxoRpc.ReadParamsRequest
   -> m (Proto UtxoRpc.ReadParamsResponse)
-readParamsMethod _req = do
-  -- TODO: implement field masks - they are ignored for now
-  -- they need to be normalised beforehand, see: https://github.com/protocolbuffers/protobuf/blob/main/java/util/src/main/java/com/google/protobuf/util/FieldMaskTree.java#L76
-  -- let fieldMask :: [Text] = req ^. #fieldMask . #paths
+readParamsMethod req = do
   nodeConnInfo <- grab
-  AnyCardanoEra era <- liftIO . throwExceptT $ determineEra nodeConnInfo
-  eon <- forEraInEon @Era era (error "Minimum Conway era required") pure
-  let sbe = convert eon
+  let fieldMask = resolve $ getProto req ^. U5c.fieldMask . FieldMask.paths
+  fmap Proto . runFill (runLocalQuery nodeConnInfo) fieldMask $
+    readParamsFill doQueryPParams queryLedgerTip
+ where
+  doQueryPParams :: LocalQuery UtxoRpc.PParams
+  doQueryPParams = queryInCurrentEra $ \eon -> do
+    pparams <- throwEither =<< throwEither =<< queryProtocolParameters (convert eon)
+    pure . getProto $ obtainCommonConstraints eon (protocolParamsToUtxoRpcPParams eon pparams)
 
-  let target = VolatileTip
-  (pparams, chainPoint, chainBlockNo, systemStart, eraHistory) <- liftIO . (throwEither =<<) $ executeLocalStateQueryExpr nodeConnInfo target $ do
-    pparams <- throwEither =<< throwEither =<< queryProtocolParameters sbe
-    chainPoint <- throwEither =<< queryChainPoint
-    chainBlockNo <- throwEither =<< queryChainBlockNo
-    systemStart <- throwEither =<< querySystemStart
-    eraHistory <- throwEither =<< queryEraHistory
-    pure (pparams, chainPoint, chainBlockNo, systemStart, eraHistory)
-
-  timestamp <- slotToTimestamp systemStart eraHistory chainPoint
-
-  pure $
-    def
-      & U5c.ledgerTip .~ mkChainPointMsg chainPoint chainBlockNo timestamp
-      & U5c.values . U5c.cardano .~ obtainCommonConstraints eon (protocolParamsToUtxoRpcPParams eon pparams)
+-- | The fields of a @ReadParams@ response, each from the query that obtains it.
+readParamsFill
+  :: Applicative m
+  => m UtxoRpc.PParams
+  -- ^ Queries the protocol parameters
+  -> m UtxoRpc.ChainPoint
+  -- ^ Queries the chain tip
+  -> FieldFill m UtxoRpc.ReadParamsResponse
+readParamsFill doQueryPParams doQueryTip =
+  fillSub @"values" (fill @"cardano" doQueryPParams) <> fill @"ledgerTip" doQueryTip
 
 -- | Handle the @ReadUtxos@ RPC method.
 -- Looks up specific UTxO entries by their 'TxIn' keys and returns them
 -- along with the ledger tip.
 -- Returns an empty response when no keys are provided, matching other
 -- UTxO RPC implementations (Dolos, cardano-node-api, Dingo).
+-- Rejects a key whose output index exceeds 65535 with @INVALID_ARGUMENT@.
+-- Honours the field mask: the UTxO query runs only for @items@, the chain tip
+-- queries only for @ledger_tip@, and each item is built only from the fields selected.
 readUtxosMethod
   :: MonadRpc e m
   => Proto UtxoRpc.ReadUtxosRequest
@@ -96,40 +105,39 @@ readUtxosMethod req
   | null $ req ^. U5c.keys = pure defMessage
   | otherwise = do
       let keyCount = length $ req ^. U5c.keys
-      when (keyCount > maxUtxoQueryKeys) $
-        throwGrpcErrorWithMessage GrpcInvalidArgument $
-          "too many keys: "
-            <> tshow keyCount
-            <> ", maximum "
-            <> tshow maxUtxoQueryKeys
-            <> "; batch your requests"
+      when (keyCount > maxUtxoQueryKeys)
+        $ throwGrpcErrorWithMessage GrpcInvalidArgument
+        $ "too many keys: "
+          <> tshow keyCount
+          <> ", maximum "
+          <> tshow maxUtxoQueryKeys
+          <> "; batch your requests"
 
-      utxoFilter <- QueryUTxOByTxIn . fromList <$> mapM txoRefToTxIn (req ^. U5c.keys)
+      utxoFilter <-
+        QueryUTxOByTxIn . fromList
+          <$> mapM
+            (either (throwGrpcErrorWithMessage GrpcInvalidArgument) pure . txoRefUtxoRpcToTxIn)
+            (req ^. U5c.keys)
 
       nodeConnInfo <- grab
-      AnyCardanoEra era <- liftIO . throwExceptT $ determineEra nodeConnInfo
-      eon <- forEraInEon @Era era (error "Minimum Conway era required") pure
+      let doQueryUtxoFields :: LocalQuery [UtxoFields]
+          doQueryUtxoFields = queryInCurrentEra $ \eon -> do
+            utxo <- throwEither =<< throwEither =<< queryUtxo (convert eon) utxoFilter
+            pure $ obtainCommonConstraints eon (utxoToUtxoFields utxo)
+      let fieldMask = resolve $ getProto req ^. U5c.fieldMask . FieldMask.paths
+      fmap Proto . runFill (runLocalQuery nodeConnInfo) fieldMask $
+        readUtxosFill doQueryUtxoFields queryLedgerTip
 
-      let target = VolatileTip
-      (utxo, chainPoint, chainBlockNo, systemStart, eraHistory) <- liftIO . (throwEither =<<) $ executeLocalStateQueryExpr nodeConnInfo target $ do
-        utxo <- throwEither =<< throwEither =<< queryUtxo (convert eon) utxoFilter
-        chainPoint <- throwEither =<< queryChainPoint
-        chainBlockNo <- throwEither =<< queryChainBlockNo
-        systemStart <- throwEither =<< querySystemStart
-        eraHistory <- throwEither =<< queryEraHistory
-        pure (utxo, chainPoint, chainBlockNo, systemStart, eraHistory)
-
-      timestamp <- slotToTimestamp systemStart eraHistory chainPoint
-
-      pure $
-        defMessage
-          & U5c.ledgerTip .~ mkChainPointMsg chainPoint chainBlockNo timestamp
-          & U5c.items .~ obtainCommonConstraints eon (utxoToUtxoRpcAnyUtxoData utxo)
- where
-  txoRefToTxIn :: MonadRpc e m => Proto UtxoRpc.TxoRef -> m TxIn
-  txoRefToTxIn r = do
-    txId' <- throwEither $ deserialiseFromRawBytes AsTxId $ r ^. U5c.hash
-    pure $ TxIn txId' (TxIx . fromIntegral $ r ^. U5c.index)
+-- | The fields of a @ReadUtxos@ response, each from the query that obtains it.
+readUtxosFill
+  :: Monad m
+  => m [UtxoFields]
+  -- ^ Queries the UTxO entries of the requested keys
+  -> m UtxoRpc.ChainPoint
+  -- ^ Queries the chain tip
+  -> FieldFill m UtxoRpc.ReadUtxosResponse
+readUtxosFill doQueryUtxoFields doQueryTip =
+  fillEach @"items" doQueryUtxoFields (`fillFrom` utxoFill) <> fill @"ledgerTip" doQueryTip
 
 -- | Bounds per-request UTxO lookups the node performs: ReadUtxos keys and
 -- SearchUtxos predicate address terms. SearchUtxos pagination caps at 10_000 per page.
@@ -140,14 +148,17 @@ maxUtxoQueryKeys = 20_000
 -- Filters the UTxO set by a predicate and returns a paginated result.
 -- The predicate must contain exact address matches so the query can be
 -- narrowed; broad predicates are rejected with @INVALID_ARGUMENT@.
+-- Honours the field mask: the UTxO query runs only for @items@ or @next_token@,
+-- the chain tip queries only for @ledger_tip@, and each item is built only from
+-- the fields selected.
 searchUtxosMethod
   :: MonadRpc e m
   => Proto UtxoRpc.SearchUtxosRequest
   -> m (Proto UtxoRpc.SearchUtxosResponse)
 searchUtxosMethod req = do
-  -- TODO: field masks are ignored for now (same as readParamsMethod)
   let maxItems = req ^. U5c.maxItems
-      startToken = req ^. U5c.maybe'startToken
+
+  startCursor <- fromEither . parseStartToken $ req ^. U5c.maybe'startToken
 
   (compiledPredicate, utxoFilter) <- case req ^. U5c.maybe'predicate of
     Just p
@@ -166,29 +177,28 @@ searchUtxosMethod req = do
         "predicate too broad: must contain exact address match to avoid fetching the entire UTxO set"
 
   nodeConnInfo <- grab
-  AnyCardanoEra era <- liftIO . throwExceptT $ determineEra nodeConnInfo
-  eon <- forEraInEon @Era era (error "Minimum Conway era required") pure
+  let doQueryPage :: LocalQuery ([UtxoFields], Maybe Text)
+      doQueryPage = queryInCurrentEra $ \eon -> obtainCommonConstraints eon $ do
+        utxo <- throwEither =<< throwEither =<< queryUtxo (convert eon) utxoFilter
+        let (page, nextTok) =
+              paginateByTxIn (matchesCompiledPredicate compiledPredicate) (unUTxO utxo) startCursor maxItems
+        pure (map (uncurry txInTxOutToUtxoFields) page, nextTok)
+  let fieldMask = resolve $ getProto req ^. U5c.fieldMask . FieldMask.paths
+  fmap Proto . runFill (runLocalQuery nodeConnInfo) fieldMask $
+    searchUtxosFill doQueryPage queryLedgerTip
 
-  let target = VolatileTip
-  (utxo, chainPoint, chainBlockNo, systemStart, eraHistory) <- liftIO . (throwEither =<<) $ executeLocalStateQueryExpr nodeConnInfo target $ do
-    utxo <- throwEither =<< throwEither =<< queryUtxo (convert eon) utxoFilter
-    chainPoint <- throwEither =<< queryChainPoint
-    chainBlockNo <- throwEither =<< queryChainBlockNo
-    systemStart <- throwEither =<< querySystemStart
-    eraHistory <- throwEither =<< queryEraHistory
-    pure (utxo, chainPoint, chainBlockNo, systemStart, eraHistory)
-
-  timestamp <- slotToTimestamp systemStart eraHistory chainPoint
-
-  obtainCommonConstraints eon $ do
-    let (page, nextTok) =
-          paginateByTxIn (matchesCompiledPredicate compiledPredicate) (unUTxO utxo) startToken maxItems
-
-    pure $
-      defMessage
-        & U5c.ledgerTip .~ mkChainPointMsg chainPoint chainBlockNo timestamp
-        & U5c.items .~ map (uncurry txInTxOutToAnyUtxoData) page
-        & U5c.maybe'nextToken .~ nextTok
+-- | The fields of a @SearchUtxos@ response, each from the query that obtains it.
+-- The page query runs once for @items@ and @next_token@ together.
+searchUtxosFill
+  :: Applicative m
+  => m ([UtxoFields], Maybe Text)
+  -- ^ Queries one page of matching UTxO entries and the token of the next page
+  -> m UtxoRpc.ChainPoint
+  -- ^ Queries the chain tip
+  -> FieldFill m UtxoRpc.SearchUtxosResponse
+searchUtxosFill doQueryPage doQueryTip =
+  fillShared doQueryPage (fillEach @"items" fst (`fillFrom` utxoFill) <> fill @"maybe'nextToken" snd)
+    <> fill @"ledgerTip" doQueryTip
 
 -- | Handle the @ReadGenesis@ RPC method.
 -- Returns the chain's identity - the Shelley genesis hash and the CAIP-2 chain
@@ -201,25 +211,44 @@ searchUtxosMethod req = do
 -- changed since the node started is therefore raised on cache misses only: a
 -- file edited while the cache is warm goes unnoticed until the cache next
 -- empties, which is at most five idle minutes later.
+-- Honours the field mask: the Shelley genesis is read only for @caip2@ or @cardano@,
+-- and 'genesisBundleToProto' runs only for @cardano@.
 readGenesisMethod
   :: MonadRpc e m
   => Proto UtxoRpc.ReadGenesisRequest
   -> m (Proto UtxoRpc.ReadGenesisResponse)
-readGenesisMethod _req = do
-  -- TODO: field masks are ignored for now (same as readParamsMethod)
+readGenesisMethod req = do
   nodeKernelAccess <- grabNodeKernelAccess
   let genesisBundle@GenesisBundle
         { shelleyGenesisHash
         , shelleyGenesis = (shelleyGenesisFile, shelleyGenesisCache)
         } = genesisConfig nodeKernelAccess
-  shelleyGenesis <-
-    readThroughCache shelleyGenesisCache $
-      readShelleyGenesisWithInitialFunds shelleyGenesisFile shelleyGenesisHash
-  pure $
-    defMessage
-      & U5c.genesis .~ Crypto.hashToBytes (unGenesisHashShelley shelleyGenesisHash)
-      & U5c.caip2 .~ networkMagicToCaip2 (L.sgNetworkMagic shelleyGenesis)
-      & U5c.cardano .~ genesisBundleToProto genesisBundle shelleyGenesis
+      doReadShelley =
+        readThroughCache shelleyGenesisCache $
+          readShelleyGenesisWithInitialFunds shelleyGenesisFile shelleyGenesisHash
+  let fieldMask = resolve $ getProto req ^. U5c.fieldMask . FieldMask.paths
+  fmap Proto . runFill id fieldMask $
+    readGenesisFill
+      (Crypto.hashToBytes $ unGenesisHashShelley shelleyGenesisHash)
+      doReadShelley
+      (getProto . genesisBundleToProto genesisBundle)
+
+-- | The fields of a @ReadGenesis@ response. The Shelley genesis is read once, and
+-- only when @caip2@ or @cardano@ is selected; the conversion runs only for @cardano@.
+readGenesisFill
+  :: Applicative m
+  => ByteString
+  -- ^ The Blake2b-256 hash of the Shelley genesis file
+  -> m L.ShelleyGenesis
+  -- ^ Reads the Shelley genesis with its initial funds
+  -> (L.ShelleyGenesis -> UtxoRpc.Genesis)
+  -- ^ Converts the Shelley genesis and the rest of the bundle to the @cardano@ field
+  -> FieldFill m UtxoRpc.ReadGenesisResponse
+readGenesisFill genesisHash doReadShelley toCardano =
+  fill @"genesis" (pure genesisHash)
+    <> fillShared
+      doReadShelley
+      (fill @"caip2" (networkMagicToCaip2 . L.sgNetworkMagic) <> fill @"cardano" toCardano)
 
 -- | Re-read the Shelley genesis file to recover the network's initial funds.
 --
@@ -274,16 +303,30 @@ readShelleyGenesisWithInitialFunds shelleyGenesisFile@(File path) bootGenesisHas
 -- Returns the node's hard-fork era summary: one entry per era the node's
 -- ledger state has seen so far, with name and start/end boundaries. See
 -- 'eraSummariesToProto' for exactly which fields are populated.
+-- Honours the field mask: the era history is read only for @cardano@, and each
+-- era's name, start and end are converted only when selected.
 readEraSummaryMethod
   :: MonadRpc e m
   => Proto UtxoRpc.ReadEraSummaryRequest
   -> m (Proto UtxoRpc.ReadEraSummaryResponse)
-readEraSummaryMethod _req = do
-  -- TODO: field masks are ignored for now (same as readParamsMethod)
+readEraSummaryMethod req = do
   nodeKernelAccess <- grabNodeKernelAccess
-  summary <- readHardForkSummary nodeKernelAccess
-  pure $
-    defMessage & U5c.cardano .~ eraSummariesToProto (nodeKernelSystemStart nodeKernelAccess) summary
+  let fieldMask = resolve $ getProto req ^. U5c.fieldMask . FieldMask.paths
+  fmap Proto . runFill id fieldMask $
+    readEraSummaryFill (readHardForkSummary nodeKernelAccess) (nodeKernelSystemStart nodeKernelAccess)
+
+-- | The fields of a @ReadEraSummary@ response. The era history is read only when
+-- the mask selects @cardano@, and each era's fields are converted only when selected.
+readEraSummaryFill
+  :: Monad m
+  => m (History.Summary (CardanoEras StandardCrypto))
+  -- ^ Reads the node's hard-fork era summary
+  -> SystemStart
+  -- ^ The system start of the chain
+  -> FieldFill m UtxoRpc.ReadEraSummaryResponse
+readEraSummaryFill doReadSummary systemStart =
+  fillSub @"cardano" $
+    fillEach @"summaries" (eraSummaryEntries <$> doReadSummary) (`fillFrom` eraSummaryFill systemStart)
 
 -- | The CAIP-2 chain identifier for a Cardano network, keyed on the Shelley
 -- network magic.
@@ -308,20 +351,18 @@ paginateByTxIn
   -- ^ keep only entries whose value satisfies the predicate
   -> Map TxIn a
   -- ^ UTxO entries to paginate, in the map's key order
-  -> Maybe Text
-  -- ^ start token: the 'renderTxIn' of the last 'TxIn' from the previous page,
-  -- or 'Nothing' for the first page
+  -> Maybe TxIn
+  -- ^ start cursor: the last 'TxIn' from the previous page, or 'Nothing' for the first page
   -> Int32
   -- ^ maximum number of items per page (0 defaults to 'defaultPageSize',
   -- capped at 'maxPageSize')
   -> ([(TxIn, a)], Maybe Text)
   -- ^ page of results and the next start token ('Nothing' when there are no more pages)
-paginateByTxIn keep items startToken maxItems = (page, nextToken)
+paginateByTxIn keep items startCursor maxItems = (page, nextToken)
  where
   -- 'Map.split' excludes the cursor key itself.
   afterCursor =
-    maybe items (\cursor -> snd $ Map.split cursor items) $
-      hush . P.runParser parseTxIn =<< startToken
+    maybe items (\cursor -> snd $ Map.split cursor items) startCursor
   -- Lazy: 'take'/'drop' below force only the page plus one match.
   matching = filter (keep . snd) $ Map.toAscList afterCursor
   limit = min (if maxItems > 0 then fromIntegral maxItems else defaultPageSize) maxPageSize
@@ -333,12 +374,61 @@ paginateByTxIn keep items startToken maxItems = (page, nextToken)
   defaultPageSize = 100
   maxPageSize = 10_000
 
+-- | Parse the optional @start_token@ of a paginated request into a cursor.
+-- An absent or empty token (the proto3 default) means the first page; any other
+-- token that is not a rendered 'TxIn' gives an @INVALID_ARGUMENT@ 'Left'.
+parseStartToken
+  :: Maybe Text
+  -- ^ The request's @start_token@
+  -> Either GrpcException (Maybe TxIn)
+parseStartToken startToken =
+  forM (mfilter (not . Text.null) startToken) $ \token ->
+    first (const $ invalidStartToken token) $ P.runParser parseTxIn token
+ where
+  invalidStartToken token =
+    grpcErrorWithMessage GrpcInvalidArgument $ "invalid start_token " <> token
+
+-- | A local state query session at the volatile tip.
+type LocalQuery = LocalStateQueryExpr BlockInMode ChainPoint QueryInMode () IO
+
+-- | Run a local state query session at the volatile tip.
+runLocalQuery
+  :: MonadIO m
+  => LocalNodeConnectInfo
+  -- ^ Connects to the node
+  -> LocalQuery a
+  -- ^ The queries to run in the session
+  -> m a
+runLocalQuery nodeConnInfo =
+  liftIO . (throwEither <=< executeLocalStateQueryExpr nodeConnInfo VolatileTip)
+
+-- | Run a query in the node's current era, which must be Conway or later.
+queryInCurrentEra
+  :: (forall era. Era era -> LocalQuery a)
+  -- ^ Builds the query for the current era
+  -> LocalQuery a
+queryInCurrentEra query = do
+  AnyCardanoEra era <- throwEither =<< queryCurrentEra
+  eon <- forEraInEon @Era era (error "Minimum Conway era required") pure
+  query eon
+
+-- | Query the @ledger_tip@ chain point.
+queryLedgerTip :: LocalQuery UtxoRpc.ChainPoint
+queryLedgerTip = do
+  chainPoint <- throwEither =<< queryChainPoint
+  chainBlockNo <- throwEither =<< queryChainBlockNo
+  systemStart <- throwEither =<< querySystemStart
+  eraHistory <- throwEither =<< queryEraHistory
+  timestamp <- slotToTimestamp systemStart eraHistory chainPoint
+  pure . getProto $ mkChainPointMsg chainPoint chainBlockNo timestamp
+
 slotToTimestamp
   :: HasCallStack
   => MonadIO m
   => SystemStart -> EraHistory -> ChainPoint -> m UTCTime
 slotToTimestamp systemStart eraHistory = \case
-  ChainPointAtGenesis ->
-    let SystemStart t = systemStart in pure t
+  ChainPointAtGenesis -> do
+    let SystemStart t = systemStart
+    pure t
   ChainPoint slotNo _ ->
     throwEither $ slotToUTCTime systemStart eraHistory slotNo

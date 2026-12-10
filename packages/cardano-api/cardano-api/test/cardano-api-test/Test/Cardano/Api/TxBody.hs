@@ -46,7 +46,7 @@ import Test.Tasty.Hedgehog (testProperty)
 prop_roundtrip_txbodycontent_txouts :: forall era. ShelleyBasedEra era -> Property
 prop_roundtrip_txbodycontent_txouts era = H.property $ do
   (body, content :: TxBodyContent BuildTx era) <-
-    shelleyBasedEraConstraints era $ H.forAll $ genValidTxBody era
+    shelleyBasedEraConstraints era $ H.forAll $ genValidTxBodyWith mempty era
   -- Convert ledger body back via 'getTxBodyContent' and 'fromLedgerTxBody'
   let content' = getTxBodyContent body
   matchTxOuts (txOuts content) (txOuts content')
@@ -151,6 +151,8 @@ prop_simple_script_witness_count = H.property $ do
   satisfyScript (RequireAllOf simpleScripts) = Set.unions <$> traverse satisfyScript simpleScripts
   satisfyScript (RequireMOf n simpleScripts) = shuffle simpleScripts >>= satisfyScript . RequireAllOf . take n
   satisfyScript (RequireAnyOf simpleScripts) = satisfyScript (RequireMOf 1 simpleScripts)
+  satisfyScript (RequireGuard (L.KeyHashObj (L.KeyHash kh))) = return $ Set.singleton (PaymentKeyHash (L.KeyHash kh))
+  satisfyScript (RequireGuard (L.ScriptHashObj _)) = return mempty
 
 -- | Regression test for: a key-credentialed voter (e.g. a key-hash DRep)
 -- requires a VKey witness to satisfy the ledger, but the legacy
@@ -263,9 +265,9 @@ prop_estimateTransactionKeyWitnessCount_dedupes_across_roles = H.property $ do
   let stakeCredential = StakeCredentialByKey withdrawingStakeKeyHash
       stakeAddress = makeStakeAddress Mainnet stakeCredential
       unregistrationCert credential =
-        Exp.Certificate $
-          L.ConwayTxCertDeleg $
-            L.ConwayUnRegCert (toShelleyStakeCredential credential) (L.SJust (L.Coin 2000000))
+        Exp.Certificate
+          $ L.ConwayTxCertDeleg
+          $ L.ConwayUnRegCert (toShelleyStakeCredential credential) (L.SJust (L.Coin 2000000))
       contentWithCertFor credential =
         setTxWithdrawals
           (TxWithdrawals sbe [(stakeAddress, L.Coin 0, BuildTxWith (KeyWitness KeyWitnessForStakeAddr))])

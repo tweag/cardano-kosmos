@@ -27,6 +27,13 @@ module Cardano.Api.Experimental
   , getAnchorDataFromCertificate
   , mkTxCertificates
 
+    -- ** Ordered guard witnesses
+  , TxGuards
+  , ScriptGuardWitness (..)
+  , TxGuardsError (..)
+  , mkTxGuards
+  , emptyTxGuards
+
     -- ** Sub-transactions (Dijkstra era onwards)
   , SubTxBodyContent
   , defaultSubTxBodyContent
@@ -39,6 +46,19 @@ module Cardano.Api.Experimental
   , getUnsignedSubTxId
   , getSignedSubTxId
   , setTxSignedSubTransactions
+
+    -- ** Viewing a decoded transaction
+  , TxView (..)
+  , BodyView (..)
+  , TopTxOnlyFieldsView (..)
+  , TxWitnessesView (..)
+  , TxRedeemerView (..)
+  , TxScriptView (..)
+  , UndecodedPlutusScript (..)
+  , viewSignedTx
+  , viewUnsignedTx
+  , viewSignedSubTx
+  , viewUnsignedSubTx
 
     -- ** Transaction evaluation
   , evaluateTransaction
@@ -73,6 +93,7 @@ module Cardano.Api.Experimental
   , TxScriptWitnessRequirements (..)
   , Witnessable (..)
   , WitnessableItem (..)
+  , AnyWitnessable (..)
 
     -- ** AnyScript related
   , AnyScript (..)
@@ -92,6 +113,9 @@ module Cardano.Api.Experimental
     -- ** Plutus related
   , AnyPlutusScriptLanguage (..)
   , PlutusScriptInEra (..)
+  , PlutusLangInEra (..)
+  , plutusLangInEra
+  , plutusLangInShelleyBasedEra
   , PlutusScriptOrReferenceInput (..)
   , serialiseAnyPlutusScriptToTextEnvelope
   , deserialiseAnyPlutusScriptFromTextEnvelope
@@ -99,6 +123,7 @@ module Cardano.Api.Experimental
   , PlutusScriptPurpose (..)
   , PlutusScriptDatum (..)
   , NoScriptDatum
+  , mkSpendingScriptDatum
 
     -- ** Certificate related
   , Certificate (..)

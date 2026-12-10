@@ -1,3 +1,5 @@
+{-# LANGUAGE DataKinds #-}
+{-# LANGUAGE FlexibleContexts #-}
 {-# LANGUAGE GADTs #-}
 {-# LANGUAGE RankNTypes #-}
 {-# LANGUAGE ScopedTypeVariables #-}
@@ -8,8 +10,12 @@ module Cardano.Rpc.Server.Internal.UtxoRpc.Type.TxOutput
   , txOutToUtxoRpcTxOutput
   , utxoRpcTxOutputToTxOut
   , txoRefUtxoRpcToTxIn
+  , UtxoFields (..)
   , utxoToUtxoRpcAnyUtxoData
   , txInTxOutToAnyUtxoData
+  , utxoToUtxoFields
+  , txInTxOutToUtxoFields
+  , utxoFill
   , anyUtxoDataUtxoRpcToUtxo
   )
 where
@@ -20,43 +26,84 @@ import Cardano.Api.Experimental qualified as Exp
 import Cardano.Api.Experimental.Era
 import Cardano.Api.HasTypeProxy
 import Cardano.Api.Ledger qualified as L
+import Cardano.Api.Monad.Error
 import Cardano.Api.Plutus
+import Cardano.Api.Pretty (docToText)
 import Cardano.Api.Serialise.Cbor
 import Cardano.Api.Serialise.Raw
 import Cardano.Api.Tx
 import Cardano.Api.Value
 import Cardano.Rpc.Proto.Api.UtxoRpc.Query qualified as U5c
 import Cardano.Rpc.Proto.Api.UtxoRpc.Query qualified as UtxoRpc
+import Cardano.Rpc.Server.Internal.FieldMask
+  ( FieldFill
+  , FieldMaskTree (..)
+  , fill
+  , fillFrom
+  , runFillPure
+  )
 import Cardano.Rpc.Server.Internal.Orphans ()
 import Cardano.Rpc.Server.Internal.UtxoRpc.Type.BigInt
 import Cardano.Rpc.Server.Internal.UtxoRpc.Type.PlutusData
 import Cardano.Rpc.Server.Internal.UtxoRpc.Type.Script
 
 import Cardano.Ledger.Api qualified as L
+import Cardano.Ledger.BaseTypes (txIxFromIntegral)
 
 import RIO hiding (toList)
 
 import Data.ByteString.Base16 qualified as Base16
 import Data.ByteString.Char8 qualified as BSC
 import Data.ProtoLens (defMessage)
+import Data.Text qualified as Text
 import GHC.IsList
 import Network.GRPC.Spec
+
+-- | Per-UTxO inputs of 'utxoFill'. The fields are lazy: a field the mask
+-- does not select is never computed.
+data UtxoFields = UtxoFields
+  { utxoFieldsRef :: UtxoRpc.TxoRef
+  , utxoFieldsNativeBytes :: ByteString
+  , utxoFieldsCardano :: UtxoRpc.TxOutput
+  }
 
 utxoToUtxoRpcAnyUtxoData :: forall era. IsEra era => UTxO era -> [Proto UtxoRpc.AnyUtxoData]
 utxoToUtxoRpcAnyUtxoData = map (uncurry txInTxOutToAnyUtxoData) . toList
 
 txInTxOutToAnyUtxoData
   :: forall era. IsEra era => TxIn -> TxOut CtxUTxO era -> Proto UtxoRpc.AnyUtxoData
-txInTxOutToAnyUtxoData txIn txOut = do
+txInTxOutToAnyUtxoData txIn = Proto . runFillPure SelectAll . (`fillFrom` utxoFill) . txInTxOutToUtxoFields txIn
+
+utxoToUtxoFields :: forall era. IsEra era => UTxO era -> [UtxoFields]
+utxoToUtxoFields = map (uncurry txInTxOutToUtxoFields) . toList
+
+-- | The lazy per-field inputs of the @AnyUtxoData@ message of a UTxO entry.
+txInTxOutToUtxoFields
+  :: forall era
+   . IsEra era
+  => TxIn
+  -- ^ The input of the UTxO entry
+  -> TxOut CtxUTxO era
+  -- ^ The output of the UTxO entry
+  -> UtxoFields
+txInTxOutToUtxoFields txIn txOut = do
   let era = useEra @era
-      txOutCbor =
-        obtainCommonConstraints era $
-          L.serialize' (Exp.eraProtVerHigh era) $
-            toShelleyTxOut (convert era) txOut
-  defMessage
-    & U5c.nativeBytes .~ txOutCbor
-    & U5c.txoRef .~ inject txIn
-    & U5c.cardano .~ txOutToUtxoRpcTxOutput (convert era) txOut
+  UtxoFields
+    { utxoFieldsRef = getProto $ inject txIn
+    , utxoFieldsNativeBytes =
+        obtainCommonConstraints era
+          $ L.serialize' (Exp.eraProtVerHigh era)
+          $ toShelleyTxOut (convert era) txOut
+    , utxoFieldsCardano = getProto $ txOutToUtxoRpcTxOutput (convert era) txOut
+    }
+
+-- | Fill the fields of the @AnyUtxoData@ message that a mask selects, each from
+-- the matching field of the 'UtxoFields' of a UTxO entry.
+utxoFill :: FieldFill ((->) UtxoFields) UtxoRpc.AnyUtxoData
+utxoFill =
+  fill @"nativeBytes" utxoFieldsNativeBytes
+    <> fill @"txoRef" utxoFieldsRef
+    <> fill @"cardano" utxoFieldsCardano
 
 anyUtxoDataUtxoRpcToUtxo
   :: forall era m
@@ -73,21 +120,25 @@ anyUtxoDataUtxoRpcToUtxo era = fmap fromList . foldM f mempty
     -> m [(TxIn, TxOut CtxUTxO era)]
   f acc e = do
     txOut <- obtainCommonConstraints era $ utxoRpcTxOutputToTxOut $ e ^. U5c.cardano
-    txIn <- txoRefUtxoRpcToTxIn $ e ^. U5c.txoRef
+    txIn <-
+      liftEitherError
+        . first (stringException . Text.unpack)
+        . txoRefUtxoRpcToTxIn @(Either Text)
+        $ e ^. U5c.txoRef
     pure $ (txIn, txOut) : acc
 
-txoRefUtxoRpcToTxIn
-  :: forall m
-   . HasCallStack
-  => MonadThrow m
-  => Proto UtxoRpc.TxoRef
-  -> m TxIn
+-- | Convert a UTxO RPC 'UtxoRpc.TxoRef' to a 'TxIn'.
+-- Fails on an invalid hash or an output index above 65535.
+txoRefUtxoRpcToTxIn :: MonadError Text m => Proto UtxoRpc.TxoRef -> m TxIn
 txoRefUtxoRpcToTxIn txoRef = do
   txId' <-
-    liftEitherError $
-      deserialiseFromRawBytes asType $
-        txoRef ^. U5c.hash
-  pure $ TxIn txId' (TxIx . fromIntegral $ txoRef ^. U5c.index)
+    either (throwError . ("Invalid TxoRef hash: " <>) . docToText . prettyError) pure
+      . deserialiseFromRawBytes AsTxId
+      $ txoRef ^. U5c.hash
+  txIx' <- txIxFromIntegral ix ?! ("Invalid TxoRef index: " <> tshow ix)
+  pure $ TxIn txId' txIx'
+ where
+  ix = txoRef ^. U5c.index
 
 -- | Convert per-policy asset bundles to UTxO RPC 'UtxoRpc.Multiasset' messages.
 policyAssetsToUtxoRpcMultiassets :: Map PolicyId PolicyAssets -> [Proto UtxoRpc.Multiasset]
@@ -118,9 +169,9 @@ txOutToUtxoRpcTxOutput sbe txOut@(TxOut addressInEra txOutValue datum script) = 
       -- encodings, so decode-then-encode may differ from the submitter's
       -- bytes for historical outputs.
       originalCbor =
-        shelleyBasedEraConstraints sbe $
-          L.serialize' (L.eraProtVerHigh @(ShelleyLedgerEra era)) $
-            toShelleyTxOut sbe txOut
+        shelleyBasedEraConstraints sbe
+          $ L.serialize' (L.eraProtVerHigh @(ShelleyLedgerEra era))
+          $ toShelleyTxOut sbe txOut
       datumRpc = case datum of
         TxOutDatumNone ->
           Nothing
@@ -159,10 +210,10 @@ utxoRpcTxOutputToTxOut txOutput = do
         SerialiseAsRawBytesError $
           msg <> ", address (hex): " <> BSC.unpack (Base16.encode addressBytes)
   address <-
-    obtainCommonConstraints era $
-      liftEitherError $
-        first annotateError $
-          deserialiseFromRawBytes asType addressBytes
+    obtainCommonConstraints era
+      $ liftEitherError
+      $ first annotateError
+      $ deserialiseFromRawBytes asType addressBytes
   datum <-
     case txOutput ^. U5c.maybe'datum of
       Just datumRpc ->

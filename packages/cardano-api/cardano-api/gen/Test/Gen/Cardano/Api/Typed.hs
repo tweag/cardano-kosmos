@@ -1,5 +1,4 @@
 {-# LANGUAGE DataKinds #-}
-{-# LANGUAGE EmptyCase #-}
 {-# LANGUAGE FlexibleContexts #-}
 {-# LANGUAGE GADTs #-}
 {-# LANGUAGE LambdaCase #-}
@@ -91,11 +90,15 @@ module Test.Gen.Cardano.Api.Typed
   , genStakeAddressReference
   , genStakeCredential
   , genTtl
+  , GenTxBodyFeature (..)
   , genTx
+  , genTxWith
   , genTxAuxScripts
   , genTxBody
   , genTxBodyContent
+  , genTxBodyContentWith
   , genValidTxBody
+  , genValidTxBodyWith
   , genTxCertificates
   , genTxFee
   , genTxIndex
@@ -190,6 +193,8 @@ import Data.Coerce
 import Data.Int (Int64)
 import Data.Maybe
 import Data.Ratio (Ratio, (%))
+import Data.Set (Set)
+import Data.Set qualified as Set
 import Data.String
 import Data.Word (Word32, Word64, Word8)
 import GHC.Exts (IsList (..))
@@ -361,13 +366,12 @@ genPlutusV3Script = do
   let v3ScriptBytes = Base16.decodeLenient v3AlwaysSucceedsPlutusScriptHex
   return . PlutusScript PlutusScriptV3 . PlutusScriptSerialised $ SBS.toShort v3ScriptBytes
 
--- TODO: This is not generating v4 scripts.
 genPlutusV4Script :: Gen (Script PlutusScriptV4)
 genPlutusV4Script = do
-  v3AlwaysSucceedsPlutusScriptHex <-
-    Gen.element [v3AlwaysSucceedsPlutusScriptDoubleEncoded, v3AlwaysSucceedsPlutusScript]
-  let v3ScriptBytes = Base16.decodeLenient v3AlwaysSucceedsPlutusScriptHex
-  return . PlutusScript PlutusScriptV4 . PlutusScriptSerialised $ SBS.toShort v3ScriptBytes
+  v4AlwaysSucceedsPlutusScriptHex <-
+    Gen.element [v4AlwaysSucceedsPlutusScriptDoubleEncoded, v4AlwaysSucceedsPlutusScript]
+  let v4ScriptBytes = Base16.decodeLenient v4AlwaysSucceedsPlutusScriptHex
+  return . PlutusScript PlutusScriptV4 . PlutusScriptSerialised $ SBS.toShort v4ScriptBytes
 
 genValidPlutusV3Script :: Gen (Script PlutusScriptV3)
 genValidPlutusV3Script = do
@@ -376,13 +380,12 @@ genValidPlutusV3Script = do
   let v3ScriptBytes = Base16.decodeLenient v3AlwaysSucceedsPlutusScriptHex
   return . PlutusScript PlutusScriptV3 . PlutusScriptSerialised $ SBS.toShort v3ScriptBytes
 
--- TODO: This is not generating v4 scripts.
 genValidPlutusV4Script :: Gen (Script PlutusScriptV4)
 genValidPlutusV4Script = do
-  v3AlwaysSucceedsPlutusScriptHex <-
-    Gen.element [v3AlwaysSucceedsPlutusScript]
-  let v3ScriptBytes = Base16.decodeLenient v3AlwaysSucceedsPlutusScriptHex
-  return . PlutusScript PlutusScriptV4 . PlutusScriptSerialised $ SBS.toShort v3ScriptBytes
+  v4AlwaysSucceedsPlutusScriptHex <-
+    Gen.element [v4AlwaysSucceedsPlutusScript]
+  let v4ScriptBytes = Base16.decodeLenient v4AlwaysSucceedsPlutusScriptHex
+  return . PlutusScript PlutusScriptV4 . PlutusScriptSerialised $ SBS.toShort v4ScriptBytes
 
 genScriptDataSchema :: Gen ScriptDataJsonSchema
 genScriptDataSchema = Gen.element [ScriptDataJsonNoSchema, ScriptDataJsonDetailedSchema]
@@ -711,7 +714,7 @@ genTxId :: Gen TxId
 genTxId = TxId <$> genShelleyHash
 
 genTxIndex :: Gen TxIx
-genTxIndex = TxIx . fromIntegral <$> Gen.word16 Range.constantBounded
+genTxIndex = TxIx <$> Gen.word16 Range.constantBounded
 
 genTxOutValue :: ShelleyBasedEra era -> Gen (TxOutValue era)
 genTxOutValue sbe = shelleyBasedEraConstraints sbe $ TxOutValueShelleyBased sbe <$> genLedgerValueForTxOut sbe
@@ -831,9 +834,9 @@ genCertificate
    . ShelleyBasedEra era
   -> Gen (Exp.Certificate (ShelleyLedgerEra era))
 genCertificate sbe =
-  shelleyBasedEraConstraints sbe $
-    Gen.choice . catMaybes $
-      [ Just $ genStakeAddressRegistrationCertificate sbe
+  shelleyBasedEraConstraints sbe
+    $ Gen.choice . catMaybes
+    $ [ Just $ genStakeAddressRegistrationCertificate sbe
       , Just $ genStakeAddressUnregistrationCertificate sbe
       , Just $ genStakeAddressDelegationCertificate sbe
       , Just $ genStakePoolRegistrationCertificate sbe
@@ -954,9 +957,9 @@ genGenesisKeyDelegationCertificate w =
       <*> genVerificationKeyHash AsVrfKey
  where
   mkCert (GenesisKeyHash hGenKey) (GenesisDelegateKeyHash hGenDelegKey) (VrfKeyHash hVrfKey) =
-    Exp.Certificate $
-      L.ShelleyTxCertGenesisDeleg $
-        L.GenesisDelegCert hGenKey hGenDelegKey (L.toVRFVerKeyHash hVrfKey)
+    Exp.Certificate
+      $ L.ShelleyTxCertGenesisDeleg
+      $ L.GenesisDelegCert hGenKey hGenDelegKey (L.toVRFVerKeyHash hVrfKey)
 
 genDrepRegistrationCertificate
   :: ConwayEraOnwards era -> Gen (Exp.Certificate (ShelleyLedgerEra era))
@@ -1038,7 +1041,17 @@ genPolicyAssets = do
   pure $ fromList assetQuantities
 
 genTxBodyContent :: ShelleyBasedEra era -> Gen (TxBodyContent BuildTx era)
-genTxBodyContent sbe = do
+genTxBodyContent = genTxBodyContentWith allTxBodyFeatures
+
+-- | Generate a 'TxBodyContent'. A feature missing from the set leaves its field empty.
+genTxBodyContentWith
+  :: Set GenTxBodyFeature
+  -- ^ the expensive parts to generate
+  -> ShelleyBasedEra era
+  -- ^ the era
+  -> Gen (TxBodyContent BuildTx era)
+  -- ^ generated body content
+genTxBodyContentWith features sbe = do
   let era = toCardanoEra sbe
   txIns <-
     map (,BuildTxWith (KeyWitness KeyWitnessForSpending)) <$> Gen.list (Range.constant 1 10) genTxIn
@@ -1054,14 +1067,15 @@ genTxBodyContent sbe = do
   txAuxScripts <- genTxAuxScripts sbe
   let txExtraKeyWits = TxExtraKeyWitnessesNone -- TODO: Alonzo era: Generate witness key hashes
   txProtocolParams <-
-    BuildTxWith <$> forEraInEon era (pure Nothing) (Gen.maybe . genValidProtocolParameters)
+    fmap BuildTxWith . genIfWith WithProtocolParams $
+      forEraInEon era (pure Nothing) (Gen.maybe . genValidProtocolParameters)
   txWithdrawals <- genTxWithdrawals era
   txCertificates <- genTxCertificates era
   txUpdateProposal <- genTxUpdateProposal era
   txMintValue <- genTxMintValue era
   txScriptValidity <- genTxScriptValidity era
-  txProposalProcedures <- genMaybeFeaturedInEra genProposals era
-  txVotingProcedures <- genMaybeFeaturedInEra genVotingProcedures era
+  txProposalProcedures <- genIfWith WithProposals $ genMaybeFeaturedInEra genProposals era
+  txVotingProcedures <- genIfWith WithVotes $ genMaybeFeaturedInEra genVotingProcedures era
   txCurrentTreasuryValue <- genMaybeFeaturedInEra (Gen.maybe . genCurrentTreasuryValue) era
   txTreasuryDonation <- genMaybeFeaturedInEra genTreasuryDonation era
   pure $
@@ -1089,6 +1103,31 @@ genTxBodyContent sbe = do
       , Api.txCurrentTreasuryValue
       , Api.txTreasuryDonation
       }
+ where
+  genIfWith :: Alternative f => GenTxBodyFeature -> Gen (f a) -> Gen (f a)
+  genIfWith feature gen
+    | feature `Set.member` features = gen
+    | otherwise = pure empty
+
+-- | Optional parts of a generated transaction body that dominate generation cost.
+-- Omitted parts stay empty. Generation is lazy, so the cost lands when a field is
+-- forced, for example by signing in 'genTxWith'. Omitting all three cut a 100-trial
+-- mempool property from about 45s to 3s (measured locally, November 2026).
+data GenTxBodyFeature
+  = -- | Cost models: a Plutus evaluation context per language, plus unknown models
+    -- that grow quadratically with the size.
+    WithProtocolParams
+  | -- | Conway onwards: up to 15, each with a script witness. Parameter changes add
+    -- cost models.
+    WithProposals
+  | -- | Conway onwards: voters and each voter's votes both scale with the size, so
+    -- the vote count grows quadratically.
+    WithVotes
+  deriving (Bounded, Enum, Eq, Ord, Show)
+
+-- | Every 'GenTxBodyFeature'.
+allTxBodyFeatures :: Set GenTxBodyFeature
+allTxBodyFeatures = fromList [minBound .. maxBound]
 
 genTxInsCollateral :: CardanoEra era -> Gen (TxInsCollateral era)
 genTxInsCollateral =
@@ -1169,13 +1208,23 @@ genValidTxBody
   :: ShelleyBasedEra era
   -> Gen (TxBody era, TxBodyContent BuildTx era)
   -- ^ validated 'TxBody' and 'TxBodyContent'
-genValidTxBody sbe =
+genValidTxBody = genValidTxBodyWith allTxBodyFeatures
+
+-- | Like 'genValidTxBody', generating only the given 'GenTxBodyFeature's.
+genValidTxBodyWith
+  :: Set GenTxBodyFeature
+  -- ^ the expensive parts to generate
+  -> ShelleyBasedEra era
+  -- ^ the era
+  -> Gen (TxBody era, TxBodyContent BuildTx era)
+  -- ^ validated 'TxBody' and 'TxBodyContent'
+genValidTxBodyWith features sbe =
   Gen.mapMaybe
     ( \content ->
         either (const Nothing) (Just . (,content)) $
           createTransactionBody sbe content
     )
-    (genTxBodyContent sbe)
+    (genTxBodyContentWith features sbe)
 
 -- | Partial! This function will throw an error when the generated transaction is invalid.
 genTxBody :: HasCallStack => ShelleyBasedEra era -> Gen (TxBody era)
@@ -1227,8 +1276,18 @@ genScriptValidity = Gen.element [ScriptInvalid, ScriptValid]
 genTx
   :: ShelleyBasedEra era
   -> Gen (Tx era)
-genTx era = do
-  txBody <- fst <$> genValidTxBody era
+genTx = genTxWith allTxBodyFeatures
+
+-- | Like 'genTx', generating only the given 'GenTxBodyFeature's.
+genTxWith
+  :: Set GenTxBodyFeature
+  -- ^ the expensive parts to generate
+  -> ShelleyBasedEra era
+  -- ^ the era
+  -> Gen (Tx era)
+  -- ^ generated signed transaction
+genTxWith features era = do
+  txBody <- fst <$> genValidTxBodyWith features era
   makeSignedTransaction <$> genTxWitnesses era txBody <*> pure txBody
 
 -- | Witnesses signing the given transaction body.
@@ -1270,7 +1329,7 @@ genShelleyBootstrapWitness
 genShelleyBootstrapWitness sbe =
   makeShelleyBootstrapWitness sbe
     <$> genWitnessNetworkIdOrByronAddress
-    <*> (fst <$> genValidTxBody sbe)
+    <*> (fst <$> genValidTxBodyWith mempty sbe)
     <*> genSigningKey AsByronKey
 
 genShelleyKeyWitness
@@ -1278,7 +1337,7 @@ genShelleyKeyWitness
   -> Gen (KeyWitness era)
 genShelleyKeyWitness sbe =
   makeShelleyKeyWitness sbe . fst
-    <$> genValidTxBody sbe
+    <$> genValidTxBodyWith mempty sbe
     <*> genShelleyWitnessSigningKey
 
 genShelleyWitness
@@ -1527,7 +1586,7 @@ genPlutusScriptInEra = do
   v3AlwaysSucceedsPlutusScriptHex <-
     Gen.element [v3AlwaysSucceedsPlutusScript, v3AlwaysSucceedsPlutusScriptDoubleEncoded]
   let v3ScriptBytes = Base16.decodeLenient v3AlwaysSucceedsPlutusScriptHex
-  case Exp.deserialisePlutusScriptInEra L.SPlutusV3 v3ScriptBytes of
+  case Exp.deserialisePlutusScriptInEra v3ScriptBytes of
     Right p -> return p
     Left e -> error $ show e
 
@@ -1600,27 +1659,9 @@ genScriptWitnessForStake sbe = do
         scriptRedeemer
         <$> genExecutionUnits
 
-genAnyPlutusScriptVersion :: Gen AnyPlutusScriptVersion
-genAnyPlutusScriptVersion = do
-  Gen.element [minBound .. maxBound]
-
-plutusScriptLangaugeInEra
-  :: Exp.Era era -> PlutusScriptVersion lang -> ScriptLanguageInEra lang era
-plutusScriptLangaugeInEra Exp.DijkstraEra l =
-  case l of
-    PlutusScriptV1 -> PlutusScriptV1InDijkstra
-    PlutusScriptV2 -> PlutusScriptV2InDijkstra
-    PlutusScriptV3 -> PlutusScriptV3InDijkstra
-    PlutusScriptV4 -> PlutusScriptV4InDijkstra
-plutusScriptLangaugeInEra Exp.ConwayEra l =
-  case l of
-    PlutusScriptV1 -> PlutusScriptV1InConway
-    PlutusScriptV2 -> PlutusScriptV2InConway
-    PlutusScriptV3 -> PlutusScriptV3InConway
-    PlutusScriptV4 -> case undefined :: ScriptLanguageInEra PlutusScriptV4 ConwayEra of {}
-
 genApiPlutusScriptWitness
-  :: WitCtx witctx -> Exp.Era era -> Gen (Api.ScriptWitness witctx era)
+  :: forall witctx era
+   . WitCtx witctx -> Exp.Era era -> Gen (Api.ScriptWitness witctx era)
 genApiPlutusScriptWitness witCtx era = do
   dat <- case witCtx of
     WitCtxTxIn -> do
@@ -1632,24 +1673,36 @@ genApiPlutusScriptWitness witCtx era = do
     WitCtxStake -> do
       pure NoScriptDatumForStake
 
-  AnyPlutusScriptVersion lang <- genAnyPlutusScriptVersion
-  PlutusScript plutusScriptVersion' plutusScript <-
-    PlutusScript lang <$> genValidPlutusScript lang
+  let genFor
+        :: forall lang
+         . IsPlutusScriptLanguage lang
+        => PlutusScriptVersion lang
+        -> ScriptLanguageInEra lang era
+        -> Gen (Api.ScriptWitness witctx era)
+      genFor lang langInEra = do
+        PlutusScript plutusScriptVersion' plutusScript <-
+          PlutusScript lang <$> genValidPlutusScript lang
 
-  plutusScriptOrReferenceInput <-
-    Gen.choice
-      [ pure $ PScript plutusScript
-      , PReferenceScript <$> genTxIn
-      ]
+        plutusScriptOrReferenceInput <-
+          Gen.choice
+            [ pure $ PScript plutusScript
+            , PReferenceScript <$> genTxIn
+            ]
 
-  scriptRedeemer <- genHashableScriptData
-  PlutusScriptWitness
-    (plutusScriptLangaugeInEra era lang)
-    plutusScriptVersion'
-    plutusScriptOrReferenceInput
-    dat
-    scriptRedeemer
-    <$> genExecutionUnits
+        scriptRedeemer <- genHashableScriptData
+        PlutusScriptWitness
+          langInEra
+          plutusScriptVersion'
+          plutusScriptOrReferenceInput
+          dat
+          scriptRedeemer
+          <$> genExecutionUnits
+
+  Gen.choice
+    [ genFor lang langInEra
+    | AnyPlutusScriptVersion lang <- [minBound .. maxBound]
+    , Just langInEra <- [scriptLanguageSupportedInEra (convert era) (PlutusScriptLanguage lang)]
+    ]
 
 genScriptWitnessForMint :: ShelleyBasedEra era -> Gen (Api.ScriptWitness WitCtxMint era)
 genScriptWitnessForMint sbe = do

@@ -76,7 +76,6 @@ import Data.Semigroup (Sum (..))
 import Data.Typeable (Typeable)
 import Data.Word (Word16, Word32, Word64)
 import GHC.Generics (Generic)
-import GHC.IO.Unsafe (unsafePerformIO)
 import qualified Ouroboros.Consensus.Committee.Types as Committee
 import Ouroboros.Consensus.Config.SecurityParam (SecurityParam (..))
 import Ouroboros.Consensus.Peras.Protocol (PerasLedgerView (..))
@@ -84,8 +83,6 @@ import Ouroboros.Consensus.Peras.Types (PerasCertSize (..))
 import Ouroboros.Consensus.Util.Condense (Condense (..))
 import Ouroboros.Consensus.Util.IOLike (NoThunks)
 import Quiet (Quiet (..))
-import System.Environment (lookupEnv)
-import Text.Read (readMaybe)
 
 -- * Protocol parameters
 
@@ -245,45 +242,25 @@ mkPerasParams ::
 mkPerasParams securityParam activeSlotCoeff plv =
   PerasParams
     { perasIgnoranceRounds =
-        PerasIgnoranceRounds $
-          ignoranceRounds
-            `orUnsafeEnv` "PERAS_IGNORANCE_ROUNDS"
+        PerasIgnoranceRounds ignoranceRounds
     , perasCooldownRounds =
-        PerasCooldownRounds $
-          cooldownRounds
-            `orUnsafeEnv` "PERAS_COOLDOWN_ROUNDS"
+        PerasCooldownRounds cooldownRounds
     , perasBlockMinSlots =
-        PerasBlockMinSlots $
-          blockMinSlots
-            `orUnsafeEnv` "PERAS_BLOCK_MIN_SLOTS"
+        PerasBlockMinSlots blockMinSlots
     , perasCertMaxRounds =
-        PerasCertMaxRounds $
-          certMaxRounds
-            `orUnsafeEnv` "PERAS_CERT_MAX_ROUNDS"
+        PerasCertMaxRounds certMaxRounds
     , perasCertArrivalThreshold =
-        PerasCertArrivalThreshold $
-          certArrivalThreshold
-            `orUnsafeEnv` "PERAS_CERT_ARRIVAL_THRESHOLD"
+        PerasCertArrivalThreshold certArrivalThreshold
     , perasWeight =
-        PerasWeight $
-          weight
-            `orUnsafeEnv` "PERAS_WEIGHT"
+        PerasWeight weight
     , perasQuorumWeightThreshold =
-        PerasQuorumWeightThreshold $
-          quorumWeightThreshold
-            `orUnsafeEnv` "PERAS_QUORUM_WEIGHT_THRESHOLD"
+        PerasQuorumWeightThreshold quorumWeightThreshold
     , perasQuorumWeightThresholdSafetyMargin =
-        PerasQuorumWeightThresholdSafetyMargin $
-          quorumWeightThresholdSafetyMargin
-            `orUnsafeEnv` "PERAS_QUORUM_WEIGHT_THRESHOLD_SAFETY_MARGIN"
+        PerasQuorumWeightThresholdSafetyMargin quorumWeightThresholdSafetyMargin
     , perasTargetCommitteeSize =
-        Committee.TargetCommitteeSize $
-          targetCommitteeSize
-            `orUnsafeEnv` "PERAS_TARGET_COMMITTEE_SIZE"
+        Committee.TargetCommitteeSize targetCommitteeSize
     , perasBootstrapRound =
-        PerasBootstrapRound
-          <$> bootstrapRound
-            `orUnsafeEnv` "PERAS_BOOTSTRAP_ROUND"
+        PerasBootstrapRound <$> bootstrapRound
     }
  where
   k :: Word64
@@ -338,18 +315,6 @@ mkPerasParams securityParam activeSlotCoeff plv =
 
   bootstrapRound :: StrictMaybe Word64
   bootstrapRound = fromIntegral @Word32 @Word64 <$> plvBootstrapRound plv
-
--- | Temporary hack to allow overriding default Peras parameters via env vars.
-orUnsafeEnv :: Read a => a -> String -> a
-orUnsafeEnv def var =
-  unsafePerformIO $
-    lookupEnv var >>= \case
-      Nothing -> pure def
-      Just str ->
-        case readMaybe str of
-          Nothing -> pure def
-          Just x -> pure x
-{-# NOINLINE orUnsafeEnv #-}
 
 -- | Instantiate default Peras protocol parameters.
 --

@@ -28,6 +28,7 @@ import Cardano.CLI.EraIndependent.Node.Command qualified as Cmd
 import Cardano.CLI.Type.Common
 import Cardano.CLI.Type.Key
 
+import Data.ByteString.Lazy qualified as LBS
 import Data.Function ((&))
 import Data.String (fromString)
 import Data.Word (Word64)
@@ -43,7 +44,6 @@ runNodeCmds = \case
   Cmd.NodeKeyGenVRFCmd args -> runNodeKeyGenVrfCmd args
   Cmd.NodeKeyGenBLSCmd args -> runNodeKeyGenBLSCmd args
   Cmd.NodeKeyHashVRFCmd args -> runNodeKeyHashVrfCmd args
-  Cmd.NodeKeyHashBLSCmd args -> runNodeKeyHashBlsCmd args
   Cmd.NodeNewCounterCmd args -> runNodeNewCounterCmd args
   Cmd.NodeIssueOpCertCmd args -> runNodeIssueOpCertCmd args
 
@@ -94,12 +94,12 @@ runNodeKeyGenColdCmd
             $ Vary.exhaustiveCase
         )
 
-    fromEitherIOCli @(FileError ()) $
-      writeLazyByteStringFile operationalCertificateIssueCounter $
-        textEnvelopeToJSON (Just ocertCtrDesc) $
-          OperationalCertificateIssueCounter
-            initialCounter
-            vkey
+    fromEitherIOCli @(FileError ())
+      $ writeLazyByteStringFile operationalCertificateIssueCounter
+      $ textEnvelopeToJSON (Just ocertCtrDesc)
+      $ OperationalCertificateIssueCounter
+        initialCounter
+        vkey
    where
     skeyDesc :: TextEnvelopeDescr
     skeyDesc = "Stake Pool Operator Signing Key"
@@ -134,13 +134,13 @@ runNodeKeyGenKesCmd
             . Vary.on
               ( \FormatBech32 ->
                   fromEitherIOCli @(FileError ())
-                    . writeTextFile skeyFile
+                    . writeSigningKeyText skeyFile
                     $ serialiseToBech32 skey
               )
             . Vary.on
               ( \FormatTextEnvelope ->
                   fromEitherIOCli @(FileError ())
-                    . writeLazyByteStringFileWithOwnerPermissions skeyFile
+                    . writeSigningKeyLazyByteString skeyFile
                     $ textEnvelopeToJSON (Just skeyDesc) skey
               )
             $ Vary.exhaustiveCase
@@ -188,13 +188,13 @@ runNodeKeyGenVrfCmd
             . Vary.on
               ( \FormatBech32 ->
                   fromEitherIOCli @(FileError ())
-                    . writeTextFile skeyFile
+                    . writeSigningKeyText skeyFile
                     $ serialiseToBech32 skey
               )
             . Vary.on
               ( \FormatTextEnvelope ->
                   fromEitherIOCli @(FileError ())
-                    . writeLazyByteStringFileWithOwnerPermissions skeyFile
+                    . writeSigningKeyLazyByteString skeyFile
                     $ textEnvelopeToJSON (Just skeyDesc) skey
               )
             $ Vary.exhaustiveCase
@@ -204,15 +204,15 @@ runNodeKeyGenVrfCmd
       & ( id
             . Vary.on
               ( \FormatBech32 ->
-                  fromEitherIOCli @(FileError ()) $
-                    writeTextFile vkeyFile $
-                      serialiseToBech32 vkey
+                  fromEitherIOCli @(FileError ())
+                    $ writeTextFile vkeyFile
+                    $ serialiseToBech32 vkey
               )
             . Vary.on
               ( \FormatTextEnvelope ->
-                  fromEitherIOCli @(FileError ()) $
-                    writeLazyByteStringFile vkeyFile $
-                      textEnvelopeToJSON (Just vkeyDesc) vkey
+                  fromEitherIOCli @(FileError ())
+                    $ writeLazyByteStringFile vkeyFile
+                    $ textEnvelopeToJSON (Just vkeyDesc) vkey
               )
             $ Vary.exhaustiveCase
         )
@@ -239,7 +239,7 @@ runNodeKeyGenBLSCmd
             . Vary.on
               ( \FormatBech32 -> do
                   fromEitherIOCli @(FileError ())
-                    . writeTextFileWithOwnerPermissions skeyFile
+                    . writeSigningKeyText skeyFile
                     $ serialiseToBech32 skey
                   fromEitherIOCli @(FileError ())
                     . writeTextFile vkeyFile
@@ -248,7 +248,7 @@ runNodeKeyGenBLSCmd
             . Vary.on
               ( \FormatTextEnvelope -> do
                   fromEitherIOCli @(FileError ())
-                    . writeLazyByteStringFileWithOwnerPermissions skeyFile
+                    . writeSigningKeyLazyByteString skeyFile
                     $ textEnvelopeToJSON Nothing skey
                   fromEitherIOCli @(FileError ())
                     . writeLazyByteStringFile vkeyFile
@@ -263,22 +263,6 @@ runNodeKeyHashVrfCmd
   -> CIO e ()
 runNodeKeyHashVrfCmd
   Cmd.NodeKeyHashVRFCmdArgs
-    { vkeySource
-    , mOutFile
-    } = do
-    vkey <-
-      readVerificationKeyOrFile vkeySource
-
-    let hexKeyHash = serialiseToRawBytesHex (verificationKeyHash vkey)
-
-    fromEitherIOCli @(FileError ()) $
-      writeByteStringOutput mOutFile hexKeyHash
-
-runNodeKeyHashBlsCmd
-  :: Cmd.NodeKeyHashBLSCmdArgs
-  -> CIO e ()
-runNodeKeyHashBlsCmd
-  Cmd.NodeKeyHashBLSCmdArgs
     { vkeySource
     , mOutFile
     } = do
@@ -313,9 +297,9 @@ runNodeNewCounterCmd
                   castVerificationKey extendedStakePoolVKey
             )
 
-    fromEitherIOCli @(FileError ()) $
-      writeLazyByteStringFile (onlyOut mOutFile) $
-        textEnvelopeToJSON Nothing ocertIssueCounter
+    fromEitherIOCli @(FileError ())
+      $ writeLazyByteStringFile (onlyOut mOutFile)
+      $ textEnvelopeToJSON Nothing ocertIssueCounter
 
 runNodeIssueOpCertCmd
   :: ()
@@ -353,13 +337,13 @@ runNodeIssueOpCertCmd
 
     -- Write the counter first, to reduce the chance of ending up with
     -- a new cert but without updating the counter.
-    fromEitherIOCli @(FileError ()) $
-      writeLazyByteStringFile (onlyOut operationalCertificateCounterFile) $
-        textEnvelopeToJSON (Just $ ocertCtrDesc $ getCounter nextOcertCtr) nextOcertCtr
+    fromEitherIOCli @(FileError ())
+      $ writeLazyByteStringFile (onlyOut operationalCertificateCounterFile)
+      $ textEnvelopeToJSON (Just $ ocertCtrDesc $ getCounter nextOcertCtr) nextOcertCtr
 
-    fromEitherIOCli @(FileError ()) $
-      writeLazyByteStringFile outFile $
-        textEnvelopeToJSON Nothing ocert
+    fromEitherIOCli @(FileError ())
+      $ writeLazyByteStringFile outFile
+      $ textEnvelopeToJSON Nothing ocert
    where
     getCounter :: OperationalCertificateIssueCounter -> Word64
     getCounter (OperationalCertificateIssueCounter n _) = n
@@ -418,3 +402,20 @@ readColdVerificationKeyOrFile coldVerKeyOrFile =
             (AnyStakePoolNormalVerificationKey . castVerificationKey)
         ]
         fp
+
+-- | Write a signing key given with @--signing-key-file@ with owner-only
+-- permissions and atomic replacement, see
+-- 'writeLazyByteStringFileWithOwnerPermissions', or one given with
+-- @--signing-key-file-in-place@ into the file itself, see
+-- 'writeLazyByteStringFile'.
+writeSigningKeyLazyByteString
+  :: SigningKeyOutput -> LBS.ByteString -> IO (Either (FileError ()) ())
+writeSigningKeyLazyByteString = \case
+  SigningKeyToFile file -> writeLazyByteStringFileWithOwnerPermissions file
+  SigningKeyToFileInPlace file -> writeLazyByteStringFile file
+
+-- | Like 'writeSigningKeyLazyByteString', for a signing key as text.
+writeSigningKeyText :: SigningKeyOutput -> Text -> IO (Either (FileError ()) ())
+writeSigningKeyText = \case
+  SigningKeyToFile file -> writeTextFileWithOwnerPermissions file
+  SigningKeyToFileInPlace file -> writeTextFile file

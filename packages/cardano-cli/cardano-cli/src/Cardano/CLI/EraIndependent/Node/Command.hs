@@ -10,7 +10,6 @@ module Cardano.CLI.EraIndependent.Node.Command
   , NodeKeyGenVRFCmdArgs (..)
   , NodeKeyGenBLSCmdArgs (..)
   , NodeKeyHashVRFCmdArgs (..)
-  , NodeKeyHashBLSCmdArgs (..)
   , NodeNewCounterCmdArgs (..)
   , NodeIssueOpCertCmdArgs (..)
   )
@@ -30,7 +29,6 @@ data NodeCmds
   | NodeKeyGenVRFCmd !NodeKeyGenVRFCmdArgs
   | NodeKeyGenBLSCmd !NodeKeyGenBLSCmdArgs
   | NodeKeyHashVRFCmd !NodeKeyHashVRFCmdArgs
-  | NodeKeyHashBLSCmd !NodeKeyHashBLSCmdArgs
   | NodeNewCounterCmd !NodeNewCounterCmdArgs
   | NodeIssueOpCertCmd !NodeIssueOpCertCmdArgs
   deriving Show
@@ -48,7 +46,7 @@ data NodeKeyGenKESCmdArgs
   = NodeKeyGenKESCmdArgs
   { keyOutputFormat :: !(Vary [FormatBech32, FormatTextEnvelope])
   , vkeyFile :: !(VerificationKeyFile Out)
-  , skeyFile :: !(SigningKeyFile Out)
+  , skeyFile :: !SigningKeyOutput
   }
   deriving Show
 
@@ -56,7 +54,7 @@ data NodeKeyGenVRFCmdArgs
   = NodeKeyGenVRFCmdArgs
   { keyOutputFormat :: !(Vary [FormatBech32, FormatTextEnvelope])
   , vkeyFile :: !(VerificationKeyFile Out)
-  , skeyFile :: !(SigningKeyFile Out)
+  , skeyFile :: !SigningKeyOutput
   }
   deriving Show
 
@@ -64,20 +62,13 @@ data NodeKeyGenBLSCmdArgs
   = NodeKeyGenBLSCmdArgs
   { keyOutputFormat :: !(Vary [FormatBech32, FormatTextEnvelope])
   , vkeyFile :: !(VerificationKeyFile Out)
-  , skeyFile :: !(SigningKeyFile Out)
+  , skeyFile :: !SigningKeyOutput
   }
   deriving Show
 
 data NodeKeyHashVRFCmdArgs
   = NodeKeyHashVRFCmdArgs
   { vkeySource :: !(VerificationKeyOrFile VrfKey)
-  , mOutFile :: !(Maybe (File () Out))
-  }
-  deriving Show
-
-data NodeKeyHashBLSCmdArgs
-  = NodeKeyHashBLSCmdArgs
-  { vkeySource :: !(VerificationKeyOrFile BlsKey)
   , mOutFile :: !(Maybe (File () Out))
   }
   deriving Show
@@ -111,6 +102,5 @@ renderNodeCmds = \case
   NodeKeyGenVRFCmd{} -> "node key-gen-VRF"
   NodeKeyGenBLSCmd{} -> "node key-gen-BLS"
   NodeKeyHashVRFCmd{} -> "node key-hash-VRF"
-  NodeKeyHashBLSCmd{} -> "node key-hash-BLS"
   NodeNewCounterCmd{} -> "node new-counter"
   NodeIssueOpCertCmd{} -> "node issue-op-cert"

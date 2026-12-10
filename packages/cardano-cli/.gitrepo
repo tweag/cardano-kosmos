@@ -4,7 +4,7 @@
 ; maintained by dude; run `dude help` for the workflow.
 ;
 [subrepo]
-	remote = git@github.com:tweag/cardano-cli.git
-	branch = 564e5ea909aeff76d93a912ea4d9646e8532aba6
-	commit = 564e5ea909aeff76d93a912ea4d9646e8532aba6
-	tree = ec6ce86e8551b54c8e56f11d6e955e844d672aa6
+	remote = git@github.com:IntersectMBO/cardano-cli.git
+	branch = f4c574982ca68effd3887134d09e2a68026e49a0
+	commit = f4c574982ca68effd3887134d09e2a68026e49a0
+	tree = 07c158d357ce2c1d442f8785da064521ecaf1bba

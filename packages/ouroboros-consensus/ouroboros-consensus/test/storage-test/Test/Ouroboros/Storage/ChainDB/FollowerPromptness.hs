@@ -27,6 +27,7 @@ import Control.Tracer (Tracer, contramapM, mkTracer, traceWith)
 import Data.Foldable (for_)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
+import Data.Maybe.Strict (StrictMaybe (SNothing))
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Time.Clock (secondsToDiffTime)
@@ -160,7 +161,7 @@ runFollowerPromptnessTest FollowerPromptnessTestSetup{..} = withRegistry \regist
           Chain.RollBack _ -> pure ()
 
   -- Add all blocks to the ChainDB.
-  let addBlock = ChainDB.addBlock_ chainDB Punishment.noPunishment
+  let addBlock = ChainDB.addBlock_ chainDB Punishment.noPunishment SNothing
   for_ chainUpdates \case
     AddBlock blk -> addBlock blk
     SwitchFork _ blks -> for_ blks addBlock

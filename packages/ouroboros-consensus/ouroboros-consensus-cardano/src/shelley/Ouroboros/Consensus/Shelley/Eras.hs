@@ -19,6 +19,7 @@ module Ouroboros.Consensus.Shelley.Eras
 
     -- * Shelley-based era
   , ConwayEraGovDict (..)
+  , LeiosEraDict (..)
   , ShelleyBasedEra (..)
 
     -- * Convenience functions
@@ -38,7 +39,7 @@ import qualified Cardano.Ledger.Api as L
 import Cardano.Ledger.Babbage (ApplyTxError (BabbageApplyTxError), BabbageEra)
 import qualified Cardano.Ledger.Babbage.Rules as Babbage
 import Cardano.Ledger.BaseTypes
-import Cardano.Ledger.Binary (DecCBOR, EncCBOR)
+import Cardano.Ledger.Binary (Annotator, DecCBOR, EncCBOR)
 import Cardano.Ledger.Conway (ApplyTxError (ConwayApplyTxError), ConwayEra)
 import qualified Cardano.Ledger.Conway.Governance as CG
 import qualified Cardano.Ledger.Conway.Rules as Conway
@@ -46,8 +47,13 @@ import qualified Cardano.Ledger.Conway.Rules as SL
   ( ConwayLedgerPredFailure (..)
   )
 import qualified Cardano.Ledger.Conway.State as CG
-import Cardano.Ledger.Dijkstra (ApplyTxError (DijkstraApplyTxError), DijkstraEra)
-import Cardano.Ledger.Dijkstra.BlockBody (leiosCertBlockBodyL)
+import Cardano.Ledger.Dijkstra
+  ( ApplyTxError (DijkstraApplyTxError)
+  , DijkstraApplyBlock
+  , DijkstraEra
+  )
+import Cardano.Ledger.Dijkstra.BlockBody (DijkstraEraBlockBody)
+import Cardano.Ledger.Dijkstra.PParams (DijkstraEraPParams)
 import qualified Cardano.Ledger.Dijkstra.Rules as Dijkstra
 import qualified Cardano.Ledger.Dijkstra.Rules as SL
   ( DijkstraLedgerPredFailure (..)
@@ -58,8 +64,9 @@ import qualified Cardano.Ledger.Shelley.API as SL
 import qualified Cardano.Ledger.Shelley.LedgerState as SL
 import qualified Cardano.Ledger.Shelley.Rules as SL
 import qualified Cardano.Ledger.Shelley.Transition as SL
+import qualified Cardano.Protocol.Leios.BlockHeader as LeiosLedger
 import Control.Monad.Except
-import Control.State.Transition (PredicateFailure)
+import Control.State.Transition (PredicateFailure, ValidationPolicy (ValidateAll))
 import Data.Data (Proxy (Proxy))
 import Data.List.NonEmpty (NonEmpty ((:|)))
 import qualified Data.List.NonEmpty as NE
@@ -119,6 +126,8 @@ class
   , NoThunks (Core.TranslationContext era)
   , ToCBOR (Core.TranslationContext era)
   , FromCBOR (Core.TranslationContext era)
+  , EncCBOR (SL.MempoolTx era)
+  , DecCBOR (Annotator (SL.MempoolTx era))
   ) =>
   ShelleyBasedEra era
   where
@@ -137,6 +146,9 @@ class
   -- | Whether the era has an instance of 'CG.ConwayEraGov'
   getConwayEraGovDict :: proxy era -> Maybe (ConwayEraGovDict era)
 
+  -- | The 'LeiosEraDict' of the era, if the era supports Leios.
+  getLeiosEraDict :: proxy era -> Maybe (LeiosEraDict era)
+
   mkEraMkMempoolApplyTxError ::
     proxy era -> Maybe (Text -> SL.ApplyTxError era)
 
@@ -146,14 +158,23 @@ class
   getShelleyEraPerasRoundLength :: proxy era -> PerasEnabled PerasRoundLength
   getShelleyEraPerasRoundLength _ = NoPerasEnabled
 
-  -- | Whether this block body carries a Leios certificate.
-  --
-  -- Eras that don't support Leios define this as
-  -- 'defaultBlockBodyContainsLeiosCert'.
-  blockBodyContainsLeiosCert :: Core.BlockBody era -> Bool
-
 data ConwayEraGovDict era where
   ConwayEraGovDict :: (CG.ConwayEraGov era, CG.ConwayEraCertState era) => ConwayEraGovDict era
+
+-- | What the Leios protocol needs to know about an era. Only an era that
+-- supports Leios has one.
+data LeiosEraDict era where
+  LeiosEraDict ::
+    ( SafeToHash (Core.Tx TopTx era)
+    , HashAnnotated (Core.Tx TopTx era) EraIndependentTx
+    , DecCBOR (Annotator (Core.Tx TopTx era))
+    , DijkstraEraBlockBody era
+    , DijkstraApplyBlock (LeiosLedger.Header StandardCrypto) era
+    , DijkstraEraPParams era
+    , Show (Dijkstra.EbPredFailure era)
+    , Core.InjectRuleFailure "BBODY" Dijkstra.DijkstraBbodyPredFailure era
+    ) =>
+    LeiosEraDict era
 
 isBeforeConway :: forall era. L.Era era => Proxy era -> Bool
 isBeforeConway _ =
@@ -175,7 +196,8 @@ defaultApplyShelleyBasedTx ::
     )
 defaultApplyShelleyBasedTx globals ledgerEnv mempoolState _wti tx =
   liftEither $
-    SL.applyTxWithFullValidation
+    SL.internalApplyTxWithValidation
+      ValidateAll
       globals
       ledgerEnv
       mempoolState
@@ -184,68 +206,70 @@ defaultApplyShelleyBasedTx globals ledgerEnv mempoolState _wti tx =
 defaultGetConwayEraGovDict :: proxy era -> Maybe (ConwayEraGovDict era)
 defaultGetConwayEraGovDict _ = Nothing
 
-defaultBlockBodyContainsLeiosCert :: Core.BlockBody era -> Bool
-defaultBlockBodyContainsLeiosCert _ = False
+defaultGetLeiosEraDict :: proxy era -> Maybe (LeiosEraDict era)
+defaultGetLeiosEraDict _ = Nothing
 
 instance ShelleyBasedEra ShelleyEra where
   applyShelleyBasedTx = defaultApplyShelleyBasedTx
 
   getConwayEraGovDict = defaultGetConwayEraGovDict
 
-  mkEraMkMempoolApplyTxError _prx = Nothing
+  getLeiosEraDict = defaultGetLeiosEraDict
 
-  blockBodyContainsLeiosCert = defaultBlockBodyContainsLeiosCert
+  mkEraMkMempoolApplyTxError _prx = Nothing
 
 instance ShelleyBasedEra AllegraEra where
   applyShelleyBasedTx = defaultApplyShelleyBasedTx
 
   getConwayEraGovDict = defaultGetConwayEraGovDict
 
-  mkEraMkMempoolApplyTxError _prx = Nothing
+  getLeiosEraDict = defaultGetLeiosEraDict
 
-  blockBodyContainsLeiosCert = defaultBlockBodyContainsLeiosCert
+  mkEraMkMempoolApplyTxError _prx = Nothing
 
 instance ShelleyBasedEra MaryEra where
   applyShelleyBasedTx = defaultApplyShelleyBasedTx
 
   getConwayEraGovDict = defaultGetConwayEraGovDict
 
-  mkEraMkMempoolApplyTxError _prx = Nothing
+  getLeiosEraDict = defaultGetLeiosEraDict
 
-  blockBodyContainsLeiosCert = defaultBlockBodyContainsLeiosCert
+  mkEraMkMempoolApplyTxError _prx = Nothing
 
 instance ShelleyBasedEra AlonzoEra where
   applyShelleyBasedTx = applyAlonzoBasedTx
 
   getConwayEraGovDict = defaultGetConwayEraGovDict
 
-  mkEraMkMempoolApplyTxError _prx = Nothing
+  getLeiosEraDict = defaultGetLeiosEraDict
 
-  blockBodyContainsLeiosCert = defaultBlockBodyContainsLeiosCert
+  mkEraMkMempoolApplyTxError _prx = Nothing
 
 instance ShelleyBasedEra BabbageEra where
   applyShelleyBasedTx = applyAlonzoBasedTx
 
   getConwayEraGovDict = defaultGetConwayEraGovDict
 
-  mkEraMkMempoolApplyTxError _prx = Nothing
+  getLeiosEraDict = defaultGetLeiosEraDict
 
-  blockBodyContainsLeiosCert = defaultBlockBodyContainsLeiosCert
+  mkEraMkMempoolApplyTxError _prx = Nothing
 
 instance ShelleyBasedEra ConwayEra where
   applyShelleyBasedTx = applyAlonzoBasedTx
 
   getConwayEraGovDict _ = Just ConwayEraGovDict
 
+  getLeiosEraDict = defaultGetLeiosEraDict
+
   mkEraMkMempoolApplyTxError _prx =
     Just $ \txt -> ConwayApplyTxError (NE.singleton (Conway.ConwayMempoolFailure txt))
-
-  blockBodyContainsLeiosCert = defaultBlockBodyContainsLeiosCert
 
 instance ShelleyBasedEra DijkstraEra where
   applyShelleyBasedTx = applyAlonzoBasedTx
 
   getConwayEraGovDict _ = Just ConwayEraGovDict
+
+  getLeiosEraDict _ = Just LeiosEraDict
 
   -- TODO we'll need to change the mini protocol (backwards-incompatibly?) to
   -- use MempoolFailure type family instead of just PredicateFailure type
@@ -253,8 +277,6 @@ instance ShelleyBasedEra DijkstraEra where
   mkEraMkMempoolApplyTxError _prx = Nothing
 
   getShelleyEraPerasRoundLength _ = PerasEnabled dijkstraPerasRoundLength
-
-  blockBodyContainsLeiosCert bb = isSJust (bb ^. leiosCertBlockBodyL)
 
 applyAlonzoBasedTx ::
   forall era.
@@ -283,8 +305,13 @@ applyAlonzoBasedTx globals ledgerEnv mempoolState wti tx = do
         intervenedTx
   pure (mempoolState', vtx)
  where
+  -- NOTE: Setting the flag re-encodes the whole transaction, even to the value
+  -- it already has. Most received transactions already claim to be valid, and
+  -- all of them do from Dijkstra on, so only a different flag is set.
   intervenedTx = case wti of
-    DoNotIntervene -> tx & Core.isPhase2ValidTxL .~ L.Phase2Valid
+    DoNotIntervene
+      | tx ^. Core.isPhase2ValidTxL == L.Phase2Valid -> tx
+      | otherwise -> tx & Core.isPhase2ValidTxL .~ L.Phase2Valid
     Intervene -> tx
 
   handler e = case (wti, e) of

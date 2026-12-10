@@ -39,6 +39,7 @@ import Control.ResourceRegistry
 import Control.Tracer (nullTracer)
 import Data.Function (on)
 import Data.Functor (void)
+import Data.Maybe.Strict (StrictMaybe (SNothing))
 import Ouroboros.Consensus.Block
 import Ouroboros.Consensus.Config
 import Ouroboros.Consensus.Genesis.Governor (gddWatcher)
@@ -107,7 +108,7 @@ run = withRegistry \registry -> do
     varGetLoEFragment
 
   chainDB <- openChainDB registry (join $ readTVarIO varGetLoEFragment)
-  let addBlk = ChainDB.addBlock_ chainDB Punishment.noPunishment
+  let addBlk = ChainDB.addBlock_ chainDB Punishment.noPunishment SNothing
 
   chainSyncHandles <- atomically newChainSyncClientHandleCollection
 

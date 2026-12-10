@@ -33,9 +33,6 @@ module Ouroboros.Consensus.Byron.Ledger.Mempool
     -- * Low-level API (primarily for testing)
   , fromMempoolPayload
   , toMempoolPayload
-
-    -- * Auxiliary functions
-  , countByronGenTxs
   ) where
 
 import qualified Cardano.Chain.Block as CC
@@ -44,6 +41,7 @@ import qualified Cardano.Chain.Delegation as Delegation
 import qualified Cardano.Chain.MempoolPayload as CC
 import qualified Cardano.Chain.UTxO as Utxo
 import qualified Cardano.Chain.Update as Update
+import qualified Cardano.Chain.Update.Validation.Interface as UPI
 import qualified Cardano.Chain.ValidationMode as CC
 import Cardano.Crypto (hashDecoded)
 import qualified Cardano.Crypto as CC
@@ -69,7 +67,6 @@ import Data.ByteString (ByteString)
 import qualified Data.ByteString as Strict
 import qualified Data.ByteString.Lazy as Lazy
 import Data.ByteString.Short (ShortByteString)
-import Data.Maybe (maybeToList)
 import qualified Data.Measure as Measure
 import Data.Word
 import GHC.Generics (Generic)
@@ -142,6 +139,13 @@ instance LedgerSupportsMempool ByronBlock where
   getTransactionKeySets _ = emptyLedgerTables
 
   mkMempoolApplyTxError = nothingMkMempoolApplyTxError
+  txLeiosMemoizedHashAndBytes = nothingTxLeiosMemoizedHashAndBytes
+  tickedLedgerMajorProtocolVersionWord16 =
+    MkVersionWord16
+      . Update.pvMajor
+      . UPI.adoptedProtocolVersion
+      . CC.cvsUpdateState
+      . tickedByronLedgerState
 
 instance TxLimits ByronBlock where
   type TxMeasurePhase1 ByronBlock = IgnoringOverflow ByteSize32
@@ -224,21 +228,6 @@ instance ConvertRawTxId (GenTx ByronBlock) where
 instance HasRawTxId (TxId (GenTx ByronBlock)) where
   type RawTxId (TxId (GenTx ByronBlock)) = ShortByteString
   getRawTxId = toRawTxIdHash
-
-instance HasTxs ByronBlock where
-  extractTxs blk = case byronBlockRaw blk of
-    -- EBBs don't contain transactions
-    CC.ABOBBoundary _ebb -> []
-    CC.ABOBBlock regularBlk ->
-      fromMempoolPayload
-        <$> maybeToList proposal <> votes <> dlgs <> txs
-     where
-      body = CC.blockBody regularBlk
-
-      txs = CC.MempoolTx <$> Utxo.aUnTxPayload (CC.bodyTxPayload body)
-      proposal = CC.MempoolUpdateProposal <$> Update.payloadProposal (CC.bodyUpdatePayload body)
-      votes = CC.MempoolUpdateVote <$> Update.payloadVotes (CC.bodyUpdatePayload body)
-      dlgs = CC.MempoolDlg <$> Delegation.getPayload (CC.bodyDlgPayload body)
 
 {-------------------------------------------------------------------------------
   Conversion to and from 'AMempoolPayload'
@@ -391,11 +380,3 @@ encodeByronApplyTxError = toByronCBOR
 
 decodeByronApplyTxError :: Decoder s (ApplyTxErr ByronBlock)
 decodeByronApplyTxError = fromByronCBOR
-
-{-------------------------------------------------------------------------------
-  Auxiliary functions
--------------------------------------------------------------------------------}
-
--- | Count all (generalized) transactions in the block
-countByronGenTxs :: ByronBlock -> Word64
-countByronGenTxs = fromIntegral . length . extractTxs

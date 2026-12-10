@@ -38,12 +38,13 @@ module Test.ThreadNet.Network
   , TestOutput (..)
   ) where
 
+import Cardano.Network.Diffusion.Configuration (defaultNodeTxSubmissionConfig)
 import Cardano.Network.NodeToNode
   ( ConnectionId (..)
   , ExpandedInitiatorContext (..)
   , IsBigLedgerPeer (..)
   , ResponderContext (..)
-  , defaultMiniProtocolParameters
+  , mkDefaultMiniProtocolParameters
   )
 import Cardano.Network.PeerSelection
   ( PeerTrustable (..)
@@ -67,6 +68,7 @@ import qualified Data.List.NonEmpty as NE
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Maybe
+import Data.Maybe.Strict (StrictMaybe (SNothing))
 import Data.Set (Set)
 import qualified Data.Set as Set
 import qualified Data.Typeable as Typeable
@@ -88,11 +90,18 @@ import Ouroboros.Consensus.Ledger.Inspect
 import Ouroboros.Consensus.Ledger.SupportsMempool
 import Ouroboros.Consensus.Ledger.SupportsProtocol
 import Ouroboros.Consensus.Ledger.Tables.Utils
+import Ouroboros.Consensus.Leios.Acquisitions (LeiosAcquisitions (..), newLeiosAcquisitions)
+import Ouroboros.Consensus.Leios.Cert (LeiosClaim)
+import Ouroboros.Consensus.Leios.NewValidClaims (NewLeiosValidClaims (..), mkNewLeiosValidClaims)
+import Ouroboros.Consensus.Leios.Protocol (LeiosAnnouncement)
 import Ouroboros.Consensus.Leios.Types (LeiosPoint, LeiosVote)
 import Ouroboros.Consensus.Mempool
 import qualified Ouroboros.Consensus.MiniProtocol.ChainSync.Client as CSClient
 import qualified Ouroboros.Consensus.MiniProtocol.ChainSync.Client.HistoricityCheck as HistoricityCheck
 import qualified Ouroboros.Consensus.MiniProtocol.ChainSync.Client.InFutureCheck as InFutureCheck
+import Ouroboros.Consensus.MiniProtocol.LeiosNotify.Client.Announcements.Validation
+  ( defaultLeiosAnnouncementAgeLimits
+  )
 import Ouroboros.Consensus.MiniProtocol.LeiosNotify.Type (LeiosNotify)
 import Ouroboros.Consensus.MiniProtocol.ObjectDiffusion.PerasCert (PerasCertDiffusion)
 import Ouroboros.Consensus.MiniProtocol.ObjectDiffusion.PerasVote (PerasVoteDiffusion)
@@ -748,6 +757,8 @@ runThreadNetwork
       Tracer m (ChainDB.TracePipeliningEvent blk) ->
       NodeDBs (StrictTMVar m MockFS) ->
       LeiosDbHandle m ->
+      LeiosAcquisitions m ->
+      (LeiosClaim -> LeiosAnnouncement -> STM m ()) ->
       CoreNodeId ->
       ChainDbArgs Identity m blk
     mkArgs
@@ -761,6 +772,8 @@ runThreadNetwork
       pipeliningTracer
       nodeDBs
       leiosDB
+      leiosAcquisitions
+      onNewLeiosValidClaim
       _coreNodeId =
         let args =
               fromMinimalChainDbArgs
@@ -792,6 +805,8 @@ runThreadNetwork
                   (cdbsArgs args)
                     { -- TODO: Vary cdbsGcDelay, cdbsGcInterval, cdbsBlockToAddSize
                       cdbsGcDelay = 0
+                    , cdbsSubscribeLeiosAcquisitions = subscribeLeiosAcquisitions leiosAcquisitions
+                    , cdbsOnNewLeiosValidClaim = onNewLeiosValidClaim
                     , cdbsTracer = instrumentationTracer <> nullDebugTracer
                     }
               }
@@ -870,6 +885,8 @@ runThreadNetwork
           headerAddTracer = wrapTracer $ nodeEventsHeaderAdds nodeInfoEvents
           pipeliningTracer = nodeEventsPipelining nodeInfoEvents
       leiosDB <- newLeiosDBInMemory
+      leiosAcquisitions <- newLeiosAcquisitions
+      newLeiosValidClaims <- mkNewLeiosValidClaims
       let chainDbArgs =
             mkArgs
               registry
@@ -882,6 +899,8 @@ runThreadNetwork
               pipeliningTracer
               nodeInfoDBs
               leiosDB
+              leiosAcquisitions
+              (recordNewLeiosValidClaim newLeiosValidClaims)
               coreNodeId
       chainDB <-
         snd
@@ -957,7 +976,9 @@ runThreadNetwork
                 -- ChainDB will reject it as invalid, and
                 -- 'Test.ThreadNet.General.prop_general' will eventually fail
                 -- because of a block rejection.
-                void $ ChainDB.addBlock chainDB InvalidBlockPunishment.noPunishment ebb
+                --
+                -- Only Byron has EBBs, and Byron has no Leios.
+                void $ ChainDB.addBlock chainDB InvalidBlockPunishment.noPunishment SNothing ebb
                 pure forged
 
       -- This variable holds the number of the earliest slot in which the
@@ -1043,8 +1064,12 @@ runThreadNetwork
             Seed s -> mkStdGen s
           (kaRng, rng') = splitGen rng
           (gsmRng, rng'') = splitGen rng'
-          (psRng, chainSyncRng) = splitGen rng''
+          (psRng, rng''') = splitGen rng''
+          (lfRng, chainSyncRng) = splitGen rng'''
       publicPeerSelectionStateVar <- makePublicPeerSelectionStateVar
+      -- Only recorded: the ChainDB is not given it, so it always delays
+      -- snapshots, as by default.
+      hasBeenCaughtUp <- GSM.newHasBeenCaughtUp
       let nodeKernelArgs =
             NodeKernelArgs
               { tracers
@@ -1067,7 +1092,13 @@ runThreadNetwork
               , mempoolTimeoutConfig = Nothing
               , keepAliveRng = kaRng
               , peerSharingRng = psRng
-              , miniProtocolParameters = defaultMiniProtocolParameters
+              , leiosAcquisitions
+              , nextNewLeiosValidClaims = consumeNewLeiosValidClaims newLeiosValidClaims
+              , leiosFetchRng = lfRng
+              , leiosTxCacheSalt = (0, 1) -- Deterministic simulation fixture.
+              , leiosAnnouncementAgeLimits = defaultLeiosAnnouncementAgeLimits
+              , miniProtocolParameters =
+                  mkDefaultMiniProtocolParameters txLogicVersion defaultNodeTxSubmissionConfig
               , blockFetchConfiguration =
                   BlockFetchConfiguration
                     { bfcMaxConcurrencyBulkSync = 1
@@ -1090,6 +1121,7 @@ runThreadNetwork
                           , hasMarkerFile = pure False
                           }
                     , gsmMinCaughtUpDuration = 0
+                    , gsmHasBeenCaughtUp = hasBeenCaughtUp
                     }
               , getUseBootstrapPeers = pure DontUseBootstrapPeers
               , publicPeerSelectionStateVar
@@ -1128,7 +1160,7 @@ runThreadNetwork
               -- The purpose of this test is not testing protocols, so
               -- returning constant empty list is fine if we have thorough
               -- tests about the peer sharing protocol itself.
-              (NTN.mkHandlers nodeKernelArgs nodeKernel txLogicVersion)
+              (NTN.mkHandlers nodeKernelArgs nodeKernel)
 
       -- Create a 'ReadOnlyForker' to be used in 'forkTxProducer'. This function
       -- needs the read-only forker to elaborate a complete UTxO set to generate
@@ -1834,7 +1866,7 @@ type LimitedApp' m addr blk =
     (AnyMessage KeepAlive)
     (AnyMessage (PeerSharing addr))
     (AnyMessage (LeiosNotify LeiosPoint (Header blk) LeiosVote))
-    -- The annotated LeiosFetch codec needs the bytes, too.
+    -- The annotated LeiosFetch codec needs the bytes.
     Lazy.ByteString
     NodeToNodeInitiatorResult
     ()

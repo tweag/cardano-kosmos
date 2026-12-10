@@ -14,19 +14,25 @@
 -- each of the node's initiators:
 --
 -- - KeepAlive and PeerSharing with the servers a node runs;
--- - ChainSync by finding the intersection at genesis and then never sending a
---   header;
 -- - BlockFetch and TxSubmission by never saying anything, which is all the node
 --   sees of a peer with nothing to offer;
--- - LeiosNotify and LeiosFetch with whatever the test gives it.
+-- - ChainSync, LeiosNotify and LeiosFetch with whatever the test gives it.
 module Test.Consensus.Leios.Environment
-  ( EnvPeer (..)
+  ( ChainSyncStep (..)
+  , EnvChain
+  , EnvPeer (..)
   , LeiosFetchCodec
   , LeiosNotifyCodec
   , NodeVsEnvConnection (..)
+  , chainSyncServerOf
   , envLeiosFetchCodec
   , envLeiosNotifyCodec
+  , newEnvChain
+  , quietChainSyncServer
   , refusingLeiosFetchServer
+  , scriptedChainSyncServer
+  , serveChain
+  , silentLeiosFetchServer
   , withNodeVsEnvConnection
   ) where
 
@@ -41,20 +47,31 @@ import Cardano.Network.NodeToNode.Version (NodeToNodeVersion, NodeToNodeVersionD
 import Cardano.Network.PeerSelection.PeerTrustable (PeerTrustable (..))
 import Codec.CBOR.Read (DeserialiseFailure)
 import qualified Control.Concurrent.Class.MonadSTM.Strict as Strict
+import Control.Monad (when)
 import Control.Monad.IOSim (IOSim)
 import Control.Tracer (nullTracer)
 import Data.ByteString.Lazy (ByteString)
 import Data.Foldable (for_)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
+import qualified Data.Set as Set
 import Data.Traversable (for)
 import qualified Network.Mux as Mx
 import Network.Mux.Bearer.Queues (QueueChannel (..), queueChannelAsBearer)
-import Network.TypedProtocol.Codec (AnnotatedCodec, Codec)
+import Network.TypedProtocol.Codec (Codec)
 import Numeric.Natural (Natural)
-import Ouroboros.Consensus.Block (Header, Point, pattern BlockPoint, pattern GenesisPoint)
+import Ouroboros.Consensus.Block
+  ( Header
+  , Point
+  , blockNo
+  , blockSlot
+  , getHeader
+  , headerHash
+  , pattern BlockPoint
+  , pattern GenesisPoint
+  )
 import Ouroboros.Consensus.Config (configCodec)
-import Ouroboros.Consensus.Leios.Types (EndorserBlock, LeiosPoint, LeiosTx, LeiosVote)
+import Ouroboros.Consensus.Leios.Types (EndorserBlock, LeiosPoint, LeiosTx, LeiosVote, Serialised)
 import Ouroboros.Consensus.MiniProtocol.LeiosFetch.Server
   ( LeiosFetchRequestHandler (..)
   , leiosFetchServerPeer
@@ -69,13 +86,25 @@ import Ouroboros.Consensus.Util.IOLike
 import Ouroboros.Network.Block (Tip (..))
 import Ouroboros.Network.Channel (Channel)
 import Ouroboros.Network.ConnectionId (ConnectionId (..))
+import Ouroboros.Network.ConnectionManager.Types (DataFlow (..), Provenance (..))
 import Ouroboros.Network.Context
   ( ExpandedInitiatorContext (..)
   , ResponderContext (..)
   )
 import Ouroboros.Network.ControlMessage (ControlMessage (..))
-import Ouroboros.Network.Driver.Simple (runAnnotatedPeer, runPeer)
+import Ouroboros.Network.Driver.Simple (runPeer)
 import Ouroboros.Network.KeepAlive (keepAliveServer)
+import Ouroboros.Network.Mock.Chain (ChainUpdate (..))
+import qualified Ouroboros.Network.Mock.Chain as Chain
+import Ouroboros.Network.Mock.ProducerState
+  ( ChainProducerState (..)
+  , findFirstPoint
+  , followerInstruction
+  , initChainProducerState
+  , initFollower
+  , switchFork
+  , updateFollower
+  )
 import Ouroboros.Network.Mux
   ( MiniProtocol (..)
   , MiniProtocolCb (..)
@@ -97,6 +126,7 @@ import Ouroboros.Network.Protocol.ChainSync.Server
   ( ChainSyncServer (..)
   , ServerStIdle (..)
   , ServerStIntersect (..)
+  , ServerStNext (..)
   , chainSyncServerPeer
   )
 import Ouroboros.Network.Protocol.Handshake
@@ -120,11 +150,17 @@ type LeiosNotifyCodec s =
   Codec (LeiosNotify LeiosPoint (Header Blk) LeiosVote) DeserialiseFailure (IOSim s) ByteString
 
 type LeiosFetchCodec s =
-  AnnotatedCodec (LeiosFetch LeiosPoint EndorserBlock LeiosTx) DeserialiseFailure (IOSim s) ByteString
+  Codec
+    (LeiosFetch LeiosPoint (Serialised EndorserBlock) LeiosTx)
+    DeserialiseFailure
+    (IOSim s)
+    ByteString
 
 -- | What a peer runs for the Leios mini-protocols.
 data EnvPeer m = EnvPeer
-  { epLeiosNotifyServer :: Channel m ByteString -> m ()
+  { epChainSyncServer :: ChainSyncServer (Header Blk) (Point Blk) (Tip Blk) m ()
+  -- ^ Answers the node's ChainSync client.
+  , epLeiosNotifyServer :: Channel m ByteString -> m ()
   -- ^ Answers the node's client.
   , epLeiosNotifyClient :: Maybe (Channel m ByteString -> m ())
   -- ^ Talks to the node's server, if the test has the peer do so.
@@ -159,7 +195,7 @@ withNodeVsEnvConnection ::
   EnvPeer (IOSim s) ->
   (NodeVsEnvConnection (IOSim s) -> IOSim s a) ->
   IOSim s a
-withNodeVsEnvConnection nut addr envPeer body = do
+withNodeVsEnvConnection node addr envPeer body = withOnlyConnection node addr $ do
   nodeToPeer <- Strict.newTBQueueIO bearerQueueCapacity
   peerToNode <- Strict.newTBQueueIO bearerQueueCapacity
   let nodeBearer = queueChannelAsBearer sduSize QueueChannel{readQueue = peerToNode, writeQueue = nodeToPeer}
@@ -168,7 +204,7 @@ withNodeVsEnvConnection nut addr envPeer body = do
       peerConnId = ConnectionId{localAddress = addr, remoteAddress = nodeAddr}
   (bundle, version) <-
     concurrently
-      (runHandshakeClient nodeBearer nodeConnId handshakeArguments (nutVersions nut))
+      (runHandshakeClient nodeBearer nodeConnId handshakeArguments (nodeVersions node))
       (runHandshakeServer peerBearer peerConnId handshakeArguments peerVersions)
       >>= \case
         (Right (HandshakeNegotiationResult bundle version _), Right HandshakeNegotiationResult{}) ->
@@ -179,14 +215,14 @@ withNodeVsEnvConnection nut addr envPeer body = do
     publicPeerSelectionStateVar <- makePublicPeerSelectionStateVar
     newPeerSharingAPI
       publicPeerSelectionStateVar
-      (seedEnvPeerSharing (nutSeeds nut))
+      (seedEnvPeerSharing (nodeSeeds node))
       ps_POLICY_PEER_SHARE_STICKY_TIME
       ps_POLICY_PEER_SHARE_MAX_PEERS
   let protocols = getOuroborosApplication (fromOuroborosBundle bundle)
-      infos = mkMiniProtocolInfos (\_ _ -> Nothing) bundle
-      codecs = envCodecs nut version
-  nodeMux <- Mx.new Mx.nullTracers infos
-  peerMux <- Mx.new Mx.nullTracers infos
+      infos = mkMiniProtocolInfos (\_ _ -> Nothing) Outbound Duplex bundle
+      codecs = envCodecs node version
+  nodeMux <- Mx.new Mx.nullTracers Nothing infos
+  peerMux <- Mx.new Mx.nullTracers Nothing infos
   withAsync (Mx.run nodeMux nodeBearer) $ \_ ->
     withAsync (Mx.run peerMux peerBearer) $ \_ -> do
       for_ protocols $ \MiniProtocol{miniProtocolNum} ->
@@ -252,6 +288,22 @@ withNodeVsEnvConnection nut addr envPeer body = do
       Mx.stop peerMux
       pure result
 
+-- | Run the action as the node's only connection to the peer at the given
+-- address, as the diffusion layer would: two connections with the same
+-- 'ConnectionId' never run mini-protocols at the same time (see
+-- "Ouroboros.Network.ConnectionId#exclusivity"), and the node relies on that.
+withOnlyConnection :: NodeUnderTest (IOSim s) -> PeerAddr -> IOSim s a -> IOSim s a
+withOnlyConnection node addr = bracket_ connect disconnect
+ where
+  connect = atomically $ do
+    connected <- readTVar (nodeConnectedPeers node)
+    when (Set.member addr connected) $
+      throwSTM $
+        userError $
+          "the node connects to " <> show addr <> " while still connected to it"
+    writeTVar (nodeConnectedPeers node) (Set.insert addr connected)
+  disconnect = atomically $ modifyTVar (nodeConnectedPeers node) (Set.delete addr)
+
 -- | The node's own address.
 nodeAddr :: PeerAddr
 nodeAddr = PeerAddr 0
@@ -298,7 +350,11 @@ peerResponder ::
   IOSim s ((), Maybe ByteString)
 peerResponder codecs peerSharingAPI envPeer num chan
   | num == chainSyncMiniProtocolNum =
-      runPeer nullTracer (NTN.cChainSyncCodec codecs) chan (chainSyncServerPeer quietChainSyncServer)
+      runPeer
+        nullTracer
+        (NTN.cChainSyncCodec codecs)
+        chan
+        (chainSyncServerPeer (epChainSyncServer envPeer))
   | num == keepAliveMiniProtocolNum =
       runPeer nullTracer (NTN.cKeepAliveCodec codecs) chan (keepAliveServerPeer keepAliveServer)
   | num == peerSharingMiniProtocolNum =
@@ -321,23 +377,103 @@ peerResponder codecs peerSharingAPI envPeer num chan
 -- connection open longer than 135 seconds loses it. That is probably not what
 -- such a test intends, so it should serve a chain that grows instead.
 quietChainSyncServer :: ChainSyncServer (Header Blk) (Point Blk) (Tip Blk) (IOSim s) ()
-quietChainSyncServer = ChainSyncServer $ pure idle
+quietChainSyncServer = scriptedChainSyncServer []
+
+-- | What 'scriptedChainSyncServer' answers a request for the next update with.
+data ChainSyncStep
+  = -- | The header, which it reports as its tip.
+    SendRollForward (Header Blk)
+  | SendRollBackward (Point Blk) (Tip Blk)
+
+-- | A ChainSync server that finds the intersection at genesis, answers each
+-- request for the next update with the next step, and then never answers
+-- again.
+scriptedChainSyncServer ::
+  [ChainSyncStep] -> ChainSyncServer (Header Blk) (Point Blk) (Tip Blk) (IOSim s) ()
+scriptedChainSyncServer steps = ChainSyncServer $ pure idle
  where
   idle =
     ServerStIdle
-      { recvMsgRequestNext = pure $ Right $ atomically retry
+      { recvMsgRequestNext = pure $ case steps of
+          [] -> Right $ atomically retry
+          SendRollForward hdr : rest ->
+            Left $
+              SendMsgRollForward
+                hdr
+                (Tip (blockSlot hdr) (headerHash hdr) (blockNo hdr))
+                (scriptedChainSyncServer rest)
+          SendRollBackward point tip : rest ->
+            Left $ SendMsgRollBackward point tip (scriptedChainSyncServer rest)
       , recvMsgFindIntersect = \points ->
           pure $
             if any isGenesis points
-              then SendMsgIntersectFound GenesisPoint TipGenesis quietChainSyncServer
-              else SendMsgIntersectNotFound TipGenesis quietChainSyncServer
+              then SendMsgIntersectFound GenesisPoint TipGenesis (scriptedChainSyncServer steps)
+              else SendMsgIntersectNotFound TipGenesis (scriptedChainSyncServer steps)
       , recvMsgDoneClient = pure ()
       }
   isGenesis = \case
     GenesisPoint -> True
     BlockPoint{} -> False
 
--- | The codecs the peer speaks, which are the node's.
+-- | A chain a peer serves over ChainSync, which the test can change while the
+-- peer serves it.
+newtype EnvChain m = EnvChain (Strict.StrictTVar m (ChainProducerState Blk))
+
+-- | A chain of these blocks, oldest first.
+newEnvChain :: [Blk] -> IOSim s (EnvChain (IOSim s))
+newEnvChain blks =
+  EnvChain <$> Strict.newTVarIO (initChainProducerState (Chain.fromOldestFirst blks))
+
+-- | Serve these blocks instead, oldest first. If they do not extend the old
+-- chain, the peer rolls the node back, as a real peer would.
+serveChain :: EnvChain (IOSim s) -> [Blk] -> IOSim s ()
+serveChain (EnvChain var) blks =
+  atomically $ Strict.modifyTVar var $ switchFork (Chain.fromOldestFirst blks)
+
+-- | A ChainSync server of the chain, which says nothing once the node holds
+-- all of it, until the chain changes.
+--
+-- A real peer would say that it has no more headers for now, and ChainSync
+-- jumping stops relying on a peer that says so. But the node gives the peer
+-- only 10 seconds to say something, so a test must change the chain within
+-- that time to keep the connection.
+chainSyncServerOf ::
+  EnvChain (IOSim s) -> ChainSyncServer (Header Blk) (Point Blk) (Tip Blk) (IOSim s) ()
+chainSyncServerOf (EnvChain var) = ChainSyncServer $ idle <$> newFollower
+ where
+  newFollower = atomically $ do
+    (cps, r) <- initFollower GenesisPoint <$> Strict.readTVar var
+    Strict.writeTVar var cps
+    pure r
+
+  idle r =
+    ServerStIdle
+      { recvMsgRequestNext = Left <$> atomically (nextUpdate r)
+      , recvMsgFindIntersect = \points -> atomically $ do
+          cps <- Strict.readTVar var
+          case findFirstPoint points cps of
+            Nothing -> pure $ SendMsgIntersectNotFound (tipOf cps) (next r)
+            Just point -> do
+              let cps' = updateFollower r point cps
+              Strict.writeTVar var cps'
+              pure $ SendMsgIntersectFound point (tipOf cps') (next r)
+      , recvMsgDoneClient = pure ()
+      }
+
+  next = ChainSyncServer . pure . idle
+
+  nextUpdate r = do
+    cps <- Strict.readTVar var
+    case followerInstruction r cps of
+      Nothing -> retry
+      Just (update, cps') -> do
+        Strict.writeTVar var cps'
+        pure $ case update of
+          AddBlock blk -> SendMsgRollForward (getHeader blk) (tipOf cps') (next r)
+          RollBack point -> SendMsgRollBackward point (tipOf cps') (next r)
+
+  tipOf = Chain.headTip . chainState
+
 -- | The node's codecs, at every mini-protocol's bytes.
 type NodeCodecs s =
   NTN.Codecs
@@ -358,23 +494,31 @@ type NodeCodecs s =
     ByteString
 
 envCodecs :: NodeUnderTest (IOSim s) -> NodeToNodeVersion -> NodeCodecs s
-envCodecs nut =
+envCodecs node =
   NTN.defaultCodecs
-    (configCodec (nutTopLevelConfig nut))
+    (configCodec (nodeTopLevelConfig node))
     ()
     (const encodePeerAddr)
     (const decodePeerAddr)
 
 envLeiosNotifyCodec :: NodeUnderTest (IOSim s) -> LeiosNotifyCodec s
-envLeiosNotifyCodec nut = NTN.cLeiosNotifyCodec (envCodecs nut maxBound)
+envLeiosNotifyCodec node = NTN.cLeiosNotifyCodec (envCodecs node maxBound)
 
 envLeiosFetchCodec :: NodeUnderTest (IOSim s) -> LeiosFetchCodec s
-envLeiosFetchCodec nut = NTN.cLeiosFetchCodec (envCodecs nut maxBound)
+envLeiosFetchCodec node = NTN.cLeiosFetchCodec (envCodecs node maxBound)
+
+-- | A LeiosFetch server that never replies, as a peer that offers what it then
+-- does not serve.
+silentLeiosFetchServer :: NodeUnderTest (IOSim s) -> Channel (IOSim s) ByteString -> IOSim s ()
+silentLeiosFetchServer node chan =
+  fst <$> runPeer nullTracer (envLeiosFetchCodec node) chan (leiosFetchServerPeer silent)
+ where
+  silent = MkLeiosFetchRequestHandler $ \_request -> atomically retry
 
 -- | A LeiosFetch server that disconnects a client that sends any request.
 refusingLeiosFetchServer :: NodeUnderTest (IOSim s) -> Channel (IOSim s) ByteString -> IOSim s ()
-refusingLeiosFetchServer nut chan =
-  fst <$> runAnnotatedPeer nullTracer (envLeiosFetchCodec nut) chan (leiosFetchServerPeer refuse)
+refusingLeiosFetchServer node chan =
+  fst <$> runPeer nullTracer (envLeiosFetchCodec node) chan (leiosFetchServerPeer refuse)
  where
   refuse = MkLeiosFetchRequestHandler $ \_request ->
     throwIO $ userError "the environment's LeiosFetch server serves nothing"

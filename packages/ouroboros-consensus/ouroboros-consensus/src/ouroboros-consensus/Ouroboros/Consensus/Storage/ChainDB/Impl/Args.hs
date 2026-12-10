@@ -25,11 +25,14 @@ import Ouroboros.Consensus.Config
 import Ouroboros.Consensus.Ledger.Abstract
 import Ouroboros.Consensus.Ledger.Extended
 import Ouroboros.Consensus.Ledger.SupportsProtocol
-import Ouroboros.Consensus.Protocol.Abstract
+import Ouroboros.Consensus.Leios.Acquisitions (LeiosAcquisition)
+import Ouroboros.Consensus.Leios.Cert (LeiosClaim)
+import Ouroboros.Consensus.Leios.Protocol (LeiosAnnouncement)
 import Ouroboros.Consensus.Storage.ChainDB.API
   ( GetLoEFragment
   , LoE (LoEDisabled)
   )
+import Ouroboros.Consensus.Storage.ChainDB.Impl.Leios (leiosBlockInfo)
 import Ouroboros.Consensus.Storage.ChainDB.Impl.Types
   ( TraceEvent (..)
   )
@@ -94,8 +97,28 @@ data ChainDbSpecificArgs f m blk = ChainDbSpecificArgs
   -- current LoE fragment.
   , cdbsSnapshotDelayRNG :: HKD f StdGen
   -- ^ RNG used to randomly determine the duration of snapshot delays
+  , cdbsDelaySnapshots :: m Bool
+  -- ^ Whether to wait out the randomised delay ('onDiskSnapshotDelayRange')
+  -- before writing a requested snapshot, or to write it right away.
+  --
+  -- Asked every time a request is served. It may block, until the answer is
+  -- known; the request is held, with the ledger state it pins, in the
+  -- meantime.
   , cdbsLeiosDb :: HKD f (LeiosDbHandle m)
   -- ^ The node's LeiosDB. Whoever opened it closes it, not the ChainDB.
+  , cdbsSubscribeLeiosAcquisitions :: HKD f (m (STM m LeiosAcquisition))
+  -- ^ The next Leios acquisition; see
+  -- 'Ouroboros.Consensus.NodeKernel.leiosAcquisitions'.
+  , cdbsOnNewLeiosValidClaim :: HKD f (LeiosClaim -> LeiosAnnouncement -> STM m ())
+  -- ^ Called with the claim of each new Leios certification ChainSel
+  -- validates, and the announcement it certifies, in the transaction that
+  -- establishes the claim.
+  --
+  -- It must be cheap and never block, since ChainSel runs it. As a callback
+  -- instead of a new ChainDB query, it leaves to whoever opens the ChainDB how
+  -- these are buffered, and for how many consumers: the ChainDB assumes nothing
+  -- about what consumes them, and only minimally restricts the communication
+  -- mechanism.
   }
 
 -- | Default arguments
@@ -131,7 +154,10 @@ defaultSpecificArgs =
     , cdbsTopLevelConfig = noDefault
     , cdbsLoE = pure LoEDisabled
     , cdbsSnapshotDelayRNG = noDefault
+    , cdbsDelaySnapshots = pure True
     , cdbsLeiosDb = noDefault
+    , cdbsSubscribeLeiosAcquisitions = noDefault
+    , cdbsOnNewLeiosValidClaim = noDefault
     }
 
 -- | Default arguments
@@ -171,7 +197,9 @@ ensureValidateAll args =
     }
 
 completeChainDbArgs ::
-  (ConsensusProtocol (BlockProtocol blk), IOLike m) =>
+  ( BlockSupportsProtocol blk
+  , IOLike m
+  ) =>
   ResourceRegistry m ->
   TopLevelConfig blk ->
   -- | Initial ledger
@@ -188,6 +216,10 @@ completeChainDbArgs ::
   LedgerDbBackendArgs m blk ->
   -- | The node's LeiosDB
   LeiosDbHandle m ->
+  -- | 'cdbsSubscribeLeiosAcquisitions'
+  m (STM m LeiosAcquisition) ->
+  -- | 'cdbsOnNewLeiosValidClaim'
+  (LeiosClaim -> LeiosAnnouncement -> STM m ()) ->
   -- | A set of incomplete arguments, possibly modified wrt @defaultArgs@
   Incomplete ChainDbArgs m blk ->
   Complete ChainDbArgs m blk
@@ -202,6 +234,8 @@ completeChainDbArgs
   snapshotDelayRNG
   flavorArgs
   leiosDb
+  subscribeLeiosAcquisitions
+  onNewLeiosValidClaim
   defArgs =
     defArgs
       { cdbImmDbArgs =
@@ -217,6 +251,7 @@ completeChainDbArgs
             { VolatileDB.volHasFS = mkVolFS $ RelativeMountPoint "volatile"
             , VolatileDB.volCheckIntegrity = checkIntegrity
             , VolatileDB.volCodecConfig = configCodec cdbsTopLevelConfig
+            , VolatileDB.volLeiosBlockInfo = leiosBlockInfo (configBlock cdbsTopLevelConfig)
             }
       , cdbLgrDbArgs =
           (cdbLgrDbArgs defArgs)
@@ -243,6 +278,8 @@ completeChainDbArgs
             , cdbsHasFSGsmDB = mkVolFS $ RelativeMountPoint "gsm"
             , cdbsSnapshotDelayRNG = snapshotDelayRNG
             , cdbsLeiosDb = leiosDb
+            , cdbsSubscribeLeiosAcquisitions = subscribeLeiosAcquisitions
+            , cdbsOnNewLeiosValidClaim = onNewLeiosValidClaim
             }
       }
 

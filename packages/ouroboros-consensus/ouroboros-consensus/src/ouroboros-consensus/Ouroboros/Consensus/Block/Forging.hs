@@ -31,6 +31,7 @@ module Ouroboros.Consensus.Block.Forging
   , ForgeBlockResult (..)
   ) where
 
+import Cardano.Crypto.Leios (LeiosCert)
 import Control.Tracer (Tracer, traceWith)
 import Data.Kind (Type)
 import Data.Text (Text)
@@ -40,7 +41,7 @@ import Ouroboros.Consensus.Block.SupportsPeras (PerasCert)
 import Ouroboros.Consensus.Config
 import Ouroboros.Consensus.Ledger.Abstract
 import Ouroboros.Consensus.Ledger.SupportsMempool
-import Ouroboros.Consensus.Leios.Types (EndorserBlock)
+import Ouroboros.Consensus.Leios.Types (ForgedEndorserBlock)
 import Ouroboros.Consensus.Protocol.Abstract
 import Ouroboros.Consensus.Ticked
 
@@ -279,6 +280,11 @@ data ForgeBlockArgs blk = ForgeBlockArgs
   -- then apply in order without errors.
   , fbIsLeader :: !(IsLeader (BlockProtocol blk))
   -- ^ Proof that the node is the slot leader.
+  , fbLeiosCert :: !(Maybe LeiosCert)
+  -- ^ The certificate of the endorser block the block's predecessor announced,
+  -- if the block certifies it. Such a block carries no transactions of its own,
+  -- so 'fbTxs' and 'fbEbTxs' are then empty. Always 'Nothing' for a @blk@ that
+  -- does not support Leios.
   }
 
 {-------------------------------------------------------------------------------
@@ -289,7 +295,7 @@ data ForgeBlockArgs blk = ForgeBlockArgs
 data ForgeBlockResult blk = ForgeBlockResult
   { rankingBlock :: !blk
   -- ^ The forged block.
-  , endorserBlock :: !(Maybe EndorserBlock)
+  , endorserBlock :: !(Maybe ForgedEndorserBlock)
   -- ^ The endorser block that 'rankingBlock' announces. 'forgeBlock' builds
   -- it from 'fbEbTxs'. A @blk@ that does not support Leios returns 'Nothing'.
   }

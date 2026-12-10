@@ -35,7 +35,7 @@ module Test.Consensus.HardFork.Combinator.B
   ) where
 
 import Cardano.Binary (DecoderError, FromCBOR (..), ToCBOR (..))
-import Cardano.Ledger.BaseTypes (Nonce (NeutralNonce), unNonZero)
+import Cardano.Ledger.BaseTypes (unNonZero)
 import qualified Codec.CBOR.Decoding as CBOR
 import qualified Codec.CBOR.Encoding as CBOR
 import Codec.Serialise
@@ -71,9 +71,11 @@ import Ouroboros.Consensus.Ledger.SupportsProtocol
 import Ouroboros.Consensus.Ledger.Tables.Utils
 import Ouroboros.Consensus.Leios.Protocol
   ( LeiosProtocol (..)
+  , defaultGetCertifiableLeiosAnnouncement
   , defaultGetContainsLeiosCert
   , defaultGetLeiosAnnouncement
   , defaultGetLeiosLedgerView
+  , defaultLeiosAnnouncementToCertify
   , defaultValidateLeiosAnnouncement
   )
 import Ouroboros.Consensus.Node.InitStorage
@@ -83,8 +85,6 @@ import Ouroboros.Consensus.Node.Serialisation
 import Ouroboros.Consensus.Peras.Cert.Mock (MockPerasCert)
 import Ouroboros.Consensus.Peras.Context
   ( StateSupportsPerasEpochContext (..)
-  , dummyPoolDistr
-  , mkBoundedPerasEpochContextWith
   )
 import Ouroboros.Consensus.Peras.Crypto.Mock
   ( MockPerasCrypto
@@ -96,7 +96,7 @@ import Ouroboros.Consensus.Peras.Protocol
   , defaultGetPerasLedgerView
   )
 import Ouroboros.Consensus.Peras.Vote.Mock (MockPerasVote)
-import Ouroboros.Consensus.Peras.Voting.Mock (mkMockPerasVotingCommitteeInput)
+import Ouroboros.Consensus.Peras.Voting.Mock (mkMockBoundedPerasEpochContext)
 import Ouroboros.Consensus.Protocol.Abstract
 import Ouroboros.Consensus.Storage.ImmutableDB (simpleChunkInfo)
 import Ouroboros.Consensus.Storage.Serialisation
@@ -110,6 +110,7 @@ import Ouroboros.Network.Block
   )
 import Ouroboros.Network.Magic
 import Test.Cardano.Slotting.Numeric ()
+import Test.Util.BlockTxs (GenBlockTx, HasBlockTxs (..))
 import Test.Util.Time (dawnOfTime)
 
 {-------------------------------------------------------------------------------
@@ -127,7 +128,9 @@ data instance ConsensusConfig ProtocolB = CfgB
 instance LeiosProtocol ProtocolB where
   getLeiosAnnouncement = defaultGetLeiosAnnouncement
   getContainsLeiosCert = defaultGetContainsLeiosCert
+  getCertifiableLeiosAnnouncement = defaultGetCertifiableLeiosAnnouncement
   validateLeiosAnnouncement = defaultValidateLeiosAnnouncement
+  leiosAnnouncementToCertify = defaultLeiosAnnouncementToCertify
   getLeiosLedgerView = defaultGetLeiosLedgerView
 
 instance PerasProtocol ProtocolB where
@@ -296,6 +299,7 @@ instance BlockSupportsProtocol BlockB where
 
 instance LedgerSupportsProtocol BlockB where
   protocolLedgerView _ _ = ()
+  ledgerViewAtTip _ _ = ()
   ledgerViewForecastAt _ = trivialForecast
 
 -- NOTE: BlockB is only ever used wrapped in the hard fork combinator (which
@@ -309,11 +313,10 @@ instance StateSupportsPerasEpochContext BlockB where
   type MaybeEraIndexedEpochToPerasRoundInfo BlockB = EpochToPerasRoundInfo
   toMaybeEraIndexedEpochToPerasRoundInfo _ = forgetEraIndex
   fromMaybeEraIndexedEpochToPerasRoundInfo _ = id
-  getPerasPoolDistrFromLedger _ = dummyPoolDistr
-  getPerasPoolDistrFromTickedLedger _ = dummyPoolDistr
-  getPerasNonceFromHeaderState _ = NeutralNonce
-  getPerasNonceFromTickedHeaderState _ = NeutralNonce
-  mkBoundedPerasEpochContext = mkBoundedPerasEpochContextWith mkMockPerasVotingCommitteeInput
+  mkBoundedPerasEpochContextFromTickedState epochToPerasRoundInfo params _ _ =
+    mkMockBoundedPerasEpochContext epochToPerasRoundInfo params
+  mkBoundedPerasEpochContextFromUntickedState epochToPerasRoundInfo params _ _ =
+    mkMockBoundedPerasEpochContext epochToPerasRoundInfo params
   mkPerasParamsFromLedger _ _ = Right defaultPerasParams
   mkPerasParamsFromTickedLedger _ _ = Right defaultPerasParams
 
@@ -395,6 +398,8 @@ instance LedgerSupportsMempool BlockB where
   getTransactionKeySets _tx = emptyLedgerTables
 
   mkMempoolApplyTxError = nothingMkMempoolApplyTxError
+  txLeiosMemoizedHashAndBytes = nothingTxLeiosMemoizedHashAndBytes
+  tickedLedgerMajorProtocolVersionWord16 = fixedTickedLedgerMajorProtocolVersionWord16 minBound
 
 instance TxLimits BlockB where
   type TxMeasurePhase1 BlockB = IgnoringOverflow ByteSize32
@@ -487,6 +492,11 @@ instance NodeInitStorage BlockB where
 instance BlockSupportsMetrics BlockB where
   isSelfIssued = isSelfIssuedConstUnknown
 
+instance BlockSupportsLeios BlockB where
+  blockLeiosCert = defaultBlockLeiosCert
+  ledgerAnnouncedLeiosPoint = defaultLedgerAnnouncedLeiosPoint
+  applyEndorserBlock = defaultApplyEndorserBlock
+
 deriving via
   SelectViewDiffusionPipelining BlockB
   instance
@@ -496,8 +506,11 @@ instance SingleEraBlock BlockB where
   singleEraInfo _ = SingleEraInfo "B"
   singleEraTransition = \_ _ _ _ -> Nothing
 
-instance HasTxs BlockB where
+data instance GenBlockTx BlockB
+
+instance HasBlockTxs BlockB where
   extractTxs = const []
+  blockTxToMempoolTx = \case {}
 
 {-------------------------------------------------------------------------------
   Condense

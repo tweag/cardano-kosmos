@@ -9,6 +9,7 @@ module Test.Util.Header
 
 import Cardano.Slotting.EpochInfo.API (epochInfoSlotToRelativeTime)
 import Data.Functor.Identity (runIdentity)
+import Data.Maybe.Strict (StrictMaybe (SNothing))
 import Data.Typeable (Typeable)
 import Ouroboros.Consensus.Block (Header, blockSlot)
 import Ouroboros.Consensus.Config (TopLevelConfig)
@@ -50,6 +51,8 @@ attachSlotTime cfg hdr =
     { hwtHeader = hdr
     , hwtSlotRelativeTime =
         runIdentity $ epochInfoSlotToRelativeTime ei (blockSlot hdr)
+    , -- Such a block has no Leios, so neither has its chain.
+      hwtCertRbInfo = SNothing
     }
  where
   ei = immutableEpochInfo cfg

@@ -1,6 +1,7 @@
 {-# LANGUAGE DataKinds #-}
 {-# LANGUAGE FlexibleContexts #-}
 {-# LANGUAGE GADTs #-}
+{-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE NamedFieldPuns #-}
 {-# LANGUAGE QuantifiedConstraints #-}
 {-# LANGUAGE RankNTypes #-}
@@ -22,6 +23,8 @@ module Ouroboros.Consensus.Network.NodeToNode
   , ByteLimits
   , byteLimits
   , noByteLimits
+  , byteLimitsPerasCertDiffusion
+  , byteLimitsPerasVoteDiffusion
 
     -- * Tracers
   , Tracers
@@ -42,6 +45,41 @@ module Ouroboros.Consensus.Network.NodeToNode
 
 import Cardano.Base.FeatureFlags (CardanoFeatureFlag)
 import Cardano.Network.NodeToNode
+  ( ConnectionId (remoteAddress)
+  , ControlMessageSTM
+  , ExpandedInitiatorContext
+    ( ExpandedInitiatorContext
+    , eicConnectionId
+    , eicControlMessage
+    , eicExtraFlags
+    , eicIsBigLedgerPeer
+    )
+  , IsBigLedgerPeer
+  , MiniProtocolParameters
+    ( chainSyncPipeliningHighMark
+    , chainSyncPipeliningLowMark
+    , perasCertDiffusionMaxObjectsUnacknowledged
+    , perasVoteDiffusionMaxObjectsUnacknowledged
+    , txSubmissionLogicVersion
+    )
+  , NodeToNodeProtocols
+    ( NodeToNodeProtocols
+    , blockFetchProtocol
+    , chainSyncProtocol
+    , keepAliveProtocol
+    , peerSharingProtocol
+    , perasCertDiffusionProtocol
+    , perasVoteDiffusionProtocol
+    , txSubmissionProtocol
+    )
+  , NodeToNodeVersionData
+  , ResponderContext (ResponderContext, rcConnectionId)
+  , TxSubmissionLogicVersion (TxSubmissionLogicV1, TxSubmissionLogicV2)
+  , maxCertSize
+  , maxVoteSize
+  , nodeToNodeProtocols
+  , txOutboundVersion
+  )
 import Cardano.Network.PeerSelection (PeerTrustable (..))
 import Codec.CBOR.Decoding (Decoder)
 import qualified Codec.CBOR.Decoding as CBOR
@@ -51,16 +89,19 @@ import Codec.CBOR.Read (DeserialiseFailure)
 import qualified Control.Concurrent.Class.MonadSTM.Strict.TVar as TVar.Unchecked
 import Control.DeepSeq (NFData)
 import Control.Monad.Class.MonadTime.SI (MonadTime)
+import qualified Control.Monad.Class.MonadTime.SI as Time
 import Control.Monad.Class.MonadTimer.SI (MonadTimer)
 import Control.ResourceRegistry
 import Control.Tracer
 import Data.ByteString.Lazy (ByteString)
 import qualified Data.ByteString.Lazy as BSL
+import Data.Foldable (for_)
 import Data.Hashable (Hashable)
 import Data.Int (Int64)
 import Data.Map.Strict (Map)
 import Data.Set (Set)
 import Data.Void (Void)
+import Data.Word (Word16)
 import qualified Network.Mux as Mux
 import Network.TypedProtocol.Codec
 import Ouroboros.Consensus.Block
@@ -69,22 +110,27 @@ import Ouroboros.Consensus.HardFork.Abstract (HasHardForkHistory)
 import Ouroboros.Consensus.HeaderValidation (HeaderWithTime)
 import Ouroboros.Consensus.Ledger.SupportsMempool
 import Ouroboros.Consensus.Ledger.SupportsProtocol
-import Ouroboros.Consensus.Leios.Protocol (LeiosProtocol)
+import Ouroboros.Consensus.Leios.AnnounceState
+  ( WhetherEquivocationProof (..)
+  , WhetherNewAnnouncement (..)
+  , onValidAnnouncement
+  )
 import Ouroboros.Consensus.Leios.Types
   ( EndorserBlock
   , LeiosPoint
   , LeiosTx
   , LeiosVote
-  , decodeEndorserBlock
   , decodeLeiosPoint
   , decodeLeiosTx
   , decodeLeiosVote
-  , encodeEndorserBlock
+  , decodeSerialisedEndorserBlock
   , encodeLeiosPoint
   , encodeLeiosTx
   , encodeLeiosVote
+  , encodeSerialisedEndorserBlock
   , maxTxsPerEndorserBlock
   )
+import Ouroboros.Consensus.MiniProtocol.BlockFetch.ClientInterface (MatchedBlock)
 import Ouroboros.Consensus.MiniProtocol.BlockFetch.Server
 import Ouroboros.Consensus.MiniProtocol.ChainSync.Client
   ( ChainSyncStateView (..)
@@ -92,7 +138,16 @@ import Ouroboros.Consensus.MiniProtocol.ChainSync.Client
 import qualified Ouroboros.Consensus.MiniProtocol.ChainSync.Client as CsClient
 import Ouroboros.Consensus.MiniProtocol.ChainSync.Server
 import Ouroboros.Consensus.MiniProtocol.LeiosFetch.Client
-  ( LeiosFetchClientPeer
+  ( LeiosFetchClientPeerPipelined
+  )
+import Ouroboros.Consensus.MiniProtocol.LeiosFetch.Kernel
+  ( LeiosFetchPeer
+  , LeiosPeerLifetimeId
+  , enqueueLeiosAnnouncement
+  , recordLeiosCertOffer
+  , recordLeiosJumpOffers
+  , recordLeiosOffer
+  , withLeiosFetchPeer
   )
 import Ouroboros.Consensus.MiniProtocol.LeiosFetch.Server
   ( LeiosFetchServerPeer
@@ -106,6 +161,9 @@ import Ouroboros.Consensus.MiniProtocol.LeiosFetch.Type
   , timeLimitsLeiosFetch
   )
 import Ouroboros.Consensus.MiniProtocol.LeiosNotify.Client (LeiosNotifyClientPeerPipelined)
+import Ouroboros.Consensus.MiniProtocol.LeiosNotify.Client.Announcements.Validation
+  ( validHeaderAnnouncement
+  )
 import Ouroboros.Consensus.MiniProtocol.LeiosNotify.Client.State
   ( LeiosNotifyPeerState (..)
   )
@@ -224,8 +282,6 @@ import Ouroboros.Network.Tx (HasRawTxId)
 import Ouroboros.Network.TxSubmission.Inbound.V1
 import Ouroboros.Network.TxSubmission.Inbound.V2
   ( PeerTxAPI
-  , TxDecisionPolicy (..)
-  , TxSubmissionLogicVersion (..)
   , txSubmissionInboundV2
   , withPeer
   )
@@ -239,12 +295,22 @@ import System.Random (StdGen, splitGen)
   Handlers
 -------------------------------------------------------------------------------}
 
+-- | Interval for returning agency while an Object Diffusion server is idle.
+--
+-- TODO https://github.com/tweag/cardano-peras/issues/187
+-- Confirm the production value against the graceful peer-demotion timeout.
+objectDiffusionIdleTimeout :: Time.DiffTime
+objectDiffusionIdleTimeout = 20
+
 -- | Protocol handlers for node-to-node (remote) communication
 data Handlers m addr blk = Handlers
   { hChainSyncClient ::
       ConnectionId addr ->
       IsBigLedgerPeer ->
       CsClient.DynamicEnv m blk ->
+      -- \| The peer's LeiosFetch state, if the version has the Leios
+      -- mini-protocols
+      Maybe (LeiosFetchPeer m blk) ->
       ChainSyncClientPipelined
         (Header blk)
         (Point blk)
@@ -267,7 +333,7 @@ data Handlers m addr blk = Handlers
       NodeToNodeVersion ->
       ControlMessageSTM m ->
       FetchedMetricsTracer m ->
-      BlockFetchClient (HeaderWithTime blk) blk blk m ()
+      BlockFetchClient (HeaderWithTime blk) blk (MatchedBlock blk) m ()
   , hBlockFetchServer ::
       ConnectionId addr ->
       NodeToNodeVersion ->
@@ -286,9 +352,8 @@ data Handlers m addr blk = Handlers
         ( PeerTxAPI m (GenTxId blk) (GenTx blk) ->
           TxSubmissionServerPipelined (GenTxId blk) (GenTx blk) m ()
         )
-  -- ^ Either we use the legacy tx submission protocol or the newest one
-  -- which require PeerTxAPI. This is decided by
-  -- 'EnableNewTxSubmissionProtocol' flag.
+  -- ^ The 'txSubmissionLogicVersion' of the 'MiniProtocolParameters' selects
+  -- the legacy server or the V2 server that requires a 'PeerTxAPI'.
   , hPerasCertDiffusionClient ::
       NodeToNodeVersion ->
       ControlMessageSTM m ->
@@ -332,6 +397,7 @@ data Handlers m addr blk = Handlers
       NodeToNodeVersion ->
       ControlMessageSTM m ->
       ConnectionId addr ->
+      LeiosFetchPeer m blk ->
       StrictTVar m (LeiosNotifyPeerState blk) ->
       LeiosNotifyClientPeerPipelined LeiosPoint (Header blk) LeiosVote m ()
   , hLeiosNotifyServer ::
@@ -341,13 +407,14 @@ data Handlers m addr blk = Handlers
   , hLeiosFetchClient ::
       NodeToNodeVersion ->
       ControlMessageSTM m ->
-      ConnectionId addr ->
-      LeiosFetchClientPeer LeiosPoint EndorserBlock LeiosTx m ()
+      LeiosPeerLifetimeId (ConnectionId addr) ->
+      LeiosFetchPeer m blk ->
+      LeiosFetchClientPeerPipelined LeiosPoint (Serialised EndorserBlock) LeiosTx m ()
   , hLeiosFetchServer ::
       NodeToNodeVersion ->
       ConnectionId addr ->
       LeiosDbReader m ->
-      LeiosFetchServerPeer LeiosPoint EndorserBlock LeiosTx m ()
+      LeiosFetchServerPeer LeiosPoint (Serialised EndorserBlock) LeiosTx m ()
   }
 
 mkHandlers ::
@@ -359,7 +426,6 @@ mkHandlers ::
   , BlockSupportsPeras blk
   , LedgerSupportsMempool blk
   , LedgerSupportsProtocol blk
-  , LeiosProtocol (BlockProtocol blk)
   , ConvertRawHash blk
   , HasHardForkHistory blk
   , Ord addrNTN
@@ -367,7 +433,6 @@ mkHandlers ::
   ) =>
   NodeKernelArgs m addrNTN addrNTC blk ->
   NodeKernel m addrNTN addrNTC blk ->
-  TxSubmissionLogicVersion ->
   Handlers m addrNTN blk
 mkHandlers
   NodeKernelArgs
@@ -389,11 +454,14 @@ mkHandlers
     , getGsmState
     , getBlockchainTime
     , getLeiosAnnounceState
+    , getLeiosVoteState
     , getLeiosNotifyLog
-    }
-  txSubmissionLogicVersion =
+    , getLeiosFetchKernel
+    , getTxDecisionPolicy
+    , getTxSubmissionConfig
+    } =
     Handlers
-      { hChainSyncClient = \peer _isBigLedgerpeer dynEnv ->
+      { hChainSyncClient = \peer _isBigLedgerpeer dynEnv mbLeiosPeer ->
           CsClient.chainSyncClient
             CsClient.ConfigEnv
               { CsClient.cfg = getTopLevelConfig
@@ -408,6 +476,23 @@ mkHandlers
               , CsClient.tracer =
                   contramap (TraceLabelPeer peer) (Node.chainSyncClientTracer tracers)
               , CsClient.getDiffusionPipeliningSupport = getDiffusionPipeliningSupport
+              , CsClient.leiosMsgRollForwardCallback = \hdr hdrSlotTime leiosView predState -> do
+                  -- The node accepts the announcement a valid header carries as
+                  -- it would one from a LeiosNotify peer.
+                  mbValid <-
+                    validHeaderAnnouncement systemTime getTopLevelConfig hdr hdrSlotTime leiosView
+                  for_ mbValid $ \valid ->
+                    atomically $
+                      onValidAnnouncement getLeiosAnnounceState valid >>= \case
+                        NewAnnouncement NotEquivocationProof ->
+                          enqueueLeiosAnnouncement getLeiosFetchKernel valid
+                        NewAnnouncement EquivocationProof -> pure ()
+                        NotNewAnnouncement -> pure ()
+                  for_ mbLeiosPeer $ \peerVars ->
+                    recordLeiosCertOffer getTopLevelConfig getLeiosFetchKernel peerVars hdr predState
+              , CsClient.leiosJumpAcceptedCallback = \jumpInfo ->
+                  for_ mbLeiosPeer $ \peerVars ->
+                    recordLeiosJumpOffers getTopLevelConfig getLeiosFetchKernel peerVars jumpInfo
               }
             dynEnv
       , hChainSyncServer = \peer _version ->
@@ -424,17 +509,12 @@ mkHandlers
       , hTxSubmissionClient = \version controlMessageSTM peer ->
           txSubmissionOutbound
             (contramap (TraceLabelPeer peer) (Node.txOutboundTracer tracers))
-            ( NumTxIdsToAck $
-                getNumTxIdsToReq $
-                  maxUnacknowledgedTxIds $
-                    txDecisionPolicy $
-                      miniProtocolParameters
-            )
+            (getTxSubmissionConfig version)
             (mapTxSubmissionMempoolReader txForgetValidated $ getMempoolReader getMempool)
-            version
+            (txOutboundVersion version)
             controlMessageSTM
       , hTxSubmissionServer = \version peer ->
-          case txSubmissionLogicVersion of
+          case txSubmissionLogicVersion miniProtocolParameters of
             TxSubmissionLogicV2 ->
               Right $ \api ->
                 txSubmissionInboundV2
@@ -443,7 +523,7 @@ mkHandlers
                       (Node.txInboundTracer tracers)
                   )
                   txSubmissionInitDelay
-                  (txDecisionPolicy miniProtocolParameters)
+                  getTxDecisionPolicy
                   (getMempoolWriter getMempool)
                   txWireSize
                   api
@@ -452,21 +532,16 @@ mkHandlers
                 txSubmissionInbound
                   (contramap (TraceLabelPeer peer) (Node.txInboundTracer tracers))
                   txSubmissionInitDelay
-                  ( NumTxIdsToAck $
-                      getNumTxIdsToReq $
-                        maxUnacknowledgedTxIds $
-                          txDecisionPolicy $
-                            miniProtocolParameters
-                  )
+                  (getTxSubmissionConfig version)
+                  defaultMaxNumTxsToRequest
                   (mapTxSubmissionMempoolReader txForgetValidated $ getMempoolReader getMempool)
                   (getMempoolWriter getMempool)
-                  version
       , hPerasCertDiffusionClient = \version controlMessageSTM peer ->
           objectDiffusionInbound
             (contramap (TraceLabelPeer peer) (Node.perasCertDiffusionInboundTracer tracers))
             ( perasCertDiffusionMaxObjectsUnacknowledged miniProtocolParameters
-            , 10 -- TODO: see https://github.com/tweag/cardano-peras/issues/97
-            , 10 -- TODO: see https://github.com/tweag/cardano-peras/issues/97
+            , fromIntegral perasCertDiffusionMaxBatchSize
+            , fromIntegral perasCertDiffusionMaxBatchSize
             )
             (makePerasCertPoolWriterFromChainDB systemTime getChainDB)
             version
@@ -475,14 +550,15 @@ mkHandlers
           objectDiffusionOutbound
             (contramap (TraceLabelPeer peer) (Node.perasCertDiffusionOutboundTracer tracers))
             (perasCertDiffusionMaxObjectsUnacknowledged miniProtocolParameters)
+            objectDiffusionIdleTimeout
             (makePerasCertPoolReaderFromChainDB $ getChainDB)
             version
       , hPerasVoteDiffusionClient = \version controlMessageSTM peer ->
           objectDiffusionInbound
             (contramap (TraceLabelPeer peer) (Node.perasVoteDiffusionInboundTracer tracers))
             ( perasVoteDiffusionMaxObjectsUnacknowledged miniProtocolParameters
-            , 50 -- TODO: see https://github.com/tweag/cardano-peras/issues/97
-            , 50 -- TODO: see https://github.com/tweag/cardano-peras/issues/97
+            , fromIntegral perasVoteDiffusionMaxBatchSize
+            , fromIntegral perasVoteDiffusionMaxBatchSize
             )
             (makePerasVotePoolWriterFromChainDB systemTime getChainDB)
             version
@@ -491,24 +567,30 @@ mkHandlers
           objectDiffusionOutbound
             (contramap (TraceLabelPeer peer) (Node.perasVoteDiffusionOutboundTracer tracers))
             (perasVoteDiffusionMaxObjectsUnacknowledged miniProtocolParameters)
+            objectDiffusionIdleTimeout
             (makePerasVotePoolReaderFromChainDB $ getChainDB)
             version
       , hKeepAliveClient = \_version -> keepAliveClient (Node.keepAliveClientTracer tracers) keepAliveRng
       , hKeepAliveServer = \_version _peer -> keepAliveServer
       , hPeerSharingClient = \_version controlMessageSTM _peer -> peerSharingClient controlMessageSTM
       , hPeerSharingServer = \_version _peer -> peerSharingServer getPeerSharingAPI
-      , hLeiosNotifyClient = \_version controlMessageSTM _peer ->
+      , hLeiosNotifyClient = \_version controlMessageSTM peer peerVars ->
           leiosNotifyClient
+            (contramap (TraceLabelPeer peer) (Node.leiosNotifyClientTracer tracers))
             getTopLevelConfig
             getChainDB
             getLeiosAnnounceState
+            getLeiosVoteState
             getBlockchainTime
             systemTime
             chainSyncFutureCheck
             maxClockSkew
+            (enqueueLeiosAnnouncement getLeiosFetchKernel)
+            (recordLeiosOffer getLeiosFetchKernel peerVars)
             controlMessageSTM
       , hLeiosNotifyServer = \_version _peer -> leiosNotifyServer getLeiosNotifyLog
-      , hLeiosFetchClient = \_version controlMessageSTM _peer -> leiosFetchClient controlMessageSTM
+      , hLeiosFetchClient = \_version controlMessageSTM peer ->
+          leiosFetchClient getLeiosFetchKernel controlMessageSTM peer
       , hLeiosFetchServer = \_version peer reader ->
           leiosFetchServer
             (contramap (TraceLabelPeer peer) (Node.leiosFetchServerTracer tracers))
@@ -533,7 +615,7 @@ data Codecs blk addr e m bCS bSCS bBF bSBF bTX bPCD bPVD bKA bPS bLN bLF = Codec
   , cKeepAliveCodec :: Codec KeepAlive e m bKA
   , cPeerSharingCodec :: Codec (PeerSharing addr) e m bPS
   , cLeiosNotifyCodec :: Codec (LeiosNotify LeiosPoint (Header blk) LeiosVote) e m bLN
-  , cLeiosFetchCodec :: AnnotatedCodec (LeiosFetch LeiosPoint EndorserBlock LeiosTx) e m bLF
+  , cLeiosFetchCodec :: Codec (LeiosFetch LeiosPoint (Serialised EndorserBlock) LeiosTx) e m bLF
   }
 
 -- | Protocol codecs for the node-to-node protocols
@@ -626,8 +708,8 @@ defaultCodecs ccfg version encAddr decAddr nodeToNodeVersion =
           maxTxsPerEndorserBlock
           encodeLeiosPoint
           decodeLeiosPoint
-          encodeEndorserBlock
-          decodeEndorserBlock
+          encodeSerialisedEndorserBlock
+          decodeSerialisedEndorserBlock
           encodeLeiosTx
           decodeLeiosTx
     }
@@ -656,7 +738,7 @@ identityCodecs ::
     (AnyMessage KeepAlive)
     (AnyMessage (PeerSharing addr))
     (AnyMessage (LeiosNotify LeiosPoint (Header blk) LeiosVote))
-    (AnyMessage (LeiosFetch LeiosPoint EndorserBlock LeiosTx))
+    (AnyMessage (LeiosFetch LeiosPoint (Serialised EndorserBlock) LeiosTx))
 identityCodecs =
   Codecs
     { cChainSyncCodec = codecChainSyncId
@@ -669,7 +751,7 @@ identityCodecs =
     , cKeepAliveCodec = codecKeepAliveId
     , cPeerSharingCodec = codecPeerSharingId
     , cLeiosNotifyCodec = codecLeiosNotifyId
-    , cLeiosFetchCodec = hoistAnnotation (Annotator . const) codecLeiosFetchId
+    , cLeiosFetchCodec = codecLeiosFetchId
     }
 
 {-------------------------------------------------------------------------------
@@ -697,7 +779,7 @@ data Tracers' peer ntnAddr blk e f = Tracers
   , tLeiosNotifyTracer ::
       f (TraceLabelPeer peer (TraceSendRecv (LeiosNotify LeiosPoint (Header blk) LeiosVote)))
   , tLeiosFetchTracer ::
-      f (TraceLabelPeer peer (TraceSendRecv (LeiosFetch LeiosPoint EndorserBlock LeiosTx)))
+      f (TraceLabelPeer peer (TraceSendRecv (LeiosFetch LeiosPoint (Serialised EndorserBlock) LeiosTx)))
   }
 
 instance (forall a. Semigroup (f a)) => Semigroup (Tracers' peer ntnAddr blk e f) where
@@ -882,14 +964,40 @@ data ByteLimits bCS bBF bTX bPCD bPVD bKA bPS bLN bLF = ByteLimits
         bLF
   }
 
+-- | Maximum request batch sizes. Keep ID and object requests within the same
+-- bounds used by the protocol driver's byte limits.
+-- TODO: see https://github.com/tweag/cardano-peras/issues/97
+perasCertDiffusionMaxBatchSize, perasVoteDiffusionMaxBatchSize :: Word16
+perasCertDiffusionMaxBatchSize = 10
+perasVoteDiffusionMaxBatchSize = 50
+
+-- | Certificate diffusion byte limits for complete batches, including four
+-- CBOR framing bytes. Certificate IDs are round numbers (Word64s, nine bytes).
+byteLimitsPerasCertDiffusion ::
+  (bytes -> Word) -> ProtocolSizeLimits (PerasCertDiffusion blk) bytes
+byteLimitsPerasCertDiffusion =
+  byteLimitsObjectDiffusion
+    (4 + 9 * fromIntegral perasCertDiffusionMaxBatchSize)
+    (4 + maxCertSize * fromIntegral perasCertDiffusionMaxBatchSize)
+
+-- | Vote diffusion byte limits for complete batches, including four CBOR
+-- framing bytes. Vote IDs contain a list header, Word64 round and Word16 seat
+-- index: @1 + 9 + 3 = 13@ bytes.
+byteLimitsPerasVoteDiffusion ::
+  (bytes -> Word) -> ProtocolSizeLimits (PerasVoteDiffusion blk) bytes
+byteLimitsPerasVoteDiffusion =
+  byteLimitsObjectDiffusion
+    (4 + 13 * fromIntegral perasVoteDiffusionMaxBatchSize)
+    (4 + maxVoteSize * fromIntegral perasVoteDiffusionMaxBatchSize)
+
 noByteLimits :: ByteLimits bCS bBF bTX bPCD bPVD bKA bPS bLN bLF
 noByteLimits =
   ByteLimits
     { blChainSync = byteLimitsChainSync (const 0)
     , blBlockFetch = byteLimitsBlockFetch (const 0)
     , blTxSubmission2 = byteLimitsTxSubmission2 (const 0)
-    , blPerasCertDiffusion = byteLimitsObjectDiffusion (const 0)
-    , blPerasVoteDiffusion = byteLimitsObjectDiffusion (const 0)
+    , blPerasCertDiffusion = byteLimitsPerasCertDiffusion (const 0)
+    , blPerasVoteDiffusion = byteLimitsPerasVoteDiffusion (const 0)
     , blKeepAlive = byteLimitsKeepAlive (const 0)
     , blPeerSharing = byteLimitsPeerSharing (const 0)
     , blLeiosNotify = byteLimitsLeiosNotify (const 0)
@@ -912,8 +1020,8 @@ byteLimits =
     { blChainSync = byteLimitsChainSync size
     , blBlockFetch = byteLimitsBlockFetch size
     , blTxSubmission2 = byteLimitsTxSubmission2 size
-    , blPerasCertDiffusion = byteLimitsObjectDiffusion size
-    , blPerasVoteDiffusion = byteLimitsObjectDiffusion size
+    , blPerasCertDiffusion = byteLimitsPerasCertDiffusion size
+    , blPerasVoteDiffusion = byteLimitsPerasVoteDiffusion size
     , blKeepAlive = byteLimitsKeepAlive size
     , blPeerSharing = byteLimitsPeerSharing size
     , blLeiosNotify = byteLimitsLeiosNotify size
@@ -933,7 +1041,6 @@ mkApps ::
   , Ord addrNTN
   , Exception e
   , NFData e
-  , Monoid bLF
   , LedgerSupportsProtocol blk
   , BlockSupportsPeras blk
   , ShowProxy blk
@@ -1001,7 +1108,7 @@ mkApps kernel rng Tracers{..} mkCodecs ByteLimits{..} chainSyncTimeouts lopBucke
           lopBucketConfig
           csjConfig
           getDiffusionPipeliningSupport
-        $ \csState -> do
+        $ \csState -> withLeiosFetchPeerIfLeios $ \mbLeiosPeer -> do
           (r, trailing) <-
             runPipelinedPeerWithLimitsRnd
               (contramap (TraceLabelPeer them) tChainSyncTracer)
@@ -1024,7 +1131,14 @@ mkApps kernel rng Tracers{..} mkCodecs ByteLimits{..} chainSyncTimeouts lopBucke
                   , CsClient.setLatestSlot = csvSetLatestSlot csState
                   , CsClient.jumping = csvJumping csState
                   }
+                mbLeiosPeer
           return (ChainSyncInitiatorResult r, trailing)
+     where
+      -- A peer offers endorser blocks only if it can serve them.
+      withLeiosFetchPeerIfLeios k
+        | versionHasLeios version =
+            withLeiosFetchPeer (getLeiosFetchKernel kernel) them isBigLedgerPeer (const (k . Just))
+        | otherwise = k Nothing
 
   aChainSyncServer ::
     NodeToNodeVersion ->
@@ -1149,6 +1263,7 @@ mkApps kernel rng Tracers{..} mkCodecs ByteLimits{..} chainSyncTimeouts lopBucke
       Right newTxSubmissionServer ->
         withPeer
           (getTxDecisionPolicy kernel)
+          (getTxSubmissionConfig kernel version)
           ( mapTxSubmissionMempoolReader txForgetValidated $
               getMempoolReader (getMempool kernel)
           )
@@ -1349,18 +1464,20 @@ mkApps kernel rng Tracers{..} mkCodecs ByteLimits{..} chainSyncTimeouts lopBucke
     ExpandedInitiatorContext
       { eicConnectionId = them
       , eicControlMessage = controlMessageSTM
+      , eicIsBigLedgerPeer = isBigLedgerPeer
       }
     channel = do
       labelThisThread "LeiosNotifyClient"
       ((), trailing) <-
-        withLeiosNotifyClientState (getLeiosNotifyClientStates kernel) them $ \stateVar ->
-          runPipelinedPeerWithLimits
-            (TraceLabelPeer them `contramap` tLeiosNotifyTracer)
-            (cLeiosNotifyCodec (mkCodecs version))
-            blLeiosNotify
-            timeLimitsLeiosNotify
-            channel
-            (hLeiosNotifyClient version controlMessageSTM them stateVar)
+        withLeiosFetchPeer (getLeiosFetchKernel kernel) them isBigLedgerPeer $ \_lifetimeId peerVars ->
+          withLeiosNotifyClientState (getLeiosNotifyClientStates kernel) them $ \stateVar ->
+            runPipelinedPeerWithLimits
+              (TraceLabelPeer them `contramap` tLeiosNotifyTracer)
+              (cLeiosNotifyCodec (mkCodecs version))
+              blLeiosNotify
+              timeLimitsLeiosNotify
+              channel
+              (hLeiosNotifyClient version controlMessageSTM them peerVars stateVar)
       return (NoInitiatorResult, trailing)
 
   aLeiosNotifyServer ::
@@ -1391,17 +1508,19 @@ mkApps kernel rng Tracers{..} mkCodecs ByteLimits{..} chainSyncTimeouts lopBucke
     ExpandedInitiatorContext
       { eicConnectionId = them
       , eicControlMessage = controlMessageSTM
+      , eicIsBigLedgerPeer = isBigLedgerPeer
       }
     channel = do
       labelThisThread "LeiosFetchClient"
       ((), trailing) <-
-        runAnnotatedPeerWithLimits
-          (TraceLabelPeer them `contramap` tLeiosFetchTracer)
-          (cLeiosFetchCodec (mkCodecs version))
-          blLeiosFetch
-          timeLimitsLeiosFetch
-          channel
-          (hLeiosFetchClient version controlMessageSTM them)
+        withLeiosFetchPeer (getLeiosFetchKernel kernel) them isBigLedgerPeer $ \lifetimeId peerVars ->
+          runPipelinedPeerWithLimits
+            (TraceLabelPeer them `contramap` tLeiosFetchTracer)
+            (cLeiosFetchCodec (mkCodecs version))
+            blLeiosFetch
+            timeLimitsLeiosFetch
+            channel
+            (hLeiosFetchClient version controlMessageSTM lifetimeId peerVars)
       return (NoInitiatorResult, trailing)
 
   aLeiosFetchServer ::
@@ -1419,7 +1538,7 @@ mkApps kernel rng Tracers{..} mkCodecs ByteLimits{..} chainSyncTimeouts lopBucke
         (catchAndRethrow tracer TraceLeiosFetchServerOpenReaderDbFailure (openReader getLeiosDB))
         closeReader
         $ \reader ->
-          runAnnotatedPeerWithLimits
+          runPeerWithLimits
             (TraceLabelPeer them `contramap` tLeiosFetchTracer)
             (cLeiosFetchCodec (mkCodecs version))
             blLeiosFetch
@@ -1547,6 +1666,10 @@ initiatorAndResponder featureFlags miniProtocolParameters version versionData Ap
           (MiniProtocolCb (\responderCtx -> aLeiosFetchServer version responderCtx))
       )
 
+-- | Whether the version has the Leios mini-protocols.
+versionHasLeios :: NodeToNodeVersion -> Bool
+versionHasLeios version = version >= NodeToNodeV_16
+
 -- | The Leios mini-protocols, to add to a node-to-node bundle, if the version
 -- has them.
 --
@@ -1559,7 +1682,7 @@ leiosProtocols ::
   RunMiniProtocolWithExpandedCtx mode addr PeerTrustable b m a c ->
   OuroborosBundleWithExpandedCtx mode addr PeerTrustable b m a c
 leiosProtocols version runNotify runFetch
-  | version >= NodeToNodeV_16 =
+  | versionHasLeios version =
       mempty
         { withHot =
             WithHot [leiosNotifyMiniProtocol runNotify, leiosFetchMiniProtocol runFetch]

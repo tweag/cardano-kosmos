@@ -10,27 +10,34 @@
 -- third announcement of an election. So the node decides once, here, whether
 -- an announcement is new, and only then relays it.
 module Ouroboros.Consensus.Leios.AnnounceState
-  ( AnnounceState
+  ( AnnounceState (ageLimits)
+  , hasAnnouncement
   , newAnnounceState
   , onValidAnnouncement
+  , WhetherNewAnnouncement (..)
+  , WhetherEquivocationProof (..)
   , pruneAnnounceState
   ) where
 
 import Control.Monad (when)
+import qualified Data.Map.Strict as Map
 import Data.Void (Void)
 import NoThunks.Class (NoThunks)
-import Ouroboros.Consensus.Block (HasHeader, Header, SlotNo)
+import Ouroboros.Consensus.Block (ConvertRawHash, GetHeader, HasHeader, Header, SlotNo)
+import Ouroboros.Consensus.BlockchainTime.WallClock.Types (addRelTime)
 import Ouroboros.Consensus.Leios.NotifyLog
-  ( NotifyEntry (..)
+  ( Notification (..)
   , NotifyLog
   , appendNotifyLog
   )
 import Ouroboros.Consensus.Leios.Protocol (OCINStaleness (FreshOCIN))
-import Ouroboros.Consensus.Leios.Types (ElectionId (electionSlot))
+import Ouroboros.Consensus.Leios.Types (ElectionId (electionSlot), RankingBlockHash)
 import qualified Ouroboros.Consensus.MiniProtocol.LeiosNotify.Client.Announcements as Announcements
 import Ouroboros.Consensus.MiniProtocol.LeiosNotify.Client.Announcements.Validation
   ( AnnouncingHeader (..)
+  , LeiosAnnouncementAgeLimits
   , ValidAnnouncement (..)
+  , announcingRbHash
   , maxAnnouncementAgeSend
   )
 import Ouroboros.Consensus.Util.IOLike
@@ -49,38 +56,68 @@ data AnnounceState m blk = MkAnnounceState
   , prunedTo :: !(StrictTVar m SlotNo)
   -- ^ every election before this slot is forgotten, and ignored
   , relayLog :: !(NotifyLog m blk)
+  , ageLimits :: !LeiosAnnouncementAgeLimits
+  -- ^ how old an announcement the node relays or accepts
   }
 
 newAnnounceState ::
   (IOLike m, NoThunks (Header blk)) =>
+  LeiosAnnouncementAgeLimits ->
   NotifyLog m blk ->
   m (AnnounceState m blk)
-newAnnounceState notifyLog =
-  MkAnnounceState <$> newTVarIO Announcements.empty <*> newTVarIO 0 <*> pure notifyLog
+newAnnounceState limits notifyLog =
+  MkAnnounceState
+    <$> newTVarIO Announcements.empty
+    <*> newTVarIO 0
+    <*> pure notifyLog
+    <*> pure limits
 
--- | Accept a valid announcement, and relay it if it is new and fresh enough.
+-- | Whether the node accepted an announcement it had not accepted before.
+data WhetherNewAnnouncement = NewAnnouncement !WhetherEquivocationProof | NotNewAnnouncement
+
+-- | Whether a new announcement is the second of its election, which proves
+-- that the election's electee equivocated.
+data WhetherEquivocationProof = EquivocationProof | NotEquivocationProof
+
+-- | Accept a valid announcement, and relay it if it is new and fresh enough,
+-- until 'maxAnnouncementAgeSend' after its election slot began.
 --
 -- An announcement signed by a revoked operational certificate is neither, and
 -- one of an election already pruned, while it was validated, is not new.
+--
+-- Once this accepts an announcement, no copy of it is new again, from any
+-- peer. So a caller that acts on a new announcement received from a peer
+-- rather than from the forge must commit to doing so within this same
+-- transaction: if it acted afterwards, and its thread died in between, as when
+-- its peer disconnects, the announcement would stay accepted but never be
+-- acted on, and nothing would act on it later.
 onValidAnnouncement ::
   (IOLike m, HasHeader (Header blk)) =>
   AnnounceState m blk ->
   ValidAnnouncement blk ->
-  STM m ()
+  STM m WhetherNewAnnouncement
 onValidAnnouncement st valid = do
   pruned <- readTVar prunedTo
-  when (announcementStaleness == FreshOCIN && electionSlot electionId >= pruned) $ do
-    seen <- readTVar announced
-    case Announcements.insert @_ @Void electionId announcingHeader seen of
-      Left _repeatedOrThird -> pure ()
-      Right seen' -> do
-        writeTVar announced seen'
-        when (announcementAge <= maxAnnouncementAgeSend) $
-          appendNotifyLog relayLog (NotifyAnnouncement announcementOnset announcingHeader)
+  if announcementStaleness /= FreshOCIN || electionSlot electionId < pruned
+    then pure NotNewAnnouncement
+    else do
+      seen <- readTVar announced
+      case Announcements.insert @_ @Void electionId announcingHeader seen of
+        Left _repeatedOrThird -> pure NotNewAnnouncement
+        Right seen' -> do
+          writeTVar announced seen'
+          when (announcementAge <= maxAnnouncementAgeSend ageLimits) $
+            appendNotifyLog
+              relayLog
+              (NotifyAnnouncement announcingHeader)
+              (addRelTime (maxAnnouncementAgeSend ageLimits) announcementOnset)
+          pure $ NewAnnouncement $ case Map.lookup electionId (Announcements.live seen) of
+            Nothing -> NotEquivocationProof
+            Just _first -> EquivocationProof
  where
   electionId = ancElectionId announcingHeader
 
-  MkAnnounceState{prunedTo, announced, relayLog} = st
+  MkAnnounceState{prunedTo, announced, relayLog, ageLimits} = st
 
   MkValidAnnouncement
     { announcingHeader
@@ -88,6 +125,20 @@ onValidAnnouncement st valid = do
     , announcementAge
     , announcementStaleness
     } = valid
+
+-- | Whether the node accepted the announcement of this announcing block, in an
+-- election of the given slot, so that it can relay votes for it.
+--
+-- It accepts but does not relay one too old to relay, but then the votes for
+-- it are past their deadline too, so the node relays none of them either.
+hasAnnouncement ::
+  (IOLike m, ConvertRawHash blk, GetHeader blk) =>
+  AnnounceState m blk ->
+  SlotNo ->
+  RankingBlockHash ->
+  STM m Bool
+hasAnnouncement st slot rbHash =
+  any ((== rbHash) . announcingRbHash) . Announcements.inSlot slot <$> readTVar (announced st)
 
 -- | Forget every election before the given slot, which is the immutable tip's.
 pruneAnnounceState ::

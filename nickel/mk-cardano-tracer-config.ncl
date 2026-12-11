@@ -1,3 +1,4 @@
+let { mkTracerSocketPath, .. } = import "./node-sockets.ncl" in
 fun input network_magic =>
 {
   ekgRequestFreq = null,
@@ -16,7 +17,7 @@ fun input network_magic =>
   ],
   metricsHelp = null,
   metricsNoSuffix = null,
-  network = { contents = "%{input.directory}/socket/sock", tag = "AcceptAt" },
+  network = { contents = mkTracerSocketPath input.directory, tag = "AcceptAt" },
   networkMagic = network_magic,
   prometheusLabels = null,
   resourceFreq = null,

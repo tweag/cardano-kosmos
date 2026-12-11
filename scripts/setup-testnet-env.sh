@@ -100,6 +100,9 @@ echo "Running cardano_testnet create-env"
   --num-dreps="$num_dreps" \
   --max-lovelace-supply="$max_lovelace_supply" \
   --testnet-magic="$testnet_magic" \
+  --epoch-length="$epoch_length_slots" \
+  --slot-length="$slot_length_seconds" \
+  --active-slots-coeff="$active_slot_coeff_f" \
   --output="$DEVENV_PATH"
 
 # generated config files
@@ -111,9 +114,8 @@ echo "Changing genesis params"
 
 new_initial_funds=$(./scripts/redistribute-stakes.sh "$scenarioArg" "$DEVENV_PATH")
 
+# cardano-testnet has no flag for the security parameter (it hardcodes k = 5)
 jq ".securityParam = $security_param_k |
-    .slotLength = $slot_length_seconds |
-    .epochLength = $epoch_length_slots |
     .extraConfig.initialFunds = $new_initial_funds" $shelleyGenesisFile | sponge $shelleyGenesisFile
 
 jq ".protocolConsts.k = $security_param_k" $byronGenesisFile | sponge $byronGenesisFile

@@ -4,18 +4,33 @@ let { Scenario, Node, .. } = import "./schemas/scenario.ncl" in
 let { InputParams, TestnetConfig, .. } = import "./schemas/testnet.ncl" in
 let InitialFunds = { data | { _ | Number } } in
 let
-  mkPoolsFunds = fun fundsPerPool pools extraConfig => 
-    std.record.fields extraConfig.initialFunds.data
-    |> filter (fun key => std.string.length key == 114) # base address: 1 + 28 + 28 bytes, hex-encoded
-    |> map (fun hex => {
-      baseAddressHex = hex,
-      stakeCredHash = substringEnd 56 hex, # the last 56 symbols is stake credential hash
-      poolId = extraConfig.stakeCredentials.data."%{stakeCredHash}",
-      poolIndex = pools."%{poolId}"."idx",
-      funds = std.record.get "%{poolIndex}" fundsPerPool,
-    })
-    |> fold_left (fun acc pool => acc & {
-      "%{pool.baseAddressHex}" | force = pool.funds,
+  mkPoolsFunds = fun fundsPerPool pools extraConfig =>
+    let delegators =
+      std.record.fields extraConfig.initialFunds.data
+      |> filter (fun key => std.string.length key == 114) # base address: 1 + 28 + 28 bytes, hex-encoded
+      |> map (fun hex =>
+        let stakeCredHash = substringEnd 56 hex in # the last 56 symbols is stake credential hash
+        let poolId = extraConfig.stakeCredentials.data."%{stakeCredHash}" in
+        {
+          baseAddressHex = hex,
+          poolIndex = "%{std.string.from_number pools."%{poolId}".idx}",
+        })
+    in
+    # cardano-testnet creates at least 3 stake delegators and assigns them to
+    # pools round-robin, so a pool may own several delegator addresses. Split
+    # the pool's funds between them, otherwise the pool's stake is multiplied.
+    let delegatorsPerPool =
+      delegators
+      |> fold_left (fun acc d =>
+        std.record.update d.poolIndex ((std.record.get_or d.poolIndex 0 acc) + 1) acc
+      ) {}
+    in
+    delegators
+    |> fold_left (fun acc d => acc & {
+      "%{d.baseAddressHex}" | force =
+        std.number.floor
+          ((std.record.get d.poolIndex fundsPerPool)
+            / (std.record.get d.poolIndex delegatorsPerPool)),
     }) {}
 in
 let

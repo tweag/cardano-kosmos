@@ -360,6 +360,8 @@ def _parse_cert_inclusion_rules_decision(x: dict) -> Optional[PerasEvent]:
 _EVENT_PARSERS_EXACT: Dict[str, Callable[[dict], Optional[PerasEvent]]] = {
     "Forge.Loop.ForgedBlock": _parse_forged_block,
     "Peras.Vote.Forging.CantReadEnv": lambda _: CantReadEnv(),
+    # A node given no Peras credentials (the big PR since the PerasVoteForging interface).
+    "Peras.Vote.Forging.NoForgingCredentials": lambda _: CantReadEnv(),
     "Peras.Vote.Forging.RulesDecision": _parse_vote_rules_decision,
     "Peras.Vote.Forging.NotAVoterInRound": _parse_not_a_voter_in_round,
     "Peras.Vote.Forging.ForgedVote": _parse_forged_vote,

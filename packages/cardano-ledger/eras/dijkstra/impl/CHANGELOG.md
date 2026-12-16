@@ -2,6 +2,42 @@
 
 ## 0.6.0.0
 
+* Add `NFData` for `TransitionConfig DijkstraEra`
+* Remove redundant `era` parameter from `UpgradeDijkstraPParams`
+* Add `validateOutsideForecast` that can return an `OutsideForecast` failure:
+  - Add `InjectRuleFailure "SUBUTXO" DijkstraUtxoPredFailure era` constraint to the `STS (SUBUTXO era)` instance
+* Move the activation of future stake pool parameters from `POOLREAP` to the new `POOLUPDATE` rule, which runs after `SNAP` and after the DRep pulser is initialized, so that delegators get an entire epoch to respond to the changes:
+  - Add `Cardano.Ledger.Dijkstra.Rules.PoolUpdate` module
+  - Add `POOLUPDATE` and the `EraRule "POOLUPDATE" DijkstraEra` type instance to `Cardano.Ledger.Dijkstra.Era`
+  - Add `Embed (POOLUPDATE era) (EPOCH era)` instance
+  - Add `Embed (EraRule "POOLUPDATE" era) (EPOCH era)` and the `Environment`, `State` and `Signal` equalities for `EraRule "POOLUPDATE" era` to the `STS (EPOCH era)` instance
+  - Retire stake pools with their active parameters, so `POOLREAP` refunds the deposit to the reward account of those parameters, and drop the future parameters of retired stake pools
+  - Record a BLS key that a re-registration adds as registered in the epoch after the boundary that activates it, which is when it first enters the mark snapshot
+* Add `neededTxInsForEndorserBlock`
+* Add `dijkstraAllTxIdsTx`
+* Add `EraEndorserBlockReBuilder` class and `DijkstraEra` instance
+* Add `EbReBuilderState`, `EbReBuilderResult`, `EbReBuilderInitError`, `EbReBuilderError` and `EbReBuilderFinalizerError`
+* Add `reBuildFullEndorserBlock` and `FullEbReBuilderError`
+* Add `validateEbReferencesSize`, `validateEbAnnouncementHash`, `validateEbAnnouncementSize` and `validateEbNotApplied` to `Cardano.Ledger.Dijkstra.Rules.Eb`
+* Add `Eq (EndorserBlock era)` and `Show (EndorserBlock era)` constraints to `EraEndorserBlock`
+* Add `Cardano.Ledger.Dijkstra.Block.Endorser.Builder` module with the `EraEndorserBlockBuilder` type class:
+  - Add `mkInitEbBuilderState`, `snocValidatedTxEbBuilder` and `finalizeEbBuilder` methods
+  - Add `EbBuilderState` and `EbBuilderResult`
+  - Add `mkInitEbBuilderStateDijkstra`, `snocValidatedTxEbBuilderDijkstra` and `finalizeEbBuilderDijkstra`
+  - Add `EraEndorserBlockBuilder DijkstraEra` instance
+  - Export `EraEndorserBlockBuilder`, `EbBuilderState` and `EbBuilderResult` from `Cardano.Ledger.Dijkstra`
+* Add `validateEbReferencesSize` to `Cardano.Ledger.Dijkstra.Rules.Eb`
+* Remove `TooManyExUnits` and `BodyRefScriptsSizeTooBig` from `DijkstraBbodyPredFailure`
+* Use `ConwayLedgersPredFailure` as the predicate failure of the `LEDGERS` rule
+* Change `EraRule "LEDGERS"` from Babbage's `LEDGERS` to Conway's
+* Enforce the `ppMaxEndorserBlockTxsSizeL`, `ppMaxEndorserBlockExUnitsL` and `ppMaxRefScriptSizePerEndorserBlockL` limits in the `EBLEDGERS` rule, stopping at the first failing transaction:
+  - Add `EbTxsSizeTooBig`, `EbExUnitsTooBig` and `EbRefScriptsSizeTooBig` to `Cardano.Ledger.Dijkstra.Rules.EbLedgers`, and `InjectRuleFailure "EBLEDGERS"` and `InjectRuleFailure "EB"` instances for them
+  - Add `validateEbTxsSize`, `validateEbExUnits` and `validateEbRefScriptsSize` to `Cardano.Ledger.Dijkstra.Rules.EbLedgers`
+  - Add `EbLedgersEbTxsSizeTooBig`, `EbLedgersEbExUnitsTooBig` and `EbLedgersEbRefScriptsSizeTooBig` constructors to `EbLedgersPredFailure`
+  - Add `EraRuleFailure "EBLEDGERS" DijkstraEra` type instance and `InjectRuleFailure "EBLEDGERS" EbLedgersPredFailure DijkstraEra` instance
+* Rename `upgradeTimelock` to `upgradeNativeScript`, deprecate the old name, and fix it to retain the original bytes of a native script
+* Reject maximum pledge leverage updates below `1` in `ppuWellFormed` to prevent negative rewards.
+* Add `maxTxSizeForecastL` method to `DijkstraEraForecast` class and add `dfMaxTxSize` field to `DijkstraForecast` record type. It's the existing `maxTxSize` protocol parameter, which wasn't forecasted before Leios.
 * Validate the references of an `EndorserBlock` in the `EB` rule and in `applyEndorserBlockNoValidation`:
   - Add `EbWasNotAnnounced`, `EbReferencesSizeTooBig`, `EbAnnouncementSlotMismatch`, `EbAnnouncementHashMismatch`, `EbAnnouncementSizeMismatch` and `EbAlreadyApplied` to `Cardano.Ledger.Dijkstra.Rules.Eb`, and `InjectRuleFailure "EB"` instances for them
   - Add `validateEbReferences` and `validateEbAnnouncementSlot` to `Cardano.Ledger.Dijkstra.Rules.Eb`
@@ -44,7 +80,7 @@
 * Remove the `StakePoolCostTooLowPOOL` predicate failure
 * Add `getDijkstraMinFeeTxUtxo` and use it in `getMinFeeTxUtxo`
 * Add `DecCBOR (Annotator (DijkstraEbReferences era))` and `ToCBOR (DijkstraEbReferences era)`, so that `DijkstraEbReferences` can be decoded without the full input at hand, eg from the network
-* Add `LeiosCertMissing` and `LeiosCertBlockBodyHasTxs` constructors to `DijkstraBbodyPredFailure`
+* Add `LeiosCertBlockHeaderFlagMismatch` and `LeiosCertBlockBodyHasTxs` constructors to `DijkstraBbodyPredFailure`
 * Rename `decodeDijkstraTopTx` to `decodeDijkstraTopTxInMempool`
 * Remove the `DijkstraEraTx` type class and its `hashTx` method in favour of `HashAnnotated (Tx TopTx DijkstraEra) EraIndependentTx`
 * Add `DijkstraTopTx` and `DijkstraTopTxRaw`
@@ -74,11 +110,21 @@
 
 ### `cddl`
 
+* Change the `bls_key` rule to uncompressed points: `bls_pubkey` is now 192 bytes and `bls_possession_proof` 96 bytes
 * Add the `nonempty_omap` generic rule, with `nonemptyOMap` and a `HuddleRule2 "nonempty_omap"` instance
 * Add the `eb_references` rule, a `nonempty_omap` from transaction hash to transaction size
 
 ### `testlib`
 
+* Add `exampleLeiosVerificationKey`, `exampleLeiosSigningKey`
+* Add `ToExpr` instance for `TransitionConfig DijkstraEra`, `UpgradeDijkstraPParams` and `DijkstraGenesis`
+* Add `InjectRuleFailure "EB"` superclasses for `EbTxsSizeTooBig`, `EbExUnitsTooBig` and `EbRefScriptsSizeTooBig` to `DijkstraEraImp`, and `Arbitrary` and `ToExpr` instances for them
+* Add `EraSpec` instance for `DijkstraEra` into new `Test.Cardano.Ledger.Dijkstra.Spec` module
+* Add `submitBlockWithLeiosCert` and `submitFailingBlockWithLeiosCert`
+* Add `withForecastHorizon`
+* Add `Test.Cardano.Ledger.Dijkstra.Imp.EpochSpec`
+* Add `InjectRuleFailure "EB"` superclasses for `EbTxsSizeTooBig`, `EbExUnitsTooBig` and `EbRefScriptsSizeTooBig` to `DijkstraEraImp`, and `Arbitrary` and `ToExpr` instances for them
+* Add `EraEndorserBlockBuilder` superclass to `DijkstraEraImp`
 * Add `announceEndorserBlock`
 * Add `InjectRuleFailure "EB"` superclasses for `EbWasNotAnnounced`, `EbReferencesSizeTooBig`, `EbAnnouncementSlotMismatch`, `EbAnnouncementHashMismatch`, `EbAnnouncementSizeMismatch` and `EbAlreadyApplied`, and the `Show (PredicateFailure (EraRule "EBLEDGERS" era))` superclass, to `DijkstraEraImp`
 * Add `Arbitrary` and `ToExpr` instances for `EbWasNotAnnounced`, `EbReferencesSizeTooBig`, `EbAnnouncementSlotMismatch`, `EbAnnouncementHashMismatch`, `EbAnnouncementSizeMismatch` and `EbAlreadyApplied`
@@ -107,6 +153,7 @@
 * Add `Arbitrary` instance for `DijkstraEbReferences DijkstraEra`
 * Add `DijkstraEraForecast` superclass to `DijkstraEraImp`
 * Add `Test.Cardano.Ledger.Dijkstra.Translation.TranslatableGen` module with `genTranslatableTxWithNestedTxs`
+* Change `Arbitrary (DijkstraTxCert era)` and `Arbitrary DijkstraDelegCert` to generate every constructor
 
 ## 0.5.0.0
 

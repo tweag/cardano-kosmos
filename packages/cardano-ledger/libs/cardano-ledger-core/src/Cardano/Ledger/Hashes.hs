@@ -29,7 +29,6 @@ module Cardano.Ledger.Hashes (
   -- $eraIndep
   EraIndependentTx,
   EraIndependentTxBody,
-  EraIndependentTxWits,
   EraIndependentBlockHeader,
   EraIndependentBlockHeaderBody,
   EraIndependentBlockBody,
@@ -74,6 +73,7 @@ module Cardano.Ledger.Hashes (
   -- $SAFEHASH
   SafeHash,
   SafeToHash (..),
+  originalBytesSize32,
 
   -- * Header Hash
   HashHeader (..),
@@ -90,9 +90,15 @@ module Cardano.Ledger.Hashes (
   standardAddrHashSize,
 ) where
 
+import Cardano.Base.Bytes (
+  byteArrayFromByteString,
+  byteArrayFromShortByteString,
+  byteArrayToByteString,
+ )
 import qualified Cardano.Crypto.DSIGN as DSIGN
 import Cardano.Crypto.Hash (hashSize)
 import qualified Cardano.Crypto.Hash as Hash
+import Cardano.Crypto.Leios (LeiosDSIGN)
 import qualified Cardano.Crypto.VRF as VRF
 import Cardano.Ledger.Binary (
   DecCBOR (..),
@@ -109,14 +115,19 @@ import Data.Aeson (FromJSON (..), FromJSONKey, ToJSON (..), ToJSONKey, (.:), (.=
 import qualified Data.Aeson as Aeson
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS (length)
-import Data.ByteString.Short (ShortByteString, fromShort)
+import qualified Data.ByteString.Lazy as BSL
+import Data.ByteString.Short (ShortByteString)
 import qualified Data.ByteString.Short as SBS (length)
 import Data.Default (Default (..))
+import Data.Int (Int64)
 import Data.Map.Strict (Map)
 import Data.MemPack
+import Data.Primitive.ByteArray (ByteArray, sizeofByteArray)
 import Data.Typeable
+import Data.Word (Word32)
 import Foreign.Storable (Storable)
 import GHC.Generics (Generic)
+import GHC.Stack (HasCallStack)
 import NoThunks.Class (NoThunks (..))
 import Quiet
 
@@ -136,8 +147,6 @@ type HASH = Hash.Blake2b_256
 data EraIndependentTx
 
 data EraIndependentTxBody
-
-data EraIndependentTxWits
 
 data EraIndependentBlockHeader
 
@@ -234,7 +243,7 @@ fromVRFVerKeyHash = Hash.castHash . unVRFVerKeyHash
 -- | Hash of a BLS verification key. The hash stands in for the key where an 'Ord'
 -- instance is needed, which 'DSIGN.VerKeyDSIGN' does not have.
 newtype BlsVerKeyHash = BlsVerKeyHash
-  {unBlsVerKeyHash :: Hash.Hash HASH (DSIGN.VerKeyDSIGN DSIGN.BLS12381MinSigDSIGN)}
+  {unBlsVerKeyHash :: Hash.Hash HASH (DSIGN.VerKeyDSIGN LeiosDSIGN)}
   deriving (Show, Eq, Ord, Generic)
   deriving newtype
     ( NFData
@@ -345,6 +354,7 @@ newtype SafeHash i = SafeHash (Hash.Hash HASH i)
     , ToJSON
     , FromJSON
     , MemPack
+    , Storable
     )
 
 instance Default (SafeHash i) where
@@ -371,28 +381,65 @@ unsafeMakeSafeHash = SafeHash
 --  'SafeToHash' is a superclass requirement of the 'HashAnnotated' class which provides more
 --   convenient ways to construct SafeHashes than using 'makeHashWithExplicitProxys'.
 class SafeToHash t where
+  {-# MINIMAL (originalBytes | originalByteArray) #-}
+
   -- | Extract the original bytes from 't'
   originalBytes :: t -> ByteString
+  originalBytes = byteArrayToByteString . originalByteArray
 
+  -- | Extract the original bytes from 't' as a `ByteArray`
+  --
+  -- /Note/ - when this is the only method that is defined, make sure to also define
+  -- 'originalBytesSize', otherwise its default will go through 'originalBytes' and
+  -- potentially allocate a copy just to compute the length.
+  originalByteArray :: t -> ByteArray
+  originalByteArray = byteArrayFromByteString . originalBytes
+
+  -- | Number of bytes in 'originalBytes'.
+  --
+  -- Default implementation only needs to be overridden when the instance defines
+  -- `originalByteArray` or there is another way to get the size more efficiently than going through
+  -- the `ByteString`, eg. size is known statically, like for hashes for instance.
   originalBytesSize :: t -> Int
   originalBytesSize = BS.length . originalBytes
 
-  makeHashWithExplicitProxys :: Proxy i -> t -> SafeHash i
-
   -- | Build a @(SafeHash index)@ value given a proxy determining @i@, and the
   --   value to be hashed.
+  makeHashWithExplicitProxys :: Proxy i -> t -> SafeHash i
   makeHashWithExplicitProxys _ x = SafeHash $ Hash.castHash (Hash.hashWith originalBytes x)
 
+instance SafeToHash ByteArray where
+  originalByteArray = id
+  originalBytesSize = sizeofByteArray
+
 instance SafeToHash ShortByteString where
-  originalBytes = fromShort
+  originalByteArray = byteArrayFromShortByteString
   originalBytesSize = SBS.length
 
 instance SafeToHash ByteString where
   originalBytes x = x
 
+instance SafeToHash BSL.ByteString where
+  originalBytes = BSL.toStrict
+
+  -- TODO: switch to `Cardano.Base.Bytes.byteArrayFromLazyByteString`, once `cardano-base-0.1.8` is released
+  originalByteArray = byteArrayFromByteString . BSL.toStrict
+  originalBytesSize = fromIntegral @Int64 @Int . BSL.length
+  makeHashWithExplicitProxys p lbs =
+    case BSL.toChunks lbs of
+      -- Common case of a single chunk lazy ByteString will likely be faster to process without
+      -- using incremental interface
+      [chunk] -> makeHashWithExplicitProxys p chunk
+      chunks ->
+        SafeHash . snd $
+          Hash.withHashContextST @HASH $ \ctx ->
+            mapM_ (Hash.hashUpdate ctx) chunks
+
 -- | Hash of a hash. Hash is always safe to hash. Do you even hash?
 instance Hash.HashAlgorithm h => SafeToHash (Hash.Hash h i) where
   originalBytes = Hash.hashToBytes
+  originalByteArray = Hash.hashToByteArray
+  originalBytesSize _ = fromIntegral @Word @Int $ Hash.hashSize (Proxy @h)
 
 -- | Types that are 'SafeToHash' AND have the type uniquely determines the 'index' type
 -- tag of @`SafeHash` index@
@@ -428,3 +475,15 @@ standardHashSize = fromIntegral . hashSize $ Proxy @HASH
 
 standardAddrHashSize :: Int
 standardAddrHashSize = fromIntegral . hashSize $ Proxy @ADDRHASH
+
+-- | Same as `originalBytesSize`, but producing @`Word32`@. It is partial only
+-- for types that are larger than 4GiB, which do not exist on Cardano.
+originalBytesSize32 :: (HasCallStack, SafeToHash t) => t -> Word32
+originalBytesSize32 x
+  | sz > fromIntegral @Word32 @Int maxBound =
+      error $ "Original bytes size does not fit in Word32: " <> show sz
+  | otherwise = fromIntegral @Int @Word32 sz
+  where
+    -- Note that we do not need to check negative numbers, because
+    -- `originalBytesSize` is guaranteed to return a non-negative value
+    sz = originalBytesSize x

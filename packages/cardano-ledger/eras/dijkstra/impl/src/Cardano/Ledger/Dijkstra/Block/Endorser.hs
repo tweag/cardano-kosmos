@@ -21,10 +21,12 @@ module Cardano.Ledger.Dijkstra.Block.Endorser (
   EbTransactions (..),
   DijkstraEndorserBlock (..),
   EraEndorserBlock (..),
+  neededTxInsForEndorserBlock,
   pattern EbReferences,
 ) where
 
 import Cardano.Ledger.Binary (Annotator, DecCBOR (..), EncCBOR, ToCBOR)
+import Cardano.Ledger.Block (neededTxIns)
 import Cardano.Ledger.Core (EraTx, TopTx, Tx)
 import Cardano.Ledger.Dijkstra.Era (DijkstraEra)
 import Cardano.Ledger.Dijkstra.Tx ()
@@ -46,10 +48,12 @@ import Cardano.Ledger.MemoBytes (
   getMemoSafeHash,
   mkMemoizedEra,
  )
+import Cardano.Ledger.TxIn (TxIn)
 import Control.DeepSeq (NFData)
 import Control.Monad (when)
 import Data.Kind (Type)
 import Data.Sequence.Strict (StrictSeq)
+import Data.Set (Set)
 import Data.SimpleOMap.Strict (OMap)
 import Data.Typeable (Typeable)
 import Data.Word (Word32)
@@ -136,6 +140,8 @@ class
   , ToCBOR (EbReferences era)
   , DecCBOR (Annotator (EbReferences era))
   , HashAnnotated (EbReferences era) EraIndependentEbReferences
+  , Eq (EndorserBlock era)
+  , Show (EndorserBlock era)
   ) =>
   EraEndorserBlock era
   where
@@ -169,3 +175,12 @@ instance EraEndorserBlock DijkstraEra where
   txRefsEbReferencesG = to (unDijkstraEbReferencesRaw . getMemoRawType)
   referencesEndorserBlockL = lens debReferences $ \b r -> b {debReferences = r}
   transactionsEndorserBlockL = lens debTransactions $ \b t -> b {debTransactions = t}
+
+-- | Same as `Cardano.Ledger.Block.neededTxInsForBlock`, but for `EndorserBlock`.
+neededTxInsForEndorserBlock ::
+  forall era.
+  EraEndorserBlock era =>
+  EndorserBlock era ->
+  Set TxIn
+neededTxInsForEndorserBlock eb = neededTxIns $ unEbTransactions $ eb ^. transactionsEndorserBlockL
+{-# INLINE neededTxInsForEndorserBlock #-}

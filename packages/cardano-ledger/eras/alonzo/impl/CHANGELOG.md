@@ -2,6 +2,11 @@
 
 ## 1.19.0.0
 
+* Add `NFData` for `TransitionConfig AlonzoEra`
+* Add `Generic` instance for `AlonzoExtraConfig`
+* Remove `HashAnnotated (AlonzoTxWits era) EraIndependentTxWits` type class instance
+* Remove `MemoHashIndex (AlonzoTxWitsRaw era)` type family instance
+* Change `validateExUnits` to take `PParams` and the total `ExUnits` of the block instead of the transactions, and to return a `Test` instead of a `Rule`
 * Add `asatUTxO` field to `AlonzoStAnnTx`
 * Replace the `Tx l era` argument of `validateExUnitsTooBigUTxO` with `StAnnTx TopTx era`
 * Add `ExUnits` argument to `alonzoMinFeeTx`
@@ -21,6 +26,12 @@
 
 ### `testlib`
 
+* Add `impSlotToPOSIXTime`
+* Add `impAddPlutusScript` to register Plutus scripts at runtime, e.g. scripts with applied parameters
+* Change `impLookupScriptContext` and `impLookupPlutusScript` to run in `ImpTestM`, so they also find the scripts registered with `impAddPlutusScript`
+* Add `ToExpr` instance for `UpgradeAlonzoPParams`, `AlonzoExtraConfig` and `AlonzoGenesis`
+* Add `EraSpec` instance for `AlonzoEra` into new `Test.Cardano.Ledger.Alonzo.Spec` module
+* Add `nonUnitReturnValueNoDatum` Plutus script to `plutusTestScripts`
 * Add `mkTestLedgerTxInfoWithScripts`
 * Restrict `mkTestLedgerTxInfo` to `TopTx` transactions
 * Add `Arbitrary` instance for `MempoolTx AlonzoEra`
@@ -42,6 +53,7 @@
 * Change `mkTxWithPlutusAndBootstrapAddress` and `mkTokenMintingTx` to return `AnyLevelTx`
 * Add `DecCBOR` instances for `PlutusData` and `Data`
 * Add `mkTokenMintingTx`
+* Add `makeFixupCollateralInput` and `requiredCollateral`, and use `makeFixupCollateralInput` in `addCollateralInput` to cover the fee set by the fixup
 
 ## 1.18.0.0
 

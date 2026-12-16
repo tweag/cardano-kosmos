@@ -21,9 +21,8 @@ module Cardano.Ledger.Dijkstra.Rules.Pool (
   poolTransition,
 ) where
 
-import Cardano.Crypto.DSIGN (verifyPossessionProofDSIGN)
-import Cardano.Crypto.DSIGN.BLS12381.Internal (minSigPoPDST)
 import Cardano.Crypto.Hash.Class (hashSize)
+import Cardano.Crypto.Leios (unsafeProveLeiosVerificationKey)
 import Cardano.Ledger.BaseTypes
 import Cardano.Ledger.Binary (
   DecCBOR (..),
@@ -33,11 +32,11 @@ import Cardano.Ledger.Binary (
  )
 import Cardano.Ledger.Dijkstra.Core
 import Cardano.Ledger.Dijkstra.Era (DijkstraEra, POOL)
-import Cardano.Ledger.Rules.ValidationMode (checkFailOnJust, checkFailOnJustStatic)
+import Cardano.Ledger.Rules.ValidationMode (checkFailOnJust, checkFailOnLeftStatic)
 import qualified Cardano.Ledger.Shelley.Rules as Shelley
 import Cardano.Ledger.State
 import Control.DeepSeq (NFData)
-import Control.Monad (forM_, guard)
+import Control.Monad (forM, forM_, guard, void)
 import Control.Monad.Trans.Reader (asks)
 import Control.State.Transition (
   STS (..),
@@ -194,8 +193,9 @@ instance
 --
 -- The Dijkstra POOLREAP rule keeps these invariants at the epoch boundary: a
 -- pool whose future VRF or BLS key hash differs from its active one releases
--- the active one once the future parameters are adopted, and a retired pool
--- releases the key hashes it uses.
+-- the active one, which POOLUPDATE then replaces with the future one, and a
+-- retired pool releases the key hashes it uses, including those of its future
+-- parameters.
 poolTransition ::
   forall rule era.
   ( EraPParams era
@@ -238,17 +238,13 @@ poolTransition = do
               <= fromIntegral (hashSize ([] @HASH))
                 ?! injectFailure (PoolMedataHashTooBig sppId s)
 
-      -- Returns the BlsKey wrapped in 'SJust' if it is invalid. A valid 'BlsKey' returns 'SNothing'.
-      let invalidBlsKey = do
-            SJust blsKey@BlsKey {blsPubKey, blsPossessionProof} <- pure newBlsKey
-            Left _ <-
-              pure $
-                verifyPossessionProofDSIGN
-                  minSigPoPDST
-                  blsPubKey
-                  blsPossessionProof
-            pure (sppId, blsKey)
-      checkFailOnJustStatic invalidBlsKey $ uncurry BlsKeyInvalidProofOfPossession
+      newProvenKey <- forM newBlsKey $ \blsKey -> do
+        checkFailOnLeftStatic (void $ verifyBlsKey blsKey) $
+          const (BlsKeyInvalidProofOfPossession sppId blsKey)
+        -- We must do this unsafe cast in order not to run actual PoP
+        -- verification when running the rules without static validation
+        -- or with no validation at all
+        pure $ unsafeProveLeiosVerificationKey $ blsPubKey blsKey
 
       let newBlsKeyHash = hashBlsKey <$> newBlsKey
           -- Returns the BLS key if another pool uses its public key, which is the case when
@@ -274,7 +270,14 @@ poolTransition = do
               & psStakePoolsL
                 %~ Map.insert
                   sppId
-                  (mkStakePoolState cEpoch SNothing (pp ^. ppPoolDepositCompactL) mempty stakePoolParams)
+                  ( mkStakePoolState
+                      cEpoch
+                      SNothing
+                      (pp ^. ppPoolDepositCompactL)
+                      mempty
+                      newProvenKey
+                      stakePoolParams
+                  )
               & psVRFKeyHashesL %~ addVRFKeyHashOccurrence sppVrf
               & psBlsKeyHashesL %~ trackNewBlsKeyHash
         -- re-register Pool
@@ -282,6 +285,8 @@ poolTransition = do
           let activeVrf = stakePoolState ^. spsVrfL
               mbFutureParams = Map.lookup sppId psFutureStakePoolParams
               mbFutureVrf = (^. sppVrfL) <$> mbFutureParams
+              activeBlsKey = bksKey <$> stakePoolState ^. spsBlsKeyStateL
+              futureBlsKey = sppBlsKey =<< maybeToStrictMaybe mbFutureParams
               -- The only reference to this VRF key hash, if any, must be the
               -- pool's own, held through its active or its future parameters.
               expectedOccurrences
@@ -305,9 +310,8 @@ poolTransition = do
                           | otherwise = id
                      in addNewOccurrence . removeOldOccurrence
                 | otherwise = id
-              activeBlsKeyHash = hashBlsKey . bksKey <$> stakePoolState ^. spsBlsKeyL
-              newFutureBlsKeyHash =
-                hashBlsKey <$> (sppBlsKey =<< maybeToStrictMaybe mbFutureParams)
+              activeBlsKeyHash = hashLeiosVerificationKey <$> activeBlsKey
+              newFutureBlsKeyHash = hashBlsKey <$> futureBlsKey
               -- The re-registration replaces the future parameters, which releases their BLS key,
               -- unless the active parameters use it as well. If the re-registration uses that
               -- same key, `trackNewBlsKeyHash` records it again.

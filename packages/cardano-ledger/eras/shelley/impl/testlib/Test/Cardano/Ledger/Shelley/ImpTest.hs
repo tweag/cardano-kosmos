@@ -77,7 +77,7 @@ module Test.Cardano.Ledger.Shelley.ImpTest (
   submitFailingSubsetTx,
   submitFailingSubsetTxM,
   trySubmitTx,
-  trySubmitMempoolTx,
+  tryApplyMempoolTx,
   tryReapplyMempoolTx,
   submitBlock_,
   submitBlock,
@@ -149,6 +149,8 @@ module Test.Cardano.Ledger.Shelley.ImpTest (
   addRootTxIn,
   fixupTxOuts,
   fixupFees,
+  fixupFeeOf,
+  fixupMinFee,
   fixupAuxDataHash,
   impLookupNativeScript,
   impGetUTxO,
@@ -205,8 +207,10 @@ module Test.Cardano.Ledger.Shelley.ImpTest (
   impNESL,
   impGlobalsL,
   impCurSlotNoG,
+  impEpochFirstSlot,
   impKeyPairsG,
   impNativeScriptsG,
+  impPlutusScriptsL,
   produceScript,
   advanceToPointOfNoReturn,
   simulateThenRestore,
@@ -431,6 +435,7 @@ data ImpTestState era = ImpTestState
   , impKeyPairs :: !(Map (KeyHash Witness) (KeyPair Witness))
   , impByronKeyPairs :: !(Map BootstrapAddress ByronKeyPair)
   , impNativeScripts :: !(Map ScriptHash (NativeScript era))
+  , impPlutusScripts :: !(Map ScriptHash ScriptTestContext)
   , impCurSlotNo :: !SlotNo
   , impGlobals :: !Globals
   , impEvents :: Seq (SomeSTSEvent era)
@@ -484,6 +489,12 @@ impCurSlotNoL = lens impCurSlotNo (\x y -> x {impCurSlotNo = y})
 impCurSlotNoG :: SimpleGetter (ImpTestState era) SlotNo
 impCurSlotNoG = impCurSlotNoL
 
+-- | First slot of the given epoch
+impEpochFirstSlot :: EpochNo -> ImpTestM era SlotNo
+impEpochFirstSlot epochNo = do
+  globals <- gets impGlobals
+  pure $ epochInfoFirst (epochInfoPure globals) epochNo
+
 impRootTxInL :: Lens' (ImpTestState era) TxIn
 impRootTxInL = lens impRootTxIn (\x y -> x {impRootTxIn = y})
 
@@ -499,6 +510,9 @@ impNativeScriptsL = lens impNativeScripts (\x y -> x {impNativeScripts = y})
 impNativeScriptsG ::
   SimpleGetter (ImpTestState era) (Map ScriptHash (NativeScript era))
 impNativeScriptsG = impNativeScriptsL
+
+impPlutusScriptsL :: Lens' (ImpTestState era) (Map ScriptHash ScriptTestContext)
+impPlutusScriptsL = lens impPlutusScripts (\x y -> x {impPlutusScripts = y})
 
 impEventsL :: Lens' (ImpTestState era) (Seq (SomeSTSEvent era))
 impEventsL = lens impEvents (\x y -> x {impEvents = y})
@@ -792,6 +806,7 @@ defaultInitImpTestState nes = do
       , impKeyPairs = prepState ^. keyPairsL
       , impByronKeyPairs = prepState ^. keyPairsByronL
       , impNativeScripts = mempty
+      , impPlutusScripts = mempty
       , impCurSlotNo = slotNo
       , impGlobals = globals
       , impEvents = mempty
@@ -1328,16 +1343,13 @@ fixupFees txOriginal = impAnn "fixupFees" $ do
   pp <- getsNES $ nesEsL . curPParamsEpochStateL
   utxo <- getUTxO
   certState <- getsNES $ nesEsL . esLStateL . lsCertStateL
-  witsPState <- impWitsPState tx
   addr <-
     if eraProtVerLow @era < natVersion @12
       then freshKeyAddr_
       else
         -- Stake pointers are not allowed starting with Dijkstra
         freshKeyAddrNoPtr_
-  nativeScriptKeyPairs <- impNativeScriptKeyPairs tx
   let
-    nativeScriptKeyWits = Map.keysSet nativeScriptKeyPairs
     accounts = certState ^. certDStateL . accountsL
     consumedValue = shelleyConsumed pp accounts utxo (tx ^. bodyTxL)
     producedValue = produced pp (certState ^. certPStateL) (tx ^. bodyTxL)
@@ -1353,12 +1365,7 @@ fixupFees txOriginal = impAnn "fixupFees" $ do
     changeBeforeFeeTxOut = mkBasicTxOut addr (inject changeBeforeFee)
     txNoWits = tx & bodyTxL . outputsTxBodyL %~ (:|> changeBeforeFeeTxOut)
     outsBeforeFee = tx ^. bodyTxL . outputsTxBodyL
-    suppliedFee = txOriginal ^. bodyTxL . feeTxBodyL
-    fee0
-      | suppliedFee == zero =
-          calcMinFeeTxNativeScriptWits utxo pp witsPState txNoWits nativeScriptKeyWits
-      | otherwise = suppliedFee
-    fee = rationalToCoinViaCeiling $ coinToRational fee0 * (11 % 10)
+  fee <- fixupFeeOf txOriginal <$> fixupMinFee txNoWits
   logString "Validating change"
   change <- ensureNonNegativeCoin $ changeBeforeFeeTxOut ^. coinTxOutL <-> fee
   logToExpr change
@@ -1376,6 +1383,26 @@ fixupFees txOriginal = impAnn "fixupFees" $ do
             & bodyTxL . outputsTxBodyL .~ outsBeforeFee
             & bodyTxL . feeTxBodyL .~ (fee <> change)
   pure txWithFee
+
+-- | Fee that `fixupFees` sets on @tx@ when its minimum fee is @minFee@: the fee
+-- already set on @tx@, unless it is zero, plus a 10% margin.
+fixupFeeOf :: EraTx era => Tx TopTx era -> Coin -> Coin
+fixupFeeOf tx minFee = rationalToCoinViaCeiling $ coinToRational fee0 * (11 % 10)
+  where
+    suppliedFee = tx ^. bodyTxL . feeTxBodyL
+    fee0
+      | suppliedFee == zero = minFee
+      | otherwise = suppliedFee
+
+-- | Minimum fee that `fixupFees` charges for @tx@, including the key witnesses
+-- that the fixup adds to it later.
+fixupMinFee :: ShelleyEraImp era => Tx TopTx era -> ImpTestM era Coin
+fixupMinFee tx = do
+  pp <- getsPParams id
+  utxo <- getUTxO
+  witsPState <- impWitsPState tx
+  nativeScriptKeyPairs <- impNativeScriptKeyPairs tx
+  pure $ calcMinFeeTxNativeScriptWits utxo pp witsPState tx $ Map.keysSet nativeScriptKeyPairs
 
 -- | Adds an auxiliary data hash if auxiliary data present, while the hash of it is not.
 fixupAuxDataHash :: (EraTx era, Applicative m) => Tx l era -> m (Tx l era)
@@ -1572,13 +1599,13 @@ submitFailingSubsetTxM tx mkExpectedFailures = do
     significantSet
     expectedSet
 
--- | Submit a transaction through `applyTxWithFullValidation`, instead
+-- | Apply a transaction through `applyTxWithFullValidation`, instead
 -- of running the LEDGER rule directly.
-trySubmitMempoolTx ::
+tryApplyMempoolTx ::
   (HasCallStack, ShelleyEraImp era) =>
   Tx TopTx era ->
   ImpTestM era (Either (ApplyTxError era) (MempoolState era, ValidatedTx era))
-trySubmitMempoolTx tx = do
+tryApplyMempoolTx tx = do
   txFixed <- asks iteFixup >>= ($ tx)
   logToExpr txFixed
   withMempoolContext $ \globals mempoolEnv mempoolState ->

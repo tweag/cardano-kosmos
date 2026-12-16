@@ -7,6 +7,7 @@
 module Test.Cardano.Ledger.Dijkstra.Imp.SubPoolSpec (spec) where
 
 import Cardano.Crypto.Hash.Class (hashSize)
+import Cardano.Crypto.Leios (unLeiosVerificationKey, unproveLeiosVerificationKey)
 import Cardano.Ledger.Address (accountAddressIdL, accountAddressNetworkIdL)
 import Cardano.Ledger.BaseTypes (
   EpochInterval (..),
@@ -24,7 +25,7 @@ import Cardano.Ledger.Shelley.LedgerState (esLStateL, lsCertStateL, nesELL, nesE
 import qualified Data.Map.Strict as Map
 import Data.Proxy (Proxy (..))
 import qualified Data.Set as Set
-import Lens.Micro ((&), (.~), (^.))
+import Lens.Micro (to, (&), (.~), (^.))
 import Lens.Micro.Extras (view)
 import Test.Cardano.Base.Bytes (genByteArray)
 import Test.Cardano.Ledger.Dijkstra.ImpTest
@@ -51,11 +52,13 @@ expectStakePoolParams ::
   DijkstraEraImp era => KeyHash StakePool -> Maybe (StakePoolParams era) -> ImpTestM era ()
 expectStakePoolParams kh expected = impAnn "expectStakePoolParams" $ do
   actual <- lookupStakePoolParams kh
+  let sppAccountIdL = sppAccountAddressL . accountAddressIdL
+      spsBlsPubKeyL = spsBlsKeyStateL . to (fmap $ unproveLeiosVerificationKey . bksKey)
+      sppBlsPubKeyL = sppBlsKeyL . to (fmap blsPubKey)
   impAnn "accountId" $
-    (view spsAccountIdL <$> actual)
-      `shouldBeExpr` (view (sppAccountAddressL . accountAddressIdL) <$> expected)
+    (view spsAccountIdL <$> actual) `shouldBeExpr` (view sppAccountIdL <$> expected)
   impAnn "blsKey" $
-    (fmap bksKey . view spsBlsKeyL <$> actual) `shouldBeExpr` (view sppBlsKeyL <$> expected)
+    (view spsBlsPubKeyL <$> actual) `shouldBeExpr` (view sppBlsPubKeyL <$> expected)
   impAnn "vrf" $ (view spsVrfL <$> actual) `shouldBeExpr` (view sppVrfL <$> expected)
   impAnn "pledge" $ (view spsPledgeL <$> actual) `shouldBeExpr` (view sppPledgeL <$> expected)
   impAnn "cost" $ (view spsCostL <$> actual) `shouldBeExpr` (view sppCostL <$> expected)
@@ -64,6 +67,8 @@ expectStakePoolParams kh expected = impAnn "expectStakePoolParams" $ do
   impAnn "relays" $ (view spsRelaysL <$> actual) `shouldBeExpr` (view sppRelaysL <$> expected)
   impAnn "metadata" $ (view spsMetadataL <$> actual) `shouldBeExpr` (view sppMetadataL <$> expected)
 
+-- TODO: Change the `disableInConformanceIt` tests below back to `it` after the spec is updated.
+-- https://github.com/IntersectMBO/cardano-ledger/issues/6266.
 spec :: forall era. DijkstraEraImp era => SpecWith (ImpInit (LedgerSpec era))
 spec = describe "SUBPOOL" $ do
   describe "Pool registration" $ do
@@ -415,7 +420,7 @@ spec = describe "SUBPOOL" $ do
       expectBlsKeyTaken kh2 newKey
       expectBlsKeys [key1, newKey]
 
-    it "a pending future key is released as soon as the pool replaces it" $ do
+    disableInConformanceIt "a pending future key is released as soon as the pool replaces it" $ do
       key <- freshBlsKey
       kh <- registerBlsPool (SJust key)
       futureKey <- freshBlsKey
@@ -432,7 +437,7 @@ spec = describe "SUBPOOL" $ do
       expectActiveBlsKey kh (SJust newFutureKey)
       expectBlsKeys [futureKey, newFutureKey]
 
-    it "the active key stays taken when the future parameters move away from it" $ do
+    disableInConformanceIt "the active key stays taken when the future parameters move away from it" $ do
       key <- freshBlsKey
       kh <- registerBlsPool (SJust key)
       reregisterBlsPool kh (SJust key)
@@ -445,7 +450,7 @@ spec = describe "SUBPOOL" $ do
       expectActiveBlsKey kh (SJust newKey)
       expectBlsKeys [newKey]
 
-    it "a key is released when its holder switches to a fresh one" $ do
+    disableInConformanceIt "a key is released when its holder switches to a fresh one" $ do
       key <- freshBlsKey
       kh <- registerBlsPool (SJust key)
       newKey <- freshBlsKey
@@ -462,7 +467,7 @@ spec = describe "SUBPOOL" $ do
       -- ... but only a single one
       expectBlsKeyTakenByNewPool key
 
-    it "a key is released when its holder drops it" $ do
+    disableInConformanceIt "a key is released when its holder drops it" $ do
       key <- freshBlsKey
       kh <- registerBlsPool (SJust key)
       reregisterBlsPool kh SNothing
@@ -546,7 +551,8 @@ spec = describe "SUBPOOL" $ do
     expectActiveBlsKey kh mbBlsKey = do
       pools <- psStakePools <$> getPState
       sps <- expectJust $ Map.lookup kh pools
-      bksKey <$> spsBlsKey sps `shouldBe` mbBlsKey
+      (unLeiosVerificationKey . bksKey <$> spsBlsKey sps)
+        `shouldBe` (unLeiosVerificationKey . blsPubKey <$> mbBlsKey)
     expectFutureBlsKey :: KeyHash StakePool -> StrictMaybe BlsKey -> ImpTestM era ()
     expectFutureBlsKey kh mbBlsKey = do
       fps <- psFutureStakePoolParams <$> getPState

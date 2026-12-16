@@ -1,3 +1,4 @@
+{-# LANGUAGE BangPatterns #-}
 {-# LANGUAGE DataKinds #-}
 {-# LANGUAGE FlexibleContexts #-}
 {-# LANGUAGE LambdaCase #-}
@@ -41,29 +42,29 @@ module Test.Cardano.Ledger.Dijkstra.ImpTest (
   makeEndorserBlock,
   mkEbReferencesAnnouncement,
   announceEndorserBlock,
+  withForecastHorizon,
+  submitBlockWithLeiosCert,
+  submitFailingBlockWithLeiosCert,
 ) where
 
 import Cardano.Base.Typeable (Typeable)
-import Cardano.Crypto.DSIGN (createPossessionProofDSIGN, deriveVerKeyDSIGN, signDSIGN)
+import Cardano.Crypto.DSIGN (createPossessionProofDSIGN, signDSIGN)
 import Cardano.Crypto.Hash.Class (hashToBytes)
 import Cardano.Crypto.Leios (
   LeiosCert,
   LeiosSigningKey,
   aggregateLeiosCert,
+  deriveLeiosVerificationKey,
   getLeiosSeatId,
-  leiosSignContext,
  )
 import Cardano.Ledger.Allegra.Scripts (
   pattern RequireTimeExpire,
   pattern RequireTimeStart,
  )
+import Cardano.Ledger.Babbage.Collateral (collOuts)
 import Cardano.Ledger.BaseTypes
 import Cardano.Ledger.Binary (DecCBOR, EncCBOR)
-import Cardano.Ledger.Block (
-  Block,
-  EbReferencesAnnouncement (..),
-  ebReferencesAnnouncementBlockHeaderL,
- )
+import Cardano.Ledger.Block
 import Cardano.Ledger.Coin
 import Cardano.Ledger.Compactible
 import Cardano.Ledger.Conway.Governance (
@@ -84,6 +85,7 @@ import Cardano.Ledger.Dijkstra (
   DijkstraEra,
   DijkstraEraForecast,
   EndorserBlockTransitionError (..),
+  EraEndorserBlockBuilder,
   applyEndorserBlockEither,
  )
 import Cardano.Ledger.Dijkstra.Block.Endorser (
@@ -91,7 +93,7 @@ import Cardano.Ledger.Dijkstra.Block.Endorser (
   EraEndorserBlock (..),
   pattern EbReferences,
  )
-import Cardano.Ledger.Dijkstra.BlockBody (DijkstraEraBlockBody)
+import Cardano.Ledger.Dijkstra.BlockBody
 import Cardano.Ledger.Dijkstra.Core
 import Cardano.Ledger.Dijkstra.Rules
 import Cardano.Ledger.Dijkstra.Scripts (
@@ -113,6 +115,7 @@ import Cardano.Ledger.Shelley.Scripts (
 import Cardano.Ledger.State
 import Cardano.Ledger.Tools (ensureMinCoinTxOut)
 import Cardano.Ledger.Val
+import Cardano.Slotting.EpochInfo (EpochInfo (..))
 import Control.Monad (foldM, forM)
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.State (gets)
@@ -120,13 +123,16 @@ import Control.State.Transition.Extended (SingEP (..), ValidationPolicy (..))
 import Data.Foldable
 import Data.List.NonEmpty (NonEmpty (..))
 import qualified Data.Map.Strict as Map
+import Data.Maybe (isJust, isNothing)
 import qualified Data.OMap.Strict as OMap
 import Data.Sequence.Strict (StrictSeq)
 import qualified Data.Set as Set
 import qualified Data.SimpleOMap.Strict as SimpleOMap
+import Data.String (fromString)
 import Data.Traversable (mapAccumM)
-import Data.Word (Word32)
 import Lens.Micro
+import Lens.Micro.Extras (view)
+import Lens.Micro.Mtl (use, (.=))
 import Test.Cardano.Ledger.BlockHeader (TestBlockHeader)
 import Test.Cardano.Ledger.Conway.ImpTest
 import Test.Cardano.Ledger.Core.Binary.RoundTrip (roundTripEraExpectation)
@@ -165,7 +171,7 @@ instance ShelleyEraImp DijkstraEra where
   impScriptsProvided utxo tx =
     withBothTxLevels tx (getScriptsProvided utxo) $ \subTx ->
       getScriptsProvided utxo (mkTopTxWithSubTxs [subTx])
-  expectTxSuccess = impBabbageExpectTxSuccess
+  expectTxSuccess = impDijkstraExpectTxSuccess
   modifyImpInitProtVer = conwayModifyImpInitProtVer
   genRegTxCert = dijkstraGenRegTxCert
   genUnRegTxCert = dijkstraGenUnRegTxCert
@@ -186,6 +192,42 @@ dijkstraTopTxFromAnyLevel atx = do
         , topTx
         ]
 
+impDijkstraExpectTxSuccess ::
+  ( HasCallStack
+  , AlonzoEraImp era
+  , DijkstraEraTxBody era
+  ) =>
+  Tx TopTx era -> ImpTestM era ()
+impDijkstraExpectTxSuccess tx = do
+  utxo <- getsNES utxoL
+  let allInputs = tx ^. bodyTxL . allInputsTxBodyF
+      spendInputs =
+        foldMap (view (bodyTxL . inputsTxBodyL)) (OMap.elems (tx ^. bodyTxL . subTransactionsTxBodyL))
+          <> (tx ^. bodyTxL . inputsTxBodyL)
+      collaterals = tx ^. bodyTxL . collateralInputsTxBodyL
+      outputs =
+        Map.toList . unUTxO $
+          foldMap (txouts . view bodyTxL) (OMap.elems (tx ^. bodyTxL . subTransactionsTxBodyL))
+            <> txouts (tx ^. bodyTxL)
+      returns = Map.toList . unUTxO . collOuts $ tx ^. bodyTxL
+  if tx ^. isPhase2ValidTxL == Phase2Valid
+    then do
+      impAnn "Spending inputs should be gone from UTxO" $
+        expectUTxOContent utxo [(txIn, isNothing) | txIn <- Set.toList spendInputs]
+      impAnn "Outputs should be in UTxO" $
+        expectUTxOContent utxo [(txIn, (== Just txOut)) | (txIn, txOut) <- outputs]
+      impAnn "Collateral return should not be in UTxO" $
+        expectUTxOContent utxo [(txIn, isNothing) | (txIn, _txOut) <- returns]
+    else do
+      impAnn "Non-collateral inputs should still be in UTxO" $
+        expectUTxOContent utxo [(txIn, isJust) | txIn <- Set.toList $ allInputs Set.\\ collaterals]
+      impAnn "Outputs should not be in UTxO" $
+        expectUTxOContent utxo [(txIn, isNothing) | (txIn, _txOut) <- outputs]
+      impAnn "Collateral inputs should not be in UTxO" $
+        expectUTxOContent utxo [(txIn, isNothing) | txIn <- Set.toList collaterals]
+      impAnn "Collateral return should be in UTxO" $
+        expectUTxOContent utxo [(txIn, (== Just txOut)) | (txIn, txOut) <- returns]
+
 instance AllegraEraImp DijkstraEra
 
 instance MaryEraImp DijkstraEra
@@ -202,6 +244,7 @@ class
   , DijkstraEraForecast era
   , DijkstraEraBlockBody era
   , EraEndorserBlock era
+  , EraEndorserBlockBuilder era
   , InjectRuleFailure "BBODY" DijkstraBbodyPredFailure era
   , InjectRuleFailure "BBODY" DijkstraLeiosCertPredFailure era
   , InjectRuleFailure "LEDGER" DijkstraLedgerPredFailure era
@@ -227,6 +270,9 @@ class
   , InjectRuleFailure "EB" EbAnnouncementHashMismatch era
   , InjectRuleFailure "EB" EbAnnouncementSizeMismatch era
   , InjectRuleFailure "EB" EbAlreadyApplied era
+  , InjectRuleFailure "EB" EbTxsSizeTooBig era
+  , InjectRuleFailure "EB" EbExUnitsTooBig era
+  , InjectRuleFailure "EB" EbRefScriptsSizeTooBig era
   , Show (PredicateFailure (EraRule "EBLEDGERS" era))
   , Inject (NonEmpty (Conway.PredicateFailure (EraRule "MEMPOOL" era))) (ApplyTxError era)
   , STS (EraRule "EB" era)
@@ -386,7 +432,7 @@ submitFailingMempoolTx ::
   NonEmpty (DijkstraMempoolPredFailure era) ->
   ImpTestM era ()
 submitFailingMempoolTx tx expectedFailures = do
-  result <- trySubmitMempoolTx tx
+  result <- tryApplyMempoolTx tx
   expectMempoolRejection result expectedFailures
 
 -- | Expect the result of a mempool submission to be a rejection with exactly
@@ -511,13 +557,14 @@ applyPoolRegistrations pState tx = do
   epochNo <- getsNES nesELL
   deposit <- getsNES $ nesEsL . curPParamsEpochStateL . ppPoolDepositCompactL
   let register ps = \case
-        RegPoolTxCert spp
-          | Map.member (sppId spp) (psStakePools ps) ->
-              ps & psFutureStakePoolParamsL %~ Map.insert (sppId spp) spp
-          | otherwise ->
-              ps
-                & psStakePoolsL
-                  %~ Map.insert (sppId spp) (mkStakePoolState epochNo SNothing deposit mempty spp)
+        RegPoolTxCert spp ->
+          let
+            !provenBlsKey = either error SJust . verifyBlsKey =<< sppBlsKey spp
+            sps = mkStakePoolState epochNo SNothing deposit mempty provenBlsKey spp
+           in
+            if Map.member (sppId spp) (psStakePools ps)
+              then ps & psFutureStakePoolParamsL %~ Map.insert (sppId spp) spp
+              else ps & psStakePoolsL %~ Map.insert (sppId spp) sps
         _ -> ps
   pure $ foldl' register pState (tx ^. bodyTxL . certsTxBodyL)
 
@@ -532,28 +579,26 @@ detectLegacyMode tx = do
   let stAnnTx = mkStAnnTx epochInfo systemStart pp utxo mempty tx
   pure $ stAnnTx ^. plutusLegacyModeStAnnTxG
 
--- | Add a collateral input to the top-level transaction when a
--- sub-transaction needs a Plutus script.
+-- | Add a collateral input to the top-level transaction when a sub-transaction
+-- needs a Plutus script.
 --
 -- Collateral is validated across the whole batch but the inherited
--- `addCollateralInput` step only inspects the top-level transaction's
--- own script needs. This step covers the sub-transactions. Both skip
--- when a collateral input is already present, so at most one collateral
--- input is added for the whole batch, and neither step overrides
--- collateral that a test set itself.
-addCollateralInputForSubTxs ::
-  DijkstraEraImp era =>
-  Tx TopTx era ->
-  ImpTestM era (Tx TopTx era)
+-- `addCollateralInput` step only inspects the top-level transaction's own
+-- script needs. This step covers the sub-transactions. Both skip when a
+-- collateral input is already present, so at most one collateral input is added
+-- for the whole batch, and neither step overrides collateral that a test
+-- already set. The collateral input covers the fee of the whole batch, as
+-- explained in `addCollateralInput`.
+addCollateralInputForSubTxs :: DijkstraEraImp era => Tx TopTx era -> ImpTestM era (Tx TopTx era)
 addCollateralInputForSubTxs tx
-  | not (null (tx ^. bodyTxL . collateralInputsTxBodyL)) = pure tx
+  | not $ null $ tx ^. bodyTxL . collateralInputsTxBodyL = pure tx
   | otherwise = do
       subTxContexts <-
         traverse impGetPlutusContexts . OMap.elems $ tx ^. bodyTxL . subTransactionsTxBodyL
       if all null subTxContexts
         then pure tx
         else impAnn "addCollateralInputForSubTxs" $ do
-          collateralInput <- makeCollateralInput
+          collateralInput <- makeFixupCollateralInput tx
           pure $ tx & bodyTxL . collateralInputsTxBodyL %~ Set.insert collateralInput
 
 fixupSubTransactions ::
@@ -675,7 +720,7 @@ setupLeiosCommittee n = impAnn "Set up Leios committee" $ do
   signKeys <- replicateM n $ do
     signKey <- arbitrary
     let blsKey =
-          BlsKey (deriveVerKeyDSIGN signKey) (createPossessionProofDSIGN leiosSignContext signKey)
+          BlsKey (deriveLeiosVerificationKey signKey) (createPossessionProofDSIGN signKey)
     khPool <- freshKeyHash
     registerPoolWithParams (\pps -> pps {sppBlsKey = SJust blsKey}) khPool
       =<< registerAccountAddress
@@ -698,8 +743,8 @@ mkLeiosCert ::
 mkLeiosCert signKeys headerHash = do
   committee <- getsNES $ nesEsL . esSnapshotsL . ssStakeSetL . ssLeiosCommitteeL
   votes <- forM signKeys $ \signKey -> do
-    seatId <- expectJust $ getLeiosSeatId (deriveVerKeyDSIGN signKey) committee
-    pure (seatId, signDSIGN leiosSignContext msg signKey)
+    seatId <- expectJust $ getLeiosSeatId (deriveLeiosVerificationKey signKey) committee
+    pure (seatId, signDSIGN () msg signKey)
   expectRightDeep . aggregateLeiosCert committee $ Map.fromList votes
   where
     msg = hashToBytes $ extractHash headerHash
@@ -756,7 +801,7 @@ makeEndorserBlock ::
   ImpTestM era (EndorserBlock era)
 makeEndorserBlock txs = do
   let
-    refs = SimpleOMap.fromFoldable $ (\tx -> (hashAnnotated tx, tx ^. sizeTxF)) <$> txs
+    refs = SimpleOMap.fromFoldable $ (\tx -> (hashAnnotated tx, originalBytesSize32 tx)) <$> txs
   pure $
     mkBasicEndorserBlock
       & transactionsEndorserBlockL .~ EbTransactions txs
@@ -765,7 +810,7 @@ makeEndorserBlock txs = do
 mkEbReferencesAnnouncement :: EraEndorserBlock era => EndorserBlock era -> EbReferencesAnnouncement
 mkEbReferencesAnnouncement eb =
   EbReferencesAnnouncement
-    { ebReferencesAnnouncementSize = fromIntegral @Int @Word32 $ originalBytesSize references
+    { ebReferencesAnnouncementSize = originalBytesSize32 references
     , ebReferencesAnnouncementHash = hashAnnotated references
     }
   where
@@ -782,3 +827,51 @@ announceEndorserBlock eb = do
   withTxsInModifiedBlock
     (ebReferencesAnnouncementBlockHeaderL .~ SJust (mkEbReferencesAnnouncement eb))
     (pure ())
+
+-- | Runs an action with an `EpochInfo` that does not translate slots after a
+-- given forecast horizon
+withForecastHorizon :: SlotNo -> ImpTestM era a -> ImpTestM era a
+withForecastHorizon horizon action = do
+  originalGlobals <- use impGlobalsL
+  let ei = epochInfo originalGlobals
+      checkSlot slot
+        | slot >= horizon =
+            Left . fromString $
+              "Slot " <> show slot <> " is at or past the forecast horizon " <> show horizon
+        | otherwise = Right ()
+  impGlobalsL
+    .= originalGlobals
+      { epochInfo =
+          ei
+            { epochInfoEpoch_ = \slot -> checkSlot slot *> epochInfoEpoch_ ei slot
+            , epochInfoSlotToRelativeTime_ = \slot -> checkSlot slot *> epochInfoSlotToRelativeTime_ ei slot
+            , epochInfoSlotLength_ = \slot -> checkSlot slot *> epochInfoSlotLength_ ei slot
+            }
+      }
+  result <- action
+  impGlobalsL .= originalGlobals
+  pure result
+
+submitBlockWithLeiosCert :: (HasCallStack, DijkstraEraImp era) => LeiosCert -> ImpTestM era ()
+submitBlockWithLeiosCert cert = do
+  protVer <- getProtVer
+  void $
+    withTxsInModifiedBlock
+      ( (blockBodyContainsLeiosCertBlockHeaderL .~ True)
+          . modifyBlockBody protVer (leiosCertBlockBodyL .~ SJust cert)
+      )
+      (pure ())
+
+submitFailingBlockWithLeiosCert ::
+  (HasCallStack, DijkstraEraImp era) =>
+  LeiosCert ->
+  NonEmpty (PredicateFailure (EraRule "BBODY" era)) ->
+  ImpTestM era ()
+submitFailingBlockWithLeiosCert cert expectedFailures = do
+  protVer <- getProtVer
+  withTxsInModifiedFailingBlockM
+    ( (blockBodyContainsLeiosCertBlockHeaderL .~ True)
+        . modifyBlockBody protVer (leiosCertBlockBodyL .~ SJust cert)
+    )
+    (pure ())
+    (\_ -> pure expectedFailures)

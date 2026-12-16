@@ -8,6 +8,7 @@ import Cardano.Ledger.Alonzo (AlonzoEra)
 import Cardano.Ledger.Babbage (BabbageEra)
 import Cardano.Ledger.Conway (ConwayEra)
 import Cardano.Ledger.Dijkstra (DijkstraEra)
+import Cardano.Ledger.Dijkstra.HuddleSpec ()
 import Cardano.Ledger.Mary (MaryEra)
 import Data.Default (def)
 import Test.Cardano.Ledger.Allegra.Binary.Annotator ()
@@ -17,6 +18,7 @@ import qualified Test.Cardano.Ledger.Api.State.Imp.QuerySpec as ImpQuery (spec, 
 import qualified Test.Cardano.Ledger.Api.State.QuerySpec as StateQuery (spec)
 import qualified Test.Cardano.Ledger.Api.Tx as Tx (spec)
 import qualified Test.Cardano.Ledger.Api.Tx.Body as TxBody (spec)
+import qualified Test.Cardano.Ledger.Api.Tx.ImpSpec as ImpTx (spec)
 import qualified Test.Cardano.Ledger.Api.Tx.Out as TxOut (spec)
 import Test.Cardano.Ledger.Api.Upgrade (BinaryUpgradeOpts (..))
 import qualified Test.Cardano.Ledger.Api.Upgrade as Upgrade
@@ -40,6 +42,7 @@ apiSpec =
     describe "State" $ do
       StateQuery.spec
     describe "Imp" $ do
+      ImpTx.spec
       Leios.spec
       ImpQuery.spec @ConwayEra
       ImpQuery.spec @DijkstraEra
@@ -58,6 +61,11 @@ apiSpec =
       -- which removes the isValid flag from mempool transactions. They are still
       -- upgradeable via the translateEra method at the hard fork boundary.
       Upgrade.spec @DijkstraEra (BinaryUpgradeOpts True False)
+      Upgrade.nativeScriptUpgradeSpec @MaryEra
+      Upgrade.nativeScriptUpgradeSpec @AlonzoEra
+      Upgrade.nativeScriptUpgradeSpec @BabbageEra
+      Upgrade.nativeScriptUpgradeSpec @ConwayEra
+      Upgrade.nativeScriptUpgradeSpec @DijkstraEra
 
 main :: IO ()
 main = ledgerTestMain apiSpec

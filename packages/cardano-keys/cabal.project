@@ -1,0 +1,158 @@
+-- Custom repository for cardano haskell packages, see CONTRIBUTING for more
+repository cardano-haskell-packages
+  url: https://chap.intersectmbo.org/
+  secure: True
+  root-keys:
+    3e0cce471cf09815f930210f7827266fd09045445d65923e6d0238a6cd15126f
+    443abb7fb497a134c343faf52f0b659bd7999bc06b7f63fa76dc99d631f9bea1
+    a86a1f6ce86c449c46666bda44268677abf29b5b2d2eb5ec7af903ec2f117a82
+    bcec67e8e99cabfa7764d75ad9b158d72bfacf70ca1d0ec8bc6b4406d1bf8413
+    c00aae8461a256275598500ea0e187588c35a5d5d7454fb57eac18d9edb86a56
+    d4a35cd3121aa00d18544bb0ac01c3e1691d618f462c46129271bccf39f7e8ee
+
+-- See CONTRIBUTING for information about these, including some Nix commands
+-- you need to run if you change them
+index-state:
+  , hackage.haskell.org 2026-09-30T08:47:51Z
+  , cardano-haskell-packages 2026-10-01T20:54:24Z
+
+packages:
+    cardano-keys
+
+program-options
+  ghc-options: -Werror
+
+package crypton
+  -- Using RDRAND instead of /dev/urandom as an entropy source for key
+  -- generation is dubious. Set the flag so we use /dev/urandom by default.
+  flags: -support_rdrand
+
+-- disable c++ nonsense on bitvec, to make it compile. The windows linker/loader
+-- chokes on c++ dependencies.
+package bitvec
+  flags: -simd
+
+tests: True
+test-show-details: direct
+
+-- Always write GHC env files, because they are needed for ghci.
+write-ghc-environment-files: always
+
+-- enable parallel builds
+jobs: $ncpus
+semaphore: True
+
+-- TEMP Integration branch for cardano-node 11.3: pins upstream packages that
+-- are not released yet. Bump these between merges and remove them before
+-- merging to master.
+
+-- cardano-ledger/master with cardano-crypto-class 2.7 and cardano-crypto-leios 0.4
+source-repository-package
+  type: git
+  location: https://github.com/IntersectMBO/cardano-base.git
+  tag: 0e09588551fc519720cba17d1016c2f25666aff6
+  --sha256: sha256-TA3c9D4YPWzNE7HF/xNe7o2nEk7V5mo2jS5tdVo/iV4=
+  subdir:
+    cardano-base
+    cardano-crypto-class
+    cardano-crypto-leios
+
+-- cardano-ledger/master after merging cardano-ledger#6226, type-level BLS proof
+-- of possession, and the cardano-base it pins.
+source-repository-package
+  type: git
+  location: https://github.com/IntersectMBO/cardano-ledger.git
+  tag: b2fd7fdb01e58f0f3c517cdcdad6ad3645f9cea6
+  --sha256: sha256-C+35tZIPBqMdoa5wPLul9uX+TE0alkaXsKJJUOtO+Cg=
+  subdir:
+    eras/byron/crypto
+    eras/byron/ledger/impl
+    eras/shelley/impl
+    libs/cardano-data
+    libs/cardano-ledger-binary
+    libs/cardano-ledger-core
+    libs/cardano-protocol
+    libs/non-integral
+    libs/small-steps
+    libs/vector-map
+
+-- WASM compilation specific
+
+if arch(wasm32)
+  source-repository-package
+    type: git
+    location: https://github.com/haskell-wasm/hs-memory.git
+    tag: a198a76c584dc2cfdcde6b431968de92a5fed65e
+    --sha256: sha256-LRC3L+J921+/moZS7F17vCfM/4usYy/eMR+w/mXsjeA=
+
+  source-repository-package
+    type: git
+    location: https://github.com/palas/double-conversion.git
+    tag: b2030245727ee56de76507fe305e3741f6ce3260
+    --sha256: sha256-kzwHHQzHPfPnIDtnSDAom7YGSzWjr0113x0zsfI/Tb0=
+
+  source-repository-package
+    type: git
+    location: https://github.com/amesgen/cborg
+    tag: 2dff24d241d9940c5a7f5e817fcf4c1aa4a8d4bf
+    subdir: cborg
+    --sha256: sha256-yuz1apKQ0EB9LtJkc/I1EEtB4oZnURMvCckvdFbT6qM=
+
+  source-repository-package
+    type: git
+    location: https://github.com/Jimbo4350/foundation.git
+    tag: b3cb78484fe6f6ce1dfcef59e72ceccc530e86ac
+    subdir:
+      basement
+      foundation
+    --sha256: sha256-QKKHl/XocxGD7bwAoGe7VaIg9o8x4dA20j3sJOgiTBw=
+
+  source-repository-package
+    type: git
+    location: https://github.com/haskell-wasm/network
+    tag: ab92e48e9fdf3abe214f85fdbe5301c1280e14e9
+    --sha256: sha256-U+ln/gbXoQZpNjZHydNa0FG/9GdJFgL1+T3+7KTzDWo=
+
+  source-repository-package
+    type: git
+    location: https://github.com/palas/ram
+    tag: 73125424da174adf25e607d7584014becd5fb6a7
+    --sha256: sha256-fo3MlxW+0kUdXFSJILZ6L4HFmATr8R8oytlbyyaKYn0=
+
+  package crypton
+    ghc-options: -optc-DARGON2_NO_THREADS
+
+  package cryptonite
+    ghc-options: -optc-DARGON2_NO_THREADS
+
+-- IMPORTANT
+-- Do NOT add more source-repository-package stanzas here unless they are strictly
+-- temporary! Please read the section in CONTRIBUTING about updating dependencies.
+
+-- cabal-allow-newer begin
+if impl(ghc >=9.14)
+  allow-newer:
+    , bytestring-trie:base
+    , canonical-json:containers
+    , cborg:base
+    , cborg:containers
+    , cborg-json:base
+    , compact:base
+    , dependent-map:containers
+    , dictionary-sharing:containers
+    , diff-containers:base
+    , fs-sim:QuickCheck
+    , lens-family:containers
+    , lens-family-core:containers
+    , newtype-generics:base
+    , ordered-containers:containers
+    , partial-order:containers
+    , safe-wild-cards:template-haskell
+    , serdoc-core:template-haskell
+    , serialise:base
+    , serialise:containers
+    , serialise:time
+    , tdigest:base
+    , time-locale-compat:time
+    , with-utf8:base
+-- cabal-allow-newer end

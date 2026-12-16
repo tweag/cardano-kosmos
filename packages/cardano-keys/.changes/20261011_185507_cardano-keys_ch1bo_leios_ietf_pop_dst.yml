@@ -1,0 +1,6 @@
+description: |
+  Build against `cardano-crypto-class` 2.7. BLS verification keys now serialise uncompressed, which changes their `bls_vk` Bech32 encoding. Proofs of possession use the IETF `BLS_POP_` domain separation tag, so proofs made by earlier versions do not verify. The BLS text envelope types are spelled `Minimal-Signature-Size` instead of `Mininimal-Signature-Size`.
+kind:
+- breaking
+pr: 14
+project: cardano-keys

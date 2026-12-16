@@ -155,7 +155,6 @@ allow-newer:
   , kes-agent:cardano-crypto-class
   , kes-agent:network-mux
   , kes-agent:ouroboros-network
-  , cardano-config:cardano-crypto-class
   , cardano-keys:cardano-ledger-core
   , cardano-keys:cardano-ledger-shelley
   , cardano-keys:cardano-protocol

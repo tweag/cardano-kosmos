@@ -4,7 +4,7 @@
 ; maintained by dude; run `dude help` for the workflow.
 ;
 [subrepo]
-	remote = /home/huginn/code/consensus-bis
+	remote = git@github.com:IntersectMBO/ouroboros-consensus.git
 	branch = 42a39bc742844723fb70248e28bdffafe251c1b4
 	commit = 42a39bc742844723fb70248e28bdffafe251c1b4
 	tree = 0355071aef172aab865b96db96a3f1def2c3dc40

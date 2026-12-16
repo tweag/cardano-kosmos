@@ -71,12 +71,6 @@ import           Cardano.Logging.Types (LogFormatting, TraceConfig)
 import           Cardano.Logging.Utils (showT)
 
 import           Ouroboros.Consensus.Block.Forging (MkBlockForging)
-import           Ouroboros.Consensus.Cardano.Peras (mkCardanoPerasVoteForging)
-import           Ouroboros.Consensus.Committee.Types (PoolId (..))
-import           Ouroboros.Consensus.NodeKernel (NodeKernel, setPerasVoteForging)
-import           Ouroboros.Consensus.Peras.Crypto.BLS.Unsafe (unsafePerasBLSPrivateKeyFromEnv)
-import qualified Cardano.Crypto.Hash as Hash
-import           Cardano.Ledger.Keys (KeyHash (..))
 import qualified Ouroboros.Consensus.Config as Consensus
 import           Ouroboros.Consensus.Config.SupportsNode (ConfigSupportsNode (..))
 import           Ouroboros.Consensus.Node (SnapshotPolicyArgs (..),
@@ -306,25 +300,6 @@ handlePeersListSimple tr nodeKern = forever $ do
 -- fetch protocol, and, if core, will also look at the mempool when trying to
 -- create a new block.
 
--- | Vote in Peras as the pool whose id and BLS private key are in the
--- environment variables PERAS_POOL_ID and PERAS_PRIVATE_KEY, as the testnet
--- sets them. A node without them does not vote.
---
--- WARNING: a testnet stopgap, like the environment variables themselves, until
--- the node reads its Peras credentials from its key files.
-installPerasVoteForging
-  :: Api.BlockType blk
-  -> NodeKernel IO addrNTN addrNTC blk
-  -> IO ()
-installPerasVoteForging Api.CardanoBlockType nodeKernel = do
-  mPoolId <- lookupEnv "PERAS_POOL_ID"
-  case (Hash.hashFromStringAsHex =<< mPoolId, unsafePerasBLSPrivateKeyFromEnv) of
-    (Just poolHash, Right privateKey) ->
-      setPerasVoteForging nodeKernel . Just $
-        mkCardanoPerasVoteForging (PoolId (KeyHash poolHash)) privateKey
-    _ -> pure ()
-installPerasVoteForging _ _ = pure ()
-
 handleSimpleNode
   :: forall blk .
     ( Api.Protocol IO blk
@@ -443,9 +418,8 @@ handleSimpleNode blockType shelleyGenesisHash pInfo mkBlockForging tracers forgi
               -- set the initial block forging
               blockForging <- mkBlockForging (Consensus.kesAgentTracer $ consensusTracers tracers)
 
-              unless (ncStartAsNonProducingNode nc) $ do
+              unless (ncStartAsNonProducingNode nc) $
                 setBlockForging nodeKernel blockForging
-                installPerasVoteForging blockType nodeKernel
 
               maybeSpawnOnSlotSyncedShutdownHandler
                 (ncShutdownConfig nc)

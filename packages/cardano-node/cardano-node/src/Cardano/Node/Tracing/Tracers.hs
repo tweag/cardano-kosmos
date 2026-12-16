@@ -37,6 +37,7 @@ import           Cardano.Node.Tracing.Tracers.NodeVersion (getNodeVersion)
 import           Cardano.Node.Tracing.Tracers.Rpc ()
 import           Cardano.Node.Tracing.Tracers.Shutdown ()
 import           Cardano.Node.Tracing.Tracers.Startup ()
+import           Control.Tracer (nullTracer)
 import           Ouroboros.Consensus.Ledger.Inspect (LedgerEvent)
 import           Ouroboros.Consensus.MiniProtocol.ChainSync.Client (TraceChainSyncClientEvent)
 import qualified Ouroboros.Consensus.Network.NodeToClient as NodeToClient
@@ -62,6 +63,8 @@ import           Data.Proxy (Proxy (..))
 import           Network.Mux.Trace (TraceLabelPeer (..))
 import qualified Network.Mux.Trace as Mux
 import           Network.Mux.Tracing ()
+
+import Ouroboros.Consensus.Block.SupportsPeras (PerasError)
 
 -- | Construct tracers for all system components.
 --
@@ -383,6 +386,9 @@ mkConsensusTracers configReflection trBase trForward mbTrEKG _trDataPoint trConf
                 ["Peras", "Vote", "Forging"]
     configureTracers configReflection trConfig [perasVoteForgingTr]
 
+    !testnetTrac <- mkCardanoTracer trBase trForward mbTrEKG ["Testnet"]
+    configureTracers configReflection trConfig [testnetTrac]
+
     pure $ Consensus.Tracers
       { Consensus.chainSyncClientTracer = mkTracer $
           traceWith chainSyncClientTr
@@ -453,6 +459,7 @@ mkConsensusTracers configReflection trBase trForward mbTrEKG _trDataPoint trConf
       , Consensus.leiosDbTracer = nullTracer
       , Consensus.leiosVoteStateTracer = nullTracer
       , Consensus.leiosVotingTracer = nullTracer
+      , Consensus.testnetTracer = mkTracer $ traceWith testnetTrac
       }
 
 mkNodeToClientTracers :: forall blk.

@@ -5,6 +5,6 @@
 ;
 [subrepo]
 	remote = /home/huginn/code/consensus-bis
-	branch = 43a743d60885872a0adccd2718a0a3be4a1f77c5
-	commit = 43a743d60885872a0adccd2718a0a3be4a1f77c5
-	tree = 568a455c17a759fa7287803ab486da3eff041daa
+	branch = 42a39bc742844723fb70248e28bdffafe251c1b4
+	commit = 42a39bc742844723fb70248e28bdffafe251c1b4
+	tree = 0355071aef172aab865b96db96a3f1def2c3dc40

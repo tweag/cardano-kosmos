@@ -224,7 +224,7 @@ data IntroducedInDijkstraPParams era
   , idPerasQuorumThresholdSafetyMargin :: StrictMaybe Ledger.UnitInterval
   -- ^ Safety margin for the Peras quorum threshold.
   , idRefInputsCostPerMultiAssetByte :: StrictMaybe Ledger.CoinPerByte
-  -- ^ Reference-input cost per multi-asset byte.
+  -- ^ Reference-input cost per multi-asset policy.
   , idRefInputsCostPerDatumByte :: StrictMaybe Ledger.CoinPerByte
   -- ^ Reference-input cost per datum byte.
   }

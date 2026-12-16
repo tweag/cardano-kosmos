@@ -1,5 +1,26 @@
 # Revision history for cardano-config
 
+## Unreleased
+
+### Genesis hash mismatches in words
+
+A genesis file whose hash differs from the one the configuration gives used to
+be reported with the Haskell `show` of the error. The error message now gives
+both hashes in words: `the file's hash is <hash>, but the configuration gives
+<hash>`. This covers the Byron genesis too. The file is in `errFile`, as
+before, so the message does not repeat it.
+
+### Genesis read and decode errors in words
+
+A genesis file that cannot be read or decoded used to be reported with the
+Haskell `show` of the error. The error message is now the system's message for
+a file that cannot be read, such as `withBinaryFile: does not exist (No such
+file or directory)`, and `could not decode the file: <message>`, with the
+decoder's message on one line, for a file that does not decode. The file is in
+`errFile`, as before, so the message does not repeat it. This covers the Byron
+genesis too. `refreshGenesisHashes` reports a file it cannot read in the same
+words.
+
 ## 2.2.3.0 -- 26-10-2026
 
 ### `migrate` keeps the input format

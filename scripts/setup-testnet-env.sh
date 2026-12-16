@@ -123,11 +123,8 @@ jq ".securityParam = $security_param_k |
 
 jq ".protocolConsts.k = $security_param_k" $byronGenesisFile | sponge $byronGenesisFile
 
-# create-testnet-data writes the full PlutusV4 parameter list, but the ledger's
-# Dijkstra genesis decoder only accepts the initial 251 parameters.
 jq --argjson peras "$peras_genesis" \
-  '.plutusV4CostModel |= .[:251] |
-   .perasCertBoost = $peras.cert_boost |
+  '.perasCertBoost = $peras.cert_boost |
    .perasHealingFactor = $peras.healing_factor |
    .perasMinCandidateBlockAge = $peras.min_candidate_block_age_slots |
    .perasTargetCommitteeSize = $peras.target_committee_size |

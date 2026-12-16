@@ -99,8 +99,6 @@ import Ouroboros.Consensus.MiniProtocol.ObjectDiffusion.Outbound
 import Ouroboros.Consensus.Node.GSM
 import Ouroboros.Consensus.Node.Run (SerialiseNodeToNodeConstraints, estimateBlockSize)
 import Ouroboros.Consensus.Node.Tracers
-import qualified Ouroboros.Consensus.Peras.Cert.Inclusion as Peras
-import qualified Ouroboros.Consensus.Peras.Voting.Rules as Peras
 import qualified Ouroboros.Consensus.Protocol.Ledger.HotKey as HotKey
 import Ouroboros.Consensus.Protocol.Praos.AgentClient
 import Ouroboros.Consensus.Tracing.ConsensusStartupException ()
@@ -3166,13 +3164,6 @@ instance
         <> showT (unSlotNo slotNo)
         <> ": "
         <> showT err
-  asMetrics (TracePerasCertInclusionRulesDecision _slotNo _roundNo decision) =
-    case decision of
-      Peras.IncludeCert{} ->
-        [ CounterM "perasIncludeCertDecision" (Just 1) ]
-      Peras.DoNotIncludeCert{} ->
-        [ CounterM "perasDoNotIncludeCertDecision" (Just 1) ]
-  asMetrics _ = []
 
 instance MetaTrace (TracePerasCertInclusionEvent blk) where
   namespaceFor TracePerasCertInclusionNoCertToInclude{} =
@@ -3212,13 +3203,6 @@ instance MetaTrace (TracePerasCertInclusionEvent blk) where
   documentFor (Namespace _ ["Error"]) =
     Just "An error occurred while evaluating Peras certificate inclusion rules."
   documentFor _ = Nothing
-  metricsDocFor (Namespace _ ["RulesDecision"]) =
-    [ ( "perasIncludeCertDecision"
-      , "number of occurences when Peras included certificate in block")
-    , ( "perasDoNotIncludeCertDecision"
-      , "number of occurences when Peras decided not to include certificate in block")
-    ]
-  metricsDocFor _ = []
 
   allNamespaces =
     [ Namespace [] ["NoCertToInclude"]
@@ -3241,6 +3225,11 @@ instance
   LogFormatting (TracePerasVoteForgingEvent blk)
   where
   forMachine _dtal = \case
+    TracePerasVotingNoForgingCredentials roundNo ->
+      mconcat
+        [ "kind" .= String "TracePerasVotingNoForgingCredentials"
+        , "round" .= unPerasRoundNo roundNo
+        ]
     TracePerasVotingNoVoteAfterFirstSlotInRound roundNo slotInRound ->
       mconcat
         [ "kind" .= String "TracePerasVotingNoVoteAfterFirstSlotInRound"
@@ -3298,6 +3287,10 @@ instance
         ]
 
   forHuman = \case
+    TracePerasVotingNoForgingCredentials roundNo ->
+      "Not voting in Peras round "
+        <> showT (unPerasRoundNo roundNo)
+        <> ": vote forging credentials are not currently installed in the node"
     TracePerasVotingNoVoteAfterFirstSlotInRound roundNo slotInRound ->
       "Not voting in Peras round "
         <> showT (unPerasRoundNo roundNo)
@@ -3338,15 +3331,9 @@ instance
     TracePerasVotingPerasNotEnabledByNode ->
       "Peras is not enabled by this node"
 
-  asMetrics (TracePerasVotingRulesDecision _ decision) =
-    case decision of
-      Peras.Vote{} -> [CounterM "perasVotedForBlock" (Just 1)]
-      Peras.NoVote{} -> [CounterM "perasNotVotedForBlock" (Just 1)]
-  asMetrics (TracePerasVotingForgedVote _ _) =
-    [ CounterM "perasForgedVote" (Just 1)]
-  asMetrics _ = []
-
 instance MetaTrace (TracePerasVoteForgingEvent blk) where
+  namespaceFor TracePerasVotingNoForgingCredentials{} =
+    Namespace [] ["NoForgingCredentials"]
   namespaceFor TracePerasVotingNoVoteAfterFirstSlotInRound{} =
     Namespace [] ["NoVoteAfterFirstSlotInRound"]
   namespaceFor TracePerasVotingNotAVoterInRound{} =
@@ -3368,6 +3355,7 @@ instance MetaTrace (TracePerasVoteForgingEvent blk) where
   namespaceFor TracePerasVotingPerasNotEnabledByNode{} =
     Namespace [] ["PerasNotEnabledByNode"]
 
+  severityFor (Namespace _ ["NoForgingCredentials"]) _ = Just Info
   severityFor (Namespace _ ["NoVoteAfterFirstSlotInRound"]) _ = Just Debug
   severityFor (Namespace _ ["NotAVoterInRound"]) _ = Just Debug
   severityFor (Namespace _ ["RulesDecision"]) _ = Just Info
@@ -3380,6 +3368,9 @@ instance MetaTrace (TracePerasVoteForgingEvent blk) where
   severityFor (Namespace _ ["PerasNotEnabledByNode"]) _ = Just Info
   severityFor _ _ = Nothing
 
+  documentFor (Namespace _ ["NoForgingCredentials"]) =
+    Just
+      "This node has no credentials to forge a Peras vote in the current round."
   documentFor (Namespace _ ["NoVoteAfterFirstSlotInRound"]) =
     Just
       "Votes are only cast in the first slot of a Peras round, and this slot is not it."
@@ -3412,16 +3403,9 @@ instance MetaTrace (TracePerasVoteForgingEvent blk) where
     Just "Peras is not enabled by this node."
   documentFor _ = Nothing
 
-  metricsDocFor (Namespace _ ["RulesDecision"]) =
-    [ ( "perasVotedForBlock"
-      , "number of peras decisions to vote for a block")
-    , ( "perasNotVotedForBlock"
-      , "numbers of peras decisions not to vote for a block")
-    ]
-  metricsDocFor _ = []
-
   allNamespaces =
-    [ Namespace [] ["NoVoteAfterFirstSlotInRound"]
+    [ Namespace [] ["NoForgingCredentials"]
+    , Namespace [] ["NoVoteAfterFirstSlotInRound"]
     , Namespace [] ["NotAVoterInRound"]
     , Namespace [] ["RulesDecision"]
     , Namespace [] ["ForgedVote"]
@@ -3432,37 +3416,3 @@ instance MetaTrace (TracePerasVoteForgingEvent blk) where
     , Namespace [] ["PerasNotEnabledInEraAtSlot"]
     , Namespace [] ["PerasNotEnabledByNode"]
     ]
-
---------------------------------------------------------------------------------
--- Testnet Tracer
---------------------------------------------------------------------------------
-
-instance LogFormatting TestnetTrace where
-  forMachine _ (AdvertLog numCerts numVotes chainLen boost slotNo blockHashStr blockNum) =
-    mconcat
-      [ "kind" .= String "AdvertLog"
-      , "numCerts" .= numCerts
-      , "numVotes" .= numVotes
-      , "chainLength" .= chainLen
-      , "perasBoost" .= boost
-      , "slotNo" .= slotNo
-      , "headerHash" .= blockHashStr
-      , "blockNo" .= blockNum
-      ]
-
-instance MetaTrace TestnetTrace where
-  namespaceFor AdvertLog{} =
-    Namespace [] ["AdvertLog"]
-
-  severityFor (Namespace _ ["AdvertLog"]) _ = Just Info
-  severityFor _ _ = Nothing
-
-  documentFor (Namespace _ ["AdvertLog"]) =
-    Just
-      "Advertise to the testnet."
-  documentFor _ = Nothing
-
-  allNamespaces =
-    [ Namespace [] ["AdvertLog"]
-    ]
-

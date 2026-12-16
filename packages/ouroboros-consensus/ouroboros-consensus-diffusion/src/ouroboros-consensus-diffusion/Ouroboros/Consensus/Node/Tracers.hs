@@ -128,7 +128,10 @@ data Tracers' remotePeer localPeer blk f = Tracers
   }
 
 data TestnetTrace
-  = AdvertLog
+  = -- | log message
+    DebugLog
+      Text
+  | AdvertLog
       -- | number of certs
       Int
       -- | number of votes

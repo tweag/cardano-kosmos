@@ -368,10 +368,6 @@ data NodeKernelArgs m addrNTN addrNTC blk = NodeKernelArgs
   , getDiffusionPipeliningSupport :: DiffusionPipeliningSupport
   }
 
-debugLog :: IOLike m => Tracer m TestnetTrace -> String -> m ()
-debugLog tracer logMsg = do
-  traceWith tracer $ DebugLog $ Text.pack logMsg
-
 advertController ::
   (IOLike m, StandardHash blk, HasHeader (Header blk)) =>
   Tracer m TestnetTrace -> ChainDB m blk -> m b
@@ -441,8 +437,6 @@ initNodeKernel
     , systemTime
     , preparedForgingLeadSlots
     } = do
-    debugLog (testnetTracer tracers) "Initialized the Node Kernel"
-
     -- These 'TVar's are lazy because both forging wrappers contain closures
     -- that prevent them from implementing the required 'NoThunks' instances.
     blockForgingVar :: LazySTM.TMVar m [MkBlockForging m blk] <-

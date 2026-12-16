@@ -1,0 +1,10 @@
+; DO NOT EDIT (unless you know what you are doing)
+;
+; This subdirectory is vendored from an upstream repository. This file is
+; maintained by dude; run `dude help` for the workflow.
+;
+[subrepo]
+	remote = git@github.com:IntersectMBO/cardano-base.git
+	branch = 8fc9b8199ce6f7c480a33bad973f8bde1d34ab28
+	commit = 8fc9b8199ce6f7c480a33bad973f8bde1d34ab28
+	tree = 819b126c2afec80322d58d0657ab6f609b18dac7

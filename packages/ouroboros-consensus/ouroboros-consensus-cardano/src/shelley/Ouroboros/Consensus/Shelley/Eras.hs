@@ -1,9 +1,11 @@
 {-# LANGUAGE DataKinds #-}
 {-# LANGUAGE FlexibleContexts #-}
+{-# LANGUAGE FlexibleInstances #-}
 {-# LANGUAGE GADTs #-}
 {-# LANGUAGE PatternSynonyms #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TypeApplications #-}
+{-# LANGUAGE TypeFamilies #-}
 {-# LANGUAGE UndecidableSuperClasses #-}
 {-# OPTIONS_GHC -Wno-orphans #-}
 
@@ -52,6 +54,7 @@ import Cardano.Ledger.Dijkstra
   , DijkstraApplyBlock
   , DijkstraEra
   )
+import Cardano.Ledger.Dijkstra.Block.Endorser.ReBuilder (EraEndorserBlockReBuilder (..))
 import Cardano.Ledger.Dijkstra.BlockBody (DijkstraEraBlockBody)
 import Cardano.Ledger.Dijkstra.PParams (DijkstraEraPParams)
 import qualified Cardano.Ledger.Dijkstra.Rules as Dijkstra
@@ -67,7 +70,8 @@ import qualified Cardano.Ledger.Shelley.Transition as SL
 import qualified Cardano.Protocol.Leios.BlockHeader as LeiosLedger
 import Control.Monad.Except
 import Control.State.Transition (PredicateFailure, ValidationPolicy (ValidateAll))
-import Data.Data (Proxy (Proxy))
+import Data.Data (Proxy (Proxy), Typeable)
+import Data.Kind (Type)
 import Data.List.NonEmpty (NonEmpty ((:|)))
 import qualified Data.List.NonEmpty as NE
 import Data.Text (Text)
@@ -128,6 +132,11 @@ class
   , FromCBOR (Core.TranslationContext era)
   , EncCBOR (SL.MempoolTx era)
   , DecCBOR (Annotator (SL.MempoolTx era))
+  , Eq (EraLocalTxMonitorTx era)
+  , Show (EraLocalTxMonitorTx era)
+  , Typeable (EraLocalTxMonitorTx era)
+  , EncCBOR (EraLocalTxMonitorTx era)
+  , DecCBOR (Annotator (EraLocalTxMonitorTx era))
   ) =>
   ShelleyBasedEra era
   where
@@ -158,8 +167,18 @@ class
   getShelleyEraPerasRoundLength :: proxy era -> PerasEnabled PerasRoundLength
   getShelleyEraPerasRoundLength _ = NoPerasEnabled
 
+  -- | The ledger transaction LocalTxMonitor serves in this era. Before
+  -- Dijkstra, this has the submission format. From Dijkstra on, it has the
+  -- block format, which includes the phase-2 validation result.
+  type EraLocalTxMonitorTx era :: Type
+
+  -- | Convert a validated transaction for monitoring, preserving its phase-2
+  -- validity flag in eras that have one.
+  validatedTxToEraLocalTxMonitorTx :: SL.ValidatedTx era -> EraLocalTxMonitorTx era
+
 data ConwayEraGovDict era where
-  ConwayEraGovDict :: (CG.ConwayEraGov era, CG.ConwayEraCertState era) => ConwayEraGovDict era
+  ConwayEraGovDict ::
+    (CG.ConwayEraGov era, CG.ConwayEraCertState era, L.AlonzoEraTx era) => ConwayEraGovDict era
 
 -- | What the Leios protocol needs to know about an era. Only an era that
 -- supports Leios has one.
@@ -173,6 +192,8 @@ data LeiosEraDict era where
     , DijkstraEraPParams era
     , Show (Dijkstra.EbPredFailure era)
     , Core.InjectRuleFailure "BBODY" Dijkstra.DijkstraBbodyPredFailure era
+    , EraEndorserBlockReBuilder era
+    , L.AlonzoEraTx era
     ) =>
     LeiosEraDict era
 
@@ -210,6 +231,10 @@ defaultGetLeiosEraDict :: proxy era -> Maybe (LeiosEraDict era)
 defaultGetLeiosEraDict _ = Nothing
 
 instance ShelleyBasedEra ShelleyEra where
+  type EraLocalTxMonitorTx ShelleyEra = SL.MempoolTx ShelleyEra
+
+  validatedTxToEraLocalTxMonitorTx = SL.getValidatedMempoolTx
+
   applyShelleyBasedTx = defaultApplyShelleyBasedTx
 
   getConwayEraGovDict = defaultGetConwayEraGovDict
@@ -219,6 +244,10 @@ instance ShelleyBasedEra ShelleyEra where
   mkEraMkMempoolApplyTxError _prx = Nothing
 
 instance ShelleyBasedEra AllegraEra where
+  type EraLocalTxMonitorTx AllegraEra = SL.MempoolTx AllegraEra
+
+  validatedTxToEraLocalTxMonitorTx = SL.getValidatedMempoolTx
+
   applyShelleyBasedTx = defaultApplyShelleyBasedTx
 
   getConwayEraGovDict = defaultGetConwayEraGovDict
@@ -228,6 +257,10 @@ instance ShelleyBasedEra AllegraEra where
   mkEraMkMempoolApplyTxError _prx = Nothing
 
 instance ShelleyBasedEra MaryEra where
+  type EraLocalTxMonitorTx MaryEra = SL.MempoolTx MaryEra
+
+  validatedTxToEraLocalTxMonitorTx = SL.getValidatedMempoolTx
+
   applyShelleyBasedTx = defaultApplyShelleyBasedTx
 
   getConwayEraGovDict = defaultGetConwayEraGovDict
@@ -237,6 +270,10 @@ instance ShelleyBasedEra MaryEra where
   mkEraMkMempoolApplyTxError _prx = Nothing
 
 instance ShelleyBasedEra AlonzoEra where
+  type EraLocalTxMonitorTx AlonzoEra = SL.MempoolTx AlonzoEra
+
+  validatedTxToEraLocalTxMonitorTx = SL.getValidatedMempoolTx
+
   applyShelleyBasedTx = applyAlonzoBasedTx
 
   getConwayEraGovDict = defaultGetConwayEraGovDict
@@ -246,6 +283,10 @@ instance ShelleyBasedEra AlonzoEra where
   mkEraMkMempoolApplyTxError _prx = Nothing
 
 instance ShelleyBasedEra BabbageEra where
+  type EraLocalTxMonitorTx BabbageEra = SL.MempoolTx BabbageEra
+
+  validatedTxToEraLocalTxMonitorTx = SL.getValidatedMempoolTx
+
   applyShelleyBasedTx = applyAlonzoBasedTx
 
   getConwayEraGovDict = defaultGetConwayEraGovDict
@@ -255,6 +296,10 @@ instance ShelleyBasedEra BabbageEra where
   mkEraMkMempoolApplyTxError _prx = Nothing
 
 instance ShelleyBasedEra ConwayEra where
+  type EraLocalTxMonitorTx ConwayEra = SL.MempoolTx ConwayEra
+
+  validatedTxToEraLocalTxMonitorTx = SL.getValidatedMempoolTx
+
   applyShelleyBasedTx = applyAlonzoBasedTx
 
   getConwayEraGovDict _ = Just ConwayEraGovDict
@@ -265,6 +310,10 @@ instance ShelleyBasedEra ConwayEra where
     Just $ \txt -> ConwayApplyTxError (NE.singleton (Conway.ConwayMempoolFailure txt))
 
 instance ShelleyBasedEra DijkstraEra where
+  type EraLocalTxMonitorTx DijkstraEra = Core.Tx TopTx DijkstraEra
+
+  validatedTxToEraLocalTxMonitorTx = SL.unwrapMempoolTx . SL.getValidatedMempoolTx
+
   applyShelleyBasedTx = applyAlonzoBasedTx
 
   getConwayEraGovDict _ = Just ConwayEraGovDict

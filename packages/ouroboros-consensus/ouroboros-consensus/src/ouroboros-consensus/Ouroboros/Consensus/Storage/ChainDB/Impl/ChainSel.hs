@@ -50,7 +50,7 @@ import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Traversable (for)
 import GHC.Stack (HasCallStack)
-import Ouroboros.Consensus.Block
+import Ouroboros.Consensus.Block hiding (ValidationResult (..))
 import Ouroboros.Consensus.BlockchainTime.WallClock.Types (WithArrivalTime (..))
 import Ouroboros.Consensus.Config
 import Ouroboros.Consensus.Fragment.Diff (ChainDiff (..))
@@ -97,6 +97,8 @@ import Ouroboros.Consensus.Storage.ChainDB.Impl.Leios
   , ignoreParkedCertRBSuc
   , insertLeiosValidClaim
   , isLeiosValidClaim
+  , leiosBlockInfo
+  , leiosHeaderInfo
   )
 import qualified Ouroboros.Consensus.Storage.ChainDB.Impl.Paths as Paths
 import qualified Ouroboros.Consensus.Storage.ChainDB.Impl.Query as Query
@@ -133,7 +135,7 @@ initialChainSelection ::
   ) =>
   ImmutableDB m blk ->
   VolatileDB m blk ->
-  LedgerDB.LedgerDB' m blk ->
+  LedgerDB.LedgerDB m blk ->
   Tracer m (TraceInitChainSelEvent blk) ->
   TopLevelConfig blk ->
   StrictTVar m (WithFingerprint (InvalidBlocks blk)) ->
@@ -516,7 +518,12 @@ chainSelSync cdb@CDB{..} (ChainSelAddBlock BlockToAdd{blockToAdd = b, ..}) = do
 
     -- The remaining cases
     | otherwise -> do
-        let traceEv = AddedBlockToVolatileDB (blockRealPoint b) (blockNo b) isEBB
+        let traceEv =
+              AddedBlockToVolatileDB
+                (blockRealPoint b)
+                (blockNo b)
+                isEBB
+                (leiosBlockInfo (configBlock cdbTopLevelConfig) b)
         lift $
           encloseWith (traceEv >$< addBlockTracer) $
             VolatileDB.putBlock cdbVolatileDB b
@@ -998,7 +1005,7 @@ switchTo ::
   ChainDiff (Header blk) ->
   ReasonForSwitch' blk ->
   -- | Forker at the tip of the above ChainDiff
-  SuccessForkerAction m ExtLedgerState blk
+  SuccessForkerAction m blk
 switchTo CDB{..} weights triggerPt chainDiff reason = MkSuccessForkerAction $ \validated forker -> do
   traceWith addBlockTracer $
     ChangingSelection $
@@ -1063,8 +1070,14 @@ switchTo CDB{..} weights triggerPt chainDiff reason = MkSuccessForkerAction $ \v
           curChain
           chainDiff
           newLedger
+      adoptedLeios =
+        [ (headerRealPoint hdr, info)
+        | hdr <- AF.toOldestFirst (getSuffix chainDiff)
+        , let info = leiosHeaderInfo (configBlock cdbTopLevelConfig) hdr
+        , info /= VolatileDB.noLeiosBlockInfo
+        ]
   traceWith addBlockTracer $
-    mkTraceEvent events selChangedInfo curChain newChain reason
+    mkTraceEvent events selChangedInfo curChain newChain adoptedLeios reason
   whenJust (strictMaybeToMaybe prevTentativeHeader) $
     traceWith $
       PipeliningEvent . OutdatedTentativeHeader >$< addBlockTracer
@@ -1132,7 +1145,7 @@ getKnownHeaderThroughCache volatileDB hash =
 
 -- | Environment used by 'chainSelection' and related functions.
 data ChainSelEnv m blk = ChainSelEnv
-  { lgrDB :: LedgerDB.LedgerDB' m blk
+  { lgrDB :: LedgerDB.LedgerDB m blk
   , validationTracer :: Tracer m (TraceValidationEvent blk)
   , pipeliningTracer :: Tracer m (TracePipeliningEvent blk)
   , bcfg :: BlockConfig blk
@@ -1241,7 +1254,7 @@ chainSelection ::
   -- | The candidates
   NonEmpty (ChainDiff (Header blk), ReasonForSwitch' blk) ->
   -- | The continuation to run on succesfully validating a candidate.
-  (ChainDiff (Header blk) -> ReasonForSwitch' blk -> SuccessForkerAction m ExtLedgerState blk) ->
+  (ChainDiff (Header blk) -> ReasonForSwitch' blk -> SuccessForkerAction m blk) ->
   -- | The (valid) chain diff that was selected, with the headers its
   -- validation produced, or 'Nothing' if there is no valid chain diff
   -- preferred over the current chain.
@@ -1421,7 +1434,7 @@ validateCandidate ::
   ChainDiff (Header blk) ->
   -- | Invariant: This non-empty list of headers is the list of headers in the ChainDiff above
   NonEmpty (Header blk) ->
-  SuccessForkerAction m ExtLedgerState blk ->
+  SuccessForkerAction m blk ->
   m (ValidationResult blk)
 validateCandidate chainSelEnv chainDiff@(ChainDiff rollback suffix) neHeaders onSuccess =
   LedgerDB.validateFork

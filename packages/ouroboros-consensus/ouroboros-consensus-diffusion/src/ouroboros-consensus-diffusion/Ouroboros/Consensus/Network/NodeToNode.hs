@@ -574,9 +574,8 @@ mkHandlers
       , hKeepAliveServer = \_version _peer -> keepAliveServer
       , hPeerSharingClient = \_version controlMessageSTM _peer -> peerSharingClient controlMessageSTM
       , hPeerSharingServer = \_version _peer -> peerSharingServer getPeerSharingAPI
-      , hLeiosNotifyClient = \_version controlMessageSTM peer peerVars ->
+      , hLeiosNotifyClient = \_version controlMessageSTM _peer peerVars ->
           leiosNotifyClient
-            (contramap (TraceLabelPeer peer) (Node.leiosNotifyClientTracer tracers))
             getTopLevelConfig
             getChainDB
             getLeiosAnnounceState
@@ -1039,6 +1038,7 @@ mkApps ::
   ( IOLike m
   , MonadTimer m
   , Ord addrNTN
+  , Hashable addrNTN
   , Exception e
   , NFData e
   , LedgerSupportsProtocol blk

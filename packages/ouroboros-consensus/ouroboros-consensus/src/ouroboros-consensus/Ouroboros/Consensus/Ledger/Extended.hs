@@ -49,7 +49,6 @@ import Data.Bifunctor (Bifunctor (..))
 import Data.Functor ((<&>))
 import Data.Maybe.Strict (StrictMaybe (..))
 import Data.Proxy
-import Data.SOP.Constraint (All, Top)
 import qualified Data.Text as Text
 import Data.Typeable
 import GHC.Generics (Generic)
@@ -76,7 +75,6 @@ import Ouroboros.Consensus.Block.SupportsPeras
   )
 import Ouroboros.Consensus.BlockchainTime.API (CurrentSlot (..))
 import Ouroboros.Consensus.Config
-import Ouroboros.Consensus.HardFork.Abstract (HasHardForkHistory (HardForkIndices))
 import Ouroboros.Consensus.HeaderValidation
 import Ouroboros.Consensus.Ledger.Abstract
 import Ouroboros.Consensus.Ledger.Peras (PerasState (..))
@@ -183,7 +181,6 @@ tickAndResolveRoundNo ::
   , LedgerSupportsProtocol blk
   , BlockSupportsPeras blk
   , StateSupportsPerasEpochContext blk
-  , All Top (HardForkIndices blk)
   ) =>
   TopLevelConfig blk ->
   -- | Get the current ledger state (typically the ChainDB's volatile tip).
@@ -268,7 +265,6 @@ instance
   ( LedgerSupportsProtocol blk
   , BlockSupportsPeras blk
   , StateSupportsPerasEpochContext blk
-  , All Top (HardForkIndices blk)
   ) =>
   IsLedger ExtLedgerState blk
   where
@@ -440,7 +436,6 @@ instance
   , LedgerSupportsProtocol blk
   , BlockSupportsPeras blk
   , StateSupportsPerasEpochContext blk
-  , All Top (HardForkIndices blk)
   ) =>
   ApplyBlock ExtLedgerState blk
   where

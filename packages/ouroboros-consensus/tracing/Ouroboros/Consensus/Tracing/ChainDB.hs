@@ -2,7 +2,6 @@
 {-# LANGUAGE FlexibleInstances #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE RecordWildCards #-}
-{-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TypeApplications #-}
 {-# LANGUAGE TypeFamilies #-}
@@ -23,7 +22,6 @@ import Data.Aeson (Object, ToJSON, Value (Object, String), object, toJSON, (.=))
 import qualified Data.ByteString.Base16 as B16
 import Data.Int (Int64)
 import qualified Data.List.NonEmpty as NonEmpty
-import Data.Functor ((<&>))
 import Data.SOP (All, K (..), hcmap, hcollapse)
 import Data.Text (Text)
 import qualified Data.Text as Text
@@ -94,7 +92,7 @@ withAddedToCurrentChainEmptyLimited tr = do
  where
   selecting
     ltr
-    (ChainDB.TraceAddBlockEvent (ChainDB.AddedToCurrentChain events _ _ _ _)) =
+    (ChainDB.TraceAddBlockEvent (ChainDB.AddedToCurrentChain events _ _ _ _ _)) =
       if null events
         then pure ltr
         else pure tr
@@ -624,18 +622,18 @@ instance
     "Block fits onto some fork: " <> renderRealPointAsPhrase pt
   forHuman (ChainDB.ChangingSelection pt) =
     "Changing selection to: " <> renderPointAsPhrase pt
-  forHuman (ChainDB.AddedToCurrentChain es _ _ c _) =
+  forHuman (ChainDB.AddedToCurrentChain es _ _ c _ _) =
     "Chain extended, new tip: "
       <> renderPointAsPhrase (AF.headPoint c)
       <> Text.concat ["\nEvent: " <> showT e | e <- es]
-  forHuman (ChainDB.SwitchedToAFork es _ _ c reasonForSwitch) =
+  forHuman (ChainDB.SwitchedToAFork es _ _ c _ reasonForSwitch) =
     "Switched to a fork, new tip: "
       <> renderPointAsPhrase (AF.headPoint c)
       <> Text.concat ["\nEvent: " <> showT e | e <- es]
       <> "\nReason: "
       <> forHuman reasonForSwitch
   forHuman (ChainDB.AddBlockValidation ev') = forHuman ev'
-  forHuman (ChainDB.AddedBlockToVolatileDB pt _ _ enclosing) =
+  forHuman (ChainDB.AddedBlockToVolatileDB pt _ _ _ enclosing) =
     case enclosing of
       RisingEdge -> "Chain about to add block " <> renderRealPointAsPhrase pt
       FallingEdge -> "Chain added block " <> renderRealPointAsPhrase pt
@@ -709,7 +707,7 @@ instance
       [ "kind" .= String "TraceAddBlockEvent.ChangingSelection"
       , "block" .= forMachine dtal pt
       ]
-  forMachine DDetailed (ChainDB.AddedToCurrentChain events selChangedInfo base extended _) =
+  forMachine DDetailed (ChainDB.AddedToCurrentChain events selChangedInfo base extended leios _) =
     let ChainInformation{..} = chainInformation selChangedInfo base extended 0
         tipBlockIssuerVkHashText :: Text
         tipBlockIssuerVkHashText =
@@ -727,6 +725,7 @@ instance
                ]
             ++ [ "headers" .= toJSON (forMachine DDetailed `map` addedHdrsNewChain base extended)
                ]
+            ++ leiosBlocksFields DDetailed leios
             ++ [ "events" .= toJSON (map (forMachine DDetailed) events)
                | not (null events)
                ]
@@ -734,19 +733,20 @@ instance
                , "tipBlockParentHash" .= tipBlockParentHash
                , "tipBlockIssuerVKeyHash" .= tipBlockIssuerVkHashText
                ]
-  forMachine dtal (ChainDB.AddedToCurrentChain events selChangedInfo _base extended _) =
+  forMachine dtal (ChainDB.AddedToCurrentChain events selChangedInfo _base extended leios _) =
     mconcat $
       [ "kind" .= String "AddedToCurrentChain"
       , "newtip" .= renderPointForDetails dtal (AF.headPoint extended)
       , "newSuffixSelectView" .= forMachine dtal (ChainDB.newSuffixSelectView selChangedInfo)
       ]
+        ++ leiosBlocksFields dtal leios
         ++ [ "oldSuffixSelectView" .= forMachine dtal oldSuffixSelectView
            | Just oldSuffixSelectView <- [ChainDB.oldSuffixSelectView selChangedInfo]
            ]
         ++ [ "events" .= toJSON (map (forMachine dtal) events)
            | not (null events)
            ]
-  forMachine DDetailed (ChainDB.SwitchedToAFork events selChangedInfo old new reasonForSwitch) =
+  forMachine DDetailed (ChainDB.SwitchedToAFork events selChangedInfo old new leios reasonForSwitch) =
     let ChainInformation{..} = chainInformation selChangedInfo old new 0
         tipBlockIssuerVkHashText :: Text
         tipBlockIssuerVkHashText =
@@ -764,6 +764,7 @@ instance
                ]
             ++ [ "headers" .= toJSON (forMachine DDetailed `map` addedHdrsNewChain old new)
                ]
+            ++ leiosBlocksFields DDetailed leios
             ++ [ "events" .= toJSON (map (forMachine DDetailed) events)
                | not (null events)
                ]
@@ -772,12 +773,13 @@ instance
                , "tipBlockIssuerVKeyHash" .= tipBlockIssuerVkHashText
                ]
             ++ ["reason" .= forMachine DDetailed reasonForSwitch]
-  forMachine dtal (ChainDB.SwitchedToAFork events selChangedInfo _old new reasonForSwitch) =
+  forMachine dtal (ChainDB.SwitchedToAFork events selChangedInfo _old new leios reasonForSwitch) =
     mconcat $
       [ "kind" .= String "TraceAddBlockEvent.SwitchedToAFork"
       , "newtip" .= renderPointForDetails dtal (AF.headPoint new)
       , "newSuffixSelectView" .= forMachine dtal (ChainDB.newSuffixSelectView selChangedInfo)
       ]
+        ++ leiosBlocksFields dtal leios
         ++ [ "oldSuffixSelectView" .= forMachine dtal oldSuffixSelectView
            | Just oldSuffixSelectView <- [ChainDB.oldSuffixSelectView selChangedInfo]
            ]
@@ -787,11 +789,12 @@ instance
         ++ ["reason" .= forMachine dtal reasonForSwitch]
   forMachine dtal (ChainDB.AddBlockValidation ev') =
     forMachine dtal ev'
-  forMachine dtal (ChainDB.AddedBlockToVolatileDB pt (BlockNo bn) _ enclosing) =
+  forMachine dtal (ChainDB.AddedBlockToVolatileDB pt (BlockNo bn) _ leios enclosing) =
     mconcat $
       [ "kind" .= String "AddedBlockToVolatileDB"
       , "block" .= forMachine dtal pt
       , "blockNo" .= showT bn
+      , forMachine dtal leios
       ]
         <> ["risingEdge" .= True | RisingEdge <- [enclosing]]
   forMachine dtal (ChainDB.PipeliningEvent ev') =
@@ -832,7 +835,7 @@ instance
         , "head" .= forMachine dtal (AF.headPoint frag)
         ]
 
-  asMetrics (ChainDB.SwitchedToAFork _warnings selChangedInfo oldChain newChain _) =
+  asMetrics (ChainDB.SwitchedToAFork _warnings selChangedInfo oldChain newChain _ _) =
     let forkIt =
           not $
             AF.withinFragmentBounds
@@ -857,7 +860,7 @@ instance
             , ("issuer_VKey_hash", tipBlockIssuerVkHashText)
             ]
         ]
-  asMetrics (ChainDB.AddedToCurrentChain _warnings selChangedInfo oldChain newChain _) =
+  asMetrics (ChainDB.AddedToCurrentChain _warnings selChangedInfo oldChain newChain _ _) =
     let ChainInformation{..} =
           chainInformation selChangedInfo oldChain newChain 0
         tipBlockIssuerVkHashText =
@@ -877,6 +880,7 @@ instance
             , ("issuer_verification_key_hash", tipBlockIssuerVkHashText)
             ]
         ]
+  asMetrics (ChainDB.AddBlockValidation ev') = asMetrics ev'
   asMetrics _ = []
 
 instance MetaTrace (ChainDB.TraceAddBlockEvent blk) where
@@ -932,12 +936,12 @@ instance MetaTrace (ChainDB.TraceAddBlockEvent blk) where
   severityFor (Namespace _ ["ChangingSelection"]) _ = Just Debug
   severityFor
     (Namespace _ ["AddedToCurrentChain"])
-    (Just (ChainDB.AddedToCurrentChain events _ _ _ _)) =
+    (Just (ChainDB.AddedToCurrentChain events _ _ _ _ _)) =
       Just $ foldr (max . sevLedgerEvent) Notice events
   severityFor (Namespace _ ["AddedToCurrentChain"]) Nothing = Just Notice
   severityFor
     (Namespace _ ["SwitchedToAFork"])
-    (Just (ChainDB.SwitchedToAFork events _ _ _ _)) =
+    (Just (ChainDB.SwitchedToAFork events _ _ _ _ _)) =
       Just $ foldr (max . sevLedgerEvent) Notice events
   severityFor (Namespace _ ["SwitchedToAFork"]) _ =
     Just Notice
@@ -1044,6 +1048,8 @@ instance MetaTrace (ChainDB.TraceAddBlockEvent blk) where
       , "Values for hash, parent hash and issuer verification key hash"
       )
     ]
+  metricsDocFor (Namespace out ("AddBlockValidation" : tl)) =
+    metricsDocFor (Namespace out tl :: Namespace (ChainDB.TraceValidationEvent blk))
   metricsDocFor _ = []
 
   documentFor (Namespace _ ["IgnoreBlockOlderThanImmTip"]) =
@@ -1206,6 +1212,21 @@ instance MetaTrace (ChainDB.TracePipeliningEvent blk) where
     , Namespace [] ["TrapTentativeHeader"]
     , Namespace [] ["OutdatedTentativeHeader"]
     ]
+
+-- | The adopted blocks that announce an endorser block or contain a
+-- certificate. No field if there are none.
+leiosBlocksFields ::
+  ConvertRawHash blk =>
+  DetailLevel ->
+  [(RealPoint blk, VolDB.LeiosBlockInfo)] ->
+  [Object]
+leiosBlocksFields dtal leios =
+  [ "leiosBlocks"
+      .= [ mconcat ["block" .= forMachine dtal pt, forMachine dtal info]
+         | (pt, info) <- leios
+         ]
+  | not (null leios)
+  ]
 
 addedHdrsNewChain ::
   HasHeader (Header blk) =>
@@ -1418,7 +1439,9 @@ instance
   forMachine _dtal ChainDB.StartedInitChainSelection =
     mconcat ["kind" .= String "Follower.StartedInitChainSelection"]
 
-  asMetrics (ChainDB.InitChainSelValidation v) = asMetrics v
+  -- The blocks the initial chain selection pushes were counted before the
+  -- node restarted.
+  asMetrics ChainDB.InitChainSelValidation{} = []
   asMetrics ChainDB.InitialChainSelected = []
   asMetrics ChainDB.StartedInitChainSelection = []
 
@@ -1468,8 +1491,6 @@ instance MetaTrace (ChainDB.TraceInitChainSelEvent blk) where
       Nothing
   detailsFor _ _ = Just DNormal
 
-  metricsDocFor (Namespace out ("Validation" : tl)) =
-    metricsDocFor (Namespace out tl :: Namespace (ChainDB.TraceValidationEvent blk))
   metricsDocFor _ = []
 
   documentFor (Namespace _ ["InitialChainSelected"]) =
@@ -1528,6 +1549,14 @@ instance
             <> ". Progress: "
             <> showProgressT (fromIntegral atDiff) (fromIntegral toDiff)
             <> "%"
+  forHuman (ChainDB.UpdateLedgerDbTraceEvent (LedgerDB.AppliedBlockTotals pt totals)) =
+    "Applied block "
+      <> renderRealPointAsPhrase pt
+      <> ": "
+      <> showT (totalTxs totals)
+      <> " transactions of "
+      <> showT (totalTxBytes totals)
+      <> " bytes"
 
   forMachine dtal (ChainDB.InvalidBlock err pt) =
     mconcat
@@ -1555,19 +1584,55 @@ instance
         , "currentBlock" .= renderRealPoint curr
         , "targetBlock" .= renderRealPoint goal
         ]
+  forMachine
+    _dtal
+    (ChainDB.UpdateLedgerDbTraceEvent (LedgerDB.AppliedBlockTotals pt totals)) =
+      mconcat
+        [ "kind" .= String "AppliedBlockTotals"
+        , "block" .= renderRealPoint pt
+        , "txs" .= totalTxs totals
+        , "txsBytes" .= totalTxBytes totals
+        , "txsExUnitsMem" .= totalTxExUnitsMem totals
+        , "txsExUnitsSteps" .= totalTxExUnitsSteps totals
+        ]
+
+  asMetrics (ChainDB.UpdateLedgerDbTraceEvent (LedgerDB.AppliedBlockTotals _pt totals)) =
+    [ CounterM "cumulativeTxs" (Just . fromIntegral $ totalTxs totals)
+    , CounterM "cumulativeTxBytes" (Just . fromIntegral $ totalTxBytes totals)
+    , CounterM "cumulativeTxExUnitsMem" (Just . fromIntegral $ totalTxExUnitsMem totals)
+    , CounterM "cumulativeTxExUnitsSteps" (Just . fromIntegral $ totalTxExUnitsSteps totals)
+    ]
+  asMetrics _ = []
 
 instance MetaTrace (ChainDB.TraceValidationEvent blk) where
   namespaceFor ChainDB.ValidCandidate{} =
     Namespace [] ["ValidCandidate"]
   namespaceFor ChainDB.InvalidBlock{} =
     Namespace [] ["InvalidBlock"]
-  namespaceFor ChainDB.UpdateLedgerDbTraceEvent{} =
+  namespaceFor (ChainDB.UpdateLedgerDbTraceEvent LedgerDB.StartedPushingBlockToTheLedgerDb{}) =
     Namespace [] ["UpdateLedgerDb"]
+  namespaceFor (ChainDB.UpdateLedgerDbTraceEvent LedgerDB.AppliedBlockTotals{}) =
+    Namespace [] ["AppliedBlockTotals"]
 
   severityFor (Namespace _ ["ValidCandidate"]) _ = Just Info
   severityFor (Namespace _ ["InvalidBlock"]) _ = Just Error
   severityFor (Namespace _ ["UpdateLedgerDb"]) _ = Just Debug
+  severityFor (Namespace _ ["AppliedBlockTotals"]) _ = Just Info
   severityFor _ _ = Nothing
+
+  metricsDocFor (Namespace _ ["AppliedBlockTotals"]) =
+    [ ("cumulativeTxs", "Transactions applied by the blocks pushed to the ledger")
+    , ("cumulativeTxBytes", "Bytes of the transactions applied by the blocks pushed to the ledger")
+    ,
+      ( "cumulativeTxExUnitsMem"
+      , "Memory units of the transactions applied by the blocks pushed to the ledger"
+      )
+    ,
+      ( "cumulativeTxExUnitsSteps"
+      , "Step units of the transactions applied by the blocks pushed to the ledger"
+      )
+    ]
+  metricsDocFor _ = []
 
   documentFor (Namespace _ ["ValidCandidate"]) =
     Just $
@@ -1581,13 +1646,22 @@ instance MetaTrace (ChainDB.TraceValidationEvent blk) where
         [ "An event traced during validating performed while adding a block."
         , " A point was found to be invalid."
         ]
-  documentFor (Namespace _ ["UpdateLedgerDb"]) = Just ""
+  documentFor (Namespace _ ["UpdateLedgerDb"]) =
+    Just
+      "The ledger is about to apply a block while validating a chain, with the blocks the validation started from and goes to."
+  documentFor (Namespace _ ["AppliedBlockTotals"]) =
+    Just $
+      mconcat
+        [ "The ledger applied a block, with the totals of the transactions applied"
+        , " through it: its own and those of the endorser block it certifies."
+        ]
   documentFor _ = Nothing
 
   allNamespaces =
     [ Namespace [] ["ValidCandidate"]
     , Namespace [] ["InvalidBlock"]
     , Namespace [] ["UpdateLedgerDb"]
+    , Namespace [] ["AppliedBlockTotals"]
     ]
 
 --------------------------------------------------------------------------------
@@ -1989,12 +2063,6 @@ instance MetaTrace (PerasVoteDB.TraceEvent blk) where
   documentFor (Namespace _ ["AddVote"]) = Just "AddVote"
   documentFor (Namespace _ ["GarbageCollected"]) = Just "GarbageCollected"
   documentFor _ = Nothing
-  metricsDocFor (Namespace _ ["AddVote"]) =
-    [ ("perasVoteAlreadyInDB","number of occurences when Peras vote was already in DB")
-    , ("perasVotesAdded", "number of occurences when Peras vote was added")
-    , ("perasCertGenerated", "number of occurences when a new Peras certificate was generated after adding a vote")
-    ]
-  metricsDocFor _ = []
 
 instance
   ( Show (PerasVote blk)
@@ -2024,17 +2092,8 @@ instance
       [ "kind" .= String "GarbageCollected"
       , "slot" .= String (Text.pack $ show slotNo)
       ]
-  asMetrics (PerasVoteDB.AddVote _voteId _vote result) =
-    case result of
-      PerasVoteDB.PerasVoteAlreadyInDB ->
-        [ CounterM "perasVoteAlreadyInDB" (Just 1)]
-      PerasVoteDB.AddedPerasVoteButDidntGenerateNewCert ->
-        [ CounterM "perasVoteAdded" (Just 1)]
-      PerasVoteDB.AddedPerasVoteAndGeneratedNewCert _ ->
-        [ CounterM "perasVoteAdded" (Just 1)
-        , CounterM "perasCertGenerated" (Just 1)
-        ]
-  asMetrics (PerasVoteDB.GarbageCollected _slotNo) = []
+
+  asMetrics _ = []
 
 instance MetaTrace (PerasCertDB.TraceEvent blk) where
   namespaceFor (PerasCertDB.AddCert{}) = Namespace [] ["AddCert"]
@@ -2051,11 +2110,6 @@ instance MetaTrace (PerasCertDB.TraceEvent blk) where
   documentFor (Namespace _ ["AddCert"]) = Just "AddCert"
   documentFor (Namespace _ ["GarbageCollected"]) = Just "GarbageCollected"
   documentFor _ = Nothing
-  metricsDocFor (Namespace _ ["AddCert"]) =
-    [ ("perasCertAdded", "Number of occurences when a Peras certificate was added")
-    , ("perasCertAlreadyInDB", "Number of occurences when the Peras certificate was already in the DB")
-    ]
-  metricsDocFor _ = []
 
 instance
   Show (PerasCert blk) =>
@@ -2078,19 +2132,13 @@ instance
       , "cert" .= String (Text.pack $ show cert)
       , "result" .= String (Text.pack $ show result)
       ]
-  forMachine _dtal (PerasCertDB.GarbageCollected (SlotNo slotNo)) =
+  forMachine _dtal (PerasCertDB.GarbageCollected slotNo) =
     mconcat
       [ "kind" .= String "GarbageCollected"
       , "slot" .= String (Text.pack $ show slotNo)
       ]
 
-  asMetrics (PerasCertDB.AddCert _roundNo _cert result) =
-    case result of
-      PerasCertDB.AddedPerasCertToDB ->
-        [ CounterM "perasCertAddedToDB" (Just 1)]
-      PerasCertDB.PerasCertAlreadyInDB ->
-        [ CounterM "perasCertAlreadyInDB" (Just 1)]
-  asMetrics (PerasCertDB.GarbageCollected _slotNo) = []
+  asMetrics _ = []
 
 -- --------------------------------------------------------------------------------
 -- -- LedgerDB.TraceEvent
@@ -3759,14 +3807,14 @@ instance MetaTrace (ChainDB.TraceAddPerasCertEvent blk) where
   namespaceFor (ChainDB.PerasCertBoostsBlockNotYetReceived _ _) = Namespace [] ["PerasCertBoostsBlockNotYetReceived"]
   namespaceFor (ChainDB.ChainSelectionForBoostedBlock _ _) = Namespace [] ["ChainSelectionForBoostedBlock"]
 
-  severityFor _ msg = msg <&> \case
-    ChainDB.AddedPerasCertToQueue{} -> Debug
-    ChainDB.PoppedPerasCertFromQueue{} -> Debug
-    ChainDB.IgnorePerasCertTooOld{} -> Info
-    ChainDB.PerasCertBoostsCurrentChain{} -> Info
-    ChainDB.PerasCertBoostsBlockNotYetReceived{} -> Info
-    ChainDB.ChainSelectionForBoostedBlock{} -> Info
-    ChainDB.PerasCertBoostsGenesis{} -> Info
+  severityFor (Namespace _ ["AddedPerasCertToQueue"]) _ = Just Debug
+  severityFor (Namespace _ ["PoppedPerasCertFromQueue"]) _ = Just Debug
+  severityFor (Namespace _ ["IgnorePerasCertTooOld"]) _ = Just Info
+  severityFor (Namespace _ ["PerasCertBoostsCurrentChain"]) _ = Just Info
+  severityFor (Namespace _ ["PerasCertBoostsGenesis"]) _ = Just Info
+  severityFor (Namespace _ ["PerasCertBoostsBlockNotYetReceived"]) _ = Just Info
+  severityFor (Namespace _ ["ChainSelectionForBoostedBlock"]) _ = Just Info
+  severityFor _ _ = Nothing
 
   privacyFor (Namespace _ ["AddedPerasCertToQueue"]) _ = Just Public
   privacyFor (Namespace _ ["PoppedPerasCertFromQueue"]) _ = Just Public

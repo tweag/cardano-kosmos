@@ -12,6 +12,7 @@ module Ouroboros.Consensus.NodeKernel
     MempoolCapacityBytesOverride (..)
   , NodeKernel (..)
   , NodeKernelArgs (..)
+  , PreparationLeadSlots (..)
   , TraceForgeEvent (..)
   , getImmTipSlot
   , getMempoolReader
@@ -26,11 +27,11 @@ module Ouroboros.Consensus.NodeKernel
 
 import Cardano.Base.Bytes (byteArrayToByteString)
 import Cardano.Base.FeatureFlags (CardanoFeatureFlag (..))
-import Cardano.Crypto.Leios (LeiosCert)
+import Cardano.Crypto.Leios (LeiosCert, LeiosSigningKey)
 import Cardano.Network.ConsensusMode (ConsensusMode (..))
 import Cardano.Network.LedgerStateJudgement (LedgerStateJudgement (..))
 import Cardano.Network.NodeToNode
-  ( ConnectionId
+  ( ConnectionId (..)
   , MiniProtocolParameters (..)
   , NodeToNodeVersion
   , mkNodeTxDecisionPolicy
@@ -81,7 +82,10 @@ import Ouroboros.Consensus.Ledger.Abstract
 import Ouroboros.Consensus.Ledger.Extended
 import Ouroboros.Consensus.Ledger.SupportsMempool
 import Ouroboros.Consensus.Ledger.SupportsPeerSelection
-import Ouroboros.Consensus.Leios.Acquisitions (LeiosAcquisitions (..))
+import Ouroboros.Consensus.Leios.Acquisitions
+  ( LeiosAcquisition (..)
+  , LeiosAcquisitions (..)
+  )
 import Ouroboros.Consensus.Leios.AnnounceState
   ( AnnounceState
   , newAnnounceState
@@ -94,7 +98,11 @@ import Ouroboros.Consensus.Leios.NotifyLog
   , newNotifyLog
   , pruneNotifyLog
   )
-import Ouroboros.Consensus.Leios.Protocol (LeiosAnnouncement (..), LeiosLedgerView)
+import Ouroboros.Consensus.Leios.Protocol
+  ( LeiosAnnouncement (..)
+  , LeiosLedgerView
+  , LeiosProtocol (..)
+  )
 import Ouroboros.Consensus.Leios.TxCache
   ( defaultLeiosTxCacheShift
   , newHashTableLeiosTxCache
@@ -104,10 +112,15 @@ import Ouroboros.Consensus.Leios.TxCache.Optimized (ExnLeiosTxCacheConfig (..))
 import Ouroboros.Consensus.Leios.Types
   ( ForgedEndorserBlock
   , LeiosMempoolTxs (..)
+  , LeiosPoint
   , TxHash
   , toRankingBlockHash
   )
 import Ouroboros.Consensus.Leios.VoteState (VoteState, getCertificate, newVoteState, pruneVotes)
+import Ouroboros.Consensus.Leios.Voting
+  ( VotingEnv (..)
+  , runLeiosVoting
+  )
 import Ouroboros.Consensus.Mempool
 import qualified Ouroboros.Consensus.MiniProtocol.BlockFetch.ClientInterface as BlockFetchClientInterface
 import Ouroboros.Consensus.MiniProtocol.ChainSync.Client
@@ -142,6 +155,7 @@ import Ouroboros.Consensus.MiniProtocol.LeiosNotify.Client.Announcements.Validat
   )
 import Ouroboros.Consensus.MiniProtocol.LeiosNotify.Client.State
   ( LeiosNotifyPeerState
+  , pruneLeiosNotifyPeerVotes
   )
 import Ouroboros.Consensus.Network.LeiosFetch (maxLeiosFetchIngressBytes)
 import Ouroboros.Consensus.Network.NodeToNode.LeiosNotify (pruneLeiosNotifyToImmTip)
@@ -155,7 +169,7 @@ import Ouroboros.Consensus.Node.Genesis
   )
 import Ouroboros.Consensus.Node.Run
 import Ouroboros.Consensus.Node.Tracers
-import Ouroboros.Consensus.NodeKernel.Forge (forge)
+import Ouroboros.Consensus.NodeKernel.Forge (PreparationLeadSlots (..), runForge)
 import Ouroboros.Consensus.Peras.Cert.Inclusion (PerasCertInclusionRulesDecision (..))
 import Ouroboros.Consensus.Peras.Context
   ( forgePerasVoteIfEligibleWithHandle
@@ -170,11 +184,13 @@ import Ouroboros.Consensus.Storage.ChainDB.API
 import qualified Ouroboros.Consensus.Storage.ChainDB.API as ChainDB
 import Ouroboros.Consensus.Storage.ChainDB.Init (InitChainDB)
 import qualified Ouroboros.Consensus.Storage.ChainDB.Init as InitChainDB
-import Ouroboros.Consensus.Storage.LeiosDB.API (LeiosDbHandle, allocateWriter)
+import Ouroboros.Consensus.Storage.LeiosDB.API
+  ( LeiosDbHandle
+  , allocateWriter
+  )
 import Ouroboros.Consensus.Util.AnchoredFragment
   ( preferAnchoredCandidate
   )
-import Ouroboros.Consensus.Util.EarlyExit
 import Ouroboros.Consensus.Util.IOLike
 import Ouroboros.Consensus.Util.LeakyBucket
   ( atomicallyWithMonotonicTime
@@ -192,7 +208,7 @@ import Ouroboros.Network.BlockFetch.Decision.Trace
   ( TraceDecisionEvent (..)
   )
 import Ouroboros.Network.PeerSelection.Governor.Types
-  ( PublicPeerSelectionState
+  ( PublicPeerSelectionState (..)
   )
 import Ouroboros.Network.PeerSharing
   ( PeerSharingAPI
@@ -335,18 +351,27 @@ data NodeKernelArgs m addrNTN addrNTC blk = NodeKernelArgs
   , blockFetchSize :: Header blk -> SizeInBytes
   , mempoolCapacityOverride :: MempoolCapacityBytesOverride
   , mempoolTimeoutConfig :: Maybe MempoolTimeoutConfig
+  , preparedForgingLeadSlots :: PreparationLeadSlots
+  -- ^ See 'Ouroboros.Consensus.Node.rnPreparedForgingLeadSlots'.
   , miniProtocolParameters :: MiniProtocolParameters
   , blockFetchConfiguration :: BlockFetchConfiguration
   , keepAliveRng :: StdGen
   , gsmArgs :: GsmNodeKernelArgs m blk
   , getUseBootstrapPeers :: STM m UseBootstrapPeers
   , peerSharingRng :: StdGen
+  , txTierRng :: StdGen
+  -- ^ Seeds the inbound tx-submission registry: the coin that draws which
+  -- inbound peers are polled for txids at full speed, and the peers' jitter.
   , txSubmissionInitDelay :: TxSubmissionInitDelay
   , publicPeerSelectionStateVar ::
       StrictSTM.StrictTVar m (PublicPeerSelectionState addrNTN)
   , genesisArgs :: GenesisNodeKernelArgs m blk
   , getDiffusionPipeliningSupport :: DiffusionPipeliningSupport
   }
+
+debugLog :: IOLike m => Tracer m TestnetTrace -> String -> m ()
+debugLog tracer logMsg = do
+  traceWith tracer $ DebugLog $ Text.pack logMsg
 
 advertController ::
   (IOLike m, StandardHash blk, HasHeader (Header blk)) =>
@@ -409,12 +434,15 @@ initNodeKernel
     , btime
     , gsmArgs
     , peerSharingRng
+    , txTierRng
     , publicPeerSelectionStateVar
     , genesisArgs
     , getDiffusionPipeliningSupport
     , miniProtocolParameters
     , systemTime
+    , preparedForgingLeadSlots
     } = do
+    debugLog (testnetTracer tracers) "Initialized the Node Kernal"
 
     -- using a lazy 'TVar', 'BlockForging' does not have a 'NoThunks' instance.
     blockForgingVar :: LazySTM.TMVar m [MkBlockForging m blk] <- LazySTM.newTMVarIO []
@@ -519,7 +547,13 @@ initNodeKernel
 
     sharedTxStateVar <- newSharedTxStateVar emptySharedTxState
     txDecisionPolicy <- either throwIO pure (mkNodeTxDecisionPolicy miniProtocolParameters)
-    peerTxRegistry <- newPeerTxRegistry
+    -- A local root, as the governor's public state says, is polled at full speed.
+    peerTxRegistry <-
+      newPeerTxRegistry
+        txTierRng
+        ( (\pss -> (`Set.member` localRootAddrs pss) . remoteAddress)
+            <$> StrictSTM.readTVar publicPeerSelectionStateVar
+        )
     txCountersVar <- newTxSubmissionCountersVar mempty
 
     case gnkaLoEAndGDDArgs genesisArgs of
@@ -568,7 +602,7 @@ initNodeKernel
     leiosNotifyClientStates <- newTVarIO Map.empty
     void $
       forkLinkedThread registry "NodeKernel.leiosDeadlinePruner" $
-        leiosDeadlinePruner systemTime leiosNotifyLog leiosVoteState
+        leiosDeadlinePruner systemTime leiosNotifyLog leiosVoteState leiosNotifyClientStates
 
     -- Keep the decision-loop generator separate from the independently
     -- supplied secret salt: peers choose the cache's keys and can observe
@@ -586,6 +620,18 @@ initNodeKernel
       )
       $ throwIO (InvalidLeiosCacheCapacity defaultLeiosTxCacheShift worstCaseCacheTxCount)
     leiosTxCache <- newHashTableLeiosTxCache defaultLeiosTxCacheShift salt0 salt1
+    let votingEnv =
+          MkVotingEnv
+            { votingConfig = cfg
+            , votingChainDB = chainDB
+            , votingLeiosDb = leiosDB
+            , votingTxCache = leiosTxCache
+            , votingAnnounceState = leiosAnnounceState
+            , votingVoteState = leiosVoteState
+            , votingSystemTime = systemTime
+            , votingTracer = leiosVotingTracer tracers
+            , votingSubscribeAcquiredEbTxs = subscribeAcquiredEbTxs leiosAcquisitions
+            }
     leiosWriter <- allocateWriter registry leiosDB
     leiosFetchKernel <-
       newLeiosFetchKernel chainDB leiosDB leiosFetchPrng $ \outstanding ready ->
@@ -667,14 +713,26 @@ initNodeKernel
           for_ mbValid $ \valid -> atomically $ do
             void $ onValidAnnouncement leiosAnnounceState valid
             writeTQueue forgedEbs (announcingHeader valid, forged)
+    -- Each forging thread adds the keys of its credentials, once it holds
+    -- them.
+    votingKeys <- newTVarIO []
+    void $
+      forkLinkedThread registry "NodeKernel.leiosVoting" $
+        runLeiosVoting votingEnv (concat <$> readTVar votingKeys)
     void $
       forkLinkedThread registry "NodeKernel.blockForging" $
-        blockForgingController st onForgedEb leiosVoteState (LazySTM.takeTMVar blockForgingVar)
+        blockForgingController
+          st
+          onForgedEb
+          leiosVoteState
+          votingKeys
+          (LazySTM.takeTMVar blockForgingVar)
 
     void $
       forkLinkedThread registry "NodeKernel.txCountersThreadV2" $
         txCountersThreadV2
           txDecisionPolicy
+          (txSubmissionConfigForVersion maxBound miniProtocolParameters)
           (txCountersTracer tracers)
           (txLogicTracer tracers)
           txCountersVar
@@ -737,15 +795,20 @@ initNodeKernel
       InternalState m remotePeer localPeer blk ->
       (RelativeTime -> Header blk -> StrictMaybe LeiosLedgerView -> ForgedEndorserBlock -> m ()) ->
       VoteState m blk ->
+      StrictTVar m [[LeiosSigningKey]] ->
       STM m [MkBlockForging m blk] ->
       m Void
-    blockForgingController st onForgedEb voteState getBlockForging = go []
+    blockForgingController st onForgedEb voteState votingKeys getBlockForging = go []
      where
       go :: [Thread m Void] -> m Void
       go !forgingThreads = do
         blockForging <- atomically getBlockForging
         traverse_ cancelThread forgingThreads
-        blockForging' <- traverse (forkBlockForging st onForgedEb voteState) blockForging
+        atomically $ writeTVar votingKeys []
+        blockForging' <-
+          traverse
+            (forkBlockForging st systemTime preparedForgingLeadSlots onForgedEb voteState votingKeys)
+            blockForging
         go blockForging'
 
 castTraceFetchDecision ::
@@ -877,48 +940,58 @@ toConsensusMode = \case
   LoEAndGDDDisabled -> PraosMode
   LoEAndGDDEnabled _ -> GenesisMode
 
+-- | Subscribe to the points whose transactions the node acquires from now on, each
+-- once.
+subscribeAcquiredEbTxs :: IOLike m => LeiosAcquisitions m -> m (STM m LeiosPoint)
+subscribeAcquiredEbTxs acquisitions = do
+  next <- subscribeLeiosAcquisitions acquisitions
+  let nextAcquired =
+        next >>= \case
+          AcquiredEbTxs point -> pure point
+          AcquiredEb{} -> nextAcquired
+  pure nextAcquired
+
 forkBlockForging ::
   forall m addrNTN addrNTC blk.
-  (IOLike m, RunNode blk) =>
+  (IOLike m, SI.MonadTimer m, RunNode blk) =>
   InternalState m addrNTN addrNTC blk ->
+  -- | Where preparing a block reads how long it has until the block's slot
+  SystemTime m ->
+  -- | See 'Ouroboros.Consensus.Node.rnPreparedForgingLeadSlots'.
+  PreparationLeadSlots ->
   -- | What 'forge' does with each endorser block it produces, given the
   -- wall-clock onset of the slot it forged it in
   (RelativeTime -> Header blk -> StrictMaybe LeiosLedgerView -> ForgedEndorserBlock -> m ()) ->
-  -- | Where 'forge' looks up the certificate the node aggregated
+  -- | Where preparing a block looks up the certificate the node aggregated
   VoteState m blk ->
+  -- | Where the credentials' BLS keys go, for the node's voter
+  StrictTVar m [[LeiosSigningKey]] ->
   MkBlockForging m blk ->
   m (Thread m Void)
-forkBlockForging IS{..} onForgedEb voteState (MkBlockForging blockForgingM) =
-  forkLinkedWatcherAllocate
-    registry
-    label
-    blockForgingMLabel
-    finalize
-    ( \bf -> knownSlotWatcher btime $
-        \currentSlot slotOnset ->
-          withEarlyExit_ $
-            forge
-              (forgeTracer tracers)
-              (forgeStateInfoTracer tracers)
-              cfg
-              chainDB
-              mempool
-              bf
-              ( getLeiosCertToForge
-                  (TraceLabelCreds (forgeLabel bf) >$< forgeTracer tracers)
-                  voteState
-              )
-              (onForgedEb slotOnset)
-              includePerasCert
-              currentSlot
-    )
+forkBlockForging IS{..} systemTime preparedForgingLeadSlots onForgedEb voteState votingKeys (MkBlockForging blockForgingM) =
+  forkLinkedThread registry label $
+    bracket setupBlockForging finalize $
+      runForge
+        (forgeTracer tracers)
+        (forgeStateInfoTracer tracers)
+        cfg
+        btime
+        systemTime
+        chainDB
+        leiosDB
+        mempool
+        preparedForgingLeadSlots
+        (getLeiosCert voteState)
+        onForgedEb
+        includePerasCert
  where
   label :: String
   label = "NodeKernel.blockForging"
 
-  blockForgingMLabel = do
+  setupBlockForging = do
     bf <- blockForgingM
     labelThisThread $ Text.unpack $ forgeLabel bf
+    atomically $ modifyTVar votingKeys (getLeiosKeys (Proxy @(BlockProtocol blk)) (canBeLeader bf) :)
     pure bf
 
   -- Decide if we need to include a Peras certificate in the block we are about
@@ -934,28 +1007,15 @@ forkBlockForging IS{..} onForgedEb voteState (MkBlockForging blockForgingM) =
 
 -- | The certificate of the endorser block that the block at this point
 -- announced, if the node aggregated one.
---
--- The node can have the certificate but not the endorser block's closure.
--- Then ChainSel parks the forged block until LeiosFetch acquires the closure.
---
--- If there is no certificate, this traces 'TraceForgeNoLeiosCert'.
-getLeiosCertToForge ::
+getLeiosCert ::
   forall m blk.
   (IOLike m, ConvertRawHash blk) =>
-  Tracer m (TraceForgeEvent blk) ->
   VoteState m blk ->
-  RealPoint blk ->
-  LeiosAnnouncement ->
+  Point blk ->
   m (Maybe LeiosCert)
-getLeiosCertToForge tracer voteState announcingPoint _announcement = do
-  mbCert <-
-    atomically $
-      getCertificate voteState (toRankingBlockHash (Proxy @blk) announcingHash)
-  case mbCert of
-    Nothing -> Nothing <$ traceWith tracer (TraceForgeNoLeiosCert announcingPoint)
-    Just cert -> pure $ Just cert
- where
-  RealPoint _ announcingHash = announcingPoint
+getLeiosCert voteState point = case pointHash point of
+  GenesisHash -> pure Nothing
+  BlockHash hash -> atomically $ getCertificate voteState (toRankingBlockHash (Proxy @blk) hash)
 
 -- | For the subset of these txs the Mempool currently holds, their bytes as an
 -- endorser block references them; and the major protocol version the Mempool
@@ -975,9 +1035,9 @@ leiosTxsInMempool mempool hashes = do
   Leios pruning
 -------------------------------------------------------------------------------}
 
--- | Prune what the node holds only until the immutable tip passes it, each time
--- the immutable tip's slot advances: every LeiosNotify client's state, the
--- 'AnnounceState', the 'VoteState''s certificates, and the LeiosFetch state.
+-- | Prune every LeiosNotify client's state, the 'AnnounceState', the
+-- 'VoteState''s certificates, and the LeiosFetch state whenever the immutable
+-- tip's slot advances.
 leiosImmutableTipPruner ::
   (IOLike m, RunNode blk) =>
   ChainDB m blk ->
@@ -994,26 +1054,31 @@ leiosImmutableTipPruner chainDB announceState voteState notifyStatesVar leiosFet
       immLedger <- ChainDB.getImmutableLedger chainDB
       case getTipSlot (ledgerState immLedger) of
         NotOrigin slot
-          | prunedSlot < slot -> do
-              pruneLeiosNotifyToImmTip announceState voteState notifyStatesVar slot
-              pure slot
+          | prunedSlot < slot -> pure slot
         _ -> retry
+    pruneLeiosNotifyToImmTip announceState voteState notifyStatesVar immTipSlot
     pruneLeiosFetchToImmTip leiosFetchKernel immTipSlot
     go immTipSlot
 
--- | Prune what the node relays only until a deadline, the notify log and the
--- votes, every 'leiosDeadlinePrunerInterval'.
+-- | Prune the notify log and votes at their relay deadlines, and each client's
+-- vote dedup records at their receive deadlines, every
+-- 'leiosDeadlinePrunerInterval'.
 leiosDeadlinePruner ::
   IOLike m =>
   SystemTime m ->
   NotifyLog m blk ->
   VoteState m blk ->
+  StrictTVar m (Map peer (StrictTVar m (LeiosNotifyPeerState blk))) ->
   m Void
-leiosDeadlinePruner systemTime notifyLog voteState = forever $ do
+leiosDeadlinePruner systemTime notifyLog voteState notifyStatesVar = forever $ do
   now <- systemTimeCurrent systemTime
   -- Votes first, so that 'recordVote' rejects every vote 'appendNotifyLog' would drop.
   pruneVotes voteState now
   atomically $ pruneNotifyLog notifyLog now
+  states <- atomically $ readTVar notifyStatesVar
+  -- Bound each transaction to one peer, independently of the peer count.
+  for_ states $ \stateVar ->
+    atomically $ modifyTVar stateVar (pruneLeiosNotifyPeerVotes now)
   threadDelay (nominalDelay leiosDeadlinePrunerInterval)
 
 -- | How often 'leiosDeadlinePruner' runs, so how long after its deadline the

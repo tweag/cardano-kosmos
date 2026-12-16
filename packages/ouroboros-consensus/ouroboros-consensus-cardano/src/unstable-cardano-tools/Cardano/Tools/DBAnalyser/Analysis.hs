@@ -43,7 +43,7 @@ import qualified Data.IORef as IORef
 import Data.Int (Int64)
 import Data.List (intercalate)
 import qualified Data.Map.Strict as Map
-import Data.SOP (All, Top)
+import qualified Data.Measure as Measure
 import Data.Singletons
 import Data.Word (Word16, Word32, Word64)
 import qualified Debug.Trace as Debug
@@ -52,7 +52,6 @@ import NoThunks.Class (noThunks)
 import Ouroboros.Consensus.Block
 import Ouroboros.Consensus.Config
 import Ouroboros.Consensus.Forecast (forecastFor)
-import Ouroboros.Consensus.HardFork.Abstract (HasHardForkHistory (..))
 import Ouroboros.Consensus.HeaderValidation
   ( HasAnnTip (..)
   , HeaderState (..)
@@ -99,7 +98,6 @@ import Test.Util.BlockTxs (HasBlockTxs (..))
 runAnalysis ::
   forall blk.
   ( HasAnalysis blk
-  , All Top (HardForkIndices blk)
   , LedgerSupportsMempool.HasTxId (LedgerSupportsMempool.GenTx blk)
   , HasBlockTxs blk
   , LedgerSupportsMempool blk
@@ -171,8 +169,8 @@ data AnalysisStartFrom m blk startFrom where
   FromPoint ::
     Point blk -> AnalysisStartFrom m blk StartFromPoint
   FromLedgerState ::
-    LedgerDB.LedgerDB' m blk ->
-    LedgerDB.TestInternals' m blk ->
+    LedgerDB.LedgerDB m blk ->
+    LedgerDB.TestInternals m blk ->
     ResolveEndorserBlock m ->
     AnalysisStartFrom m blk StartFromLedgerState
 
@@ -438,8 +436,7 @@ showEBBs AnalysisEnv{db, registry, startFrom, limit, tracer} = do
 
 storeLedgerStateAt ::
   forall blk.
-  ( All Top (HardForkIndices blk)
-  , LedgerSupportsProtocol blk
+  ( LedgerSupportsProtocol blk
   , BlockSupportsPeras blk
   , StateSupportsPerasEpochContext blk
   , HasAnalysis blk
@@ -466,7 +463,7 @@ storeLedgerStateAt slotNo ledgerAppMode env = do
             applyEndorserBlockIfCertified ledgerCfg resolveEb (LedgerDB.forkerReadTables frk) blk oldLedger
           case runExcept $ tickThenXApply OmitLedgerEvents ledgerCfg blk oldLedger' of
             Right newLedger -> do
-              LedgerDB.forkerPush frk (maybe id prependDiffs ebDiffs newLedger)
+              LedgerDB.forkerPush frk (maybe id (prependDiffs . fst) ebDiffs newLedger)
               join $ IOLike.atomically $ LedgerDB.forkerCommit frk
               when (blockSlot blk > slotNo) $ issueWarning blk
               when ((unBlockNo $ blockNo blk) `mod` 1000 == 0) $ reportProgress blk
@@ -525,8 +522,7 @@ countBlocks (AnalysisEnv{db, registry, startFrom, limit, tracer}) = do
 
 checkNoThunksEvery ::
   forall blk.
-  ( All Top (HardForkIndices blk)
-  , HasAnalysis blk
+  ( HasAnalysis blk
   , LedgerSupportsProtocol blk
   , BlockSupportsPeras blk
   , StateSupportsPerasEpochContext blk
@@ -575,7 +571,7 @@ checkNoThunksEvery
         -- should catch any additional thunks in the values tables.
         IOLike.evaluate (ledgerState newLedger') >>= checkNoThunks bn
 
-      LedgerDB.push internal (maybe id prependDiffs ebDiffs newLedger)
+      LedgerDB.push internal (maybe id (prependDiffs . fst) ebDiffs newLedger)
 
     checkNoThunks :: NoThunksMK mk => BlockNo -> LedgerState blk mk -> IO ()
     checkNoThunks bn ls =
@@ -592,8 +588,7 @@ checkNoThunksEvery
 
 traceLedgerProcessing ::
   forall blk.
-  ( All Top (HardForkIndices blk)
-  , HasAnalysis blk
+  ( HasAnalysis blk
   , LedgerSupportsProtocol blk
   , BlockSupportsPeras blk
   , StateSupportsPerasEpochContext blk
@@ -635,7 +630,7 @@ traceLedgerProcessing
             )
       mapM_ Debug.traceMarkerIO traces
 
-      LedgerDB.push internal (maybe id prependDiffs ebDiffs newLedger)
+      LedgerDB.push internal (maybe id (prependDiffs . fst) ebDiffs newLedger)
 
 {-------------------------------------------------------------------------------
   Analysis: maintain a ledger state and time the five major ledger calculations
@@ -657,8 +652,7 @@ traceLedgerProcessing
 
 benchmarkLedgerOps ::
   forall blk.
-  ( All Top (HardForkIndices blk)
-  , HasAnalysis blk
+  ( HasAnalysis blk
   , LedgerSupportsProtocol blk
   , BlockSupportsPeras blk
   , StateSupportsPerasEpochContext blk
@@ -692,8 +686,8 @@ benchmarkLedgerOps mOutfile ledgerAppMode AnalysisEnv{db, registry, startFrom, c
   FromLedgerState initLedger initial resolveEb = startFrom
 
   process ::
-    LedgerDB.LedgerDB' IO blk ->
-    LedgerDB.TestInternals' IO blk ->
+    LedgerDB.LedgerDB IO blk ->
+    LedgerDB.TestInternals IO blk ->
     IO.Handle ->
     F.OutputFormat ->
     () ->
@@ -758,7 +752,7 @@ benchmarkLedgerOps mOutfile ledgerAppMode AnalysisEnv{db, registry, startFrom, c
 
     F.writeDataPoint outFileHandle outFormat slotDataPoint
 
-    LedgerDB.push intLedgerDB . maybe id prependDiffs ebDiffs $
+    LedgerDB.push intLedgerDB . maybe id (prependDiffs . fst) ebDiffs $
       let ledgerState = (prependDiffs tkLdgrSt newLedger)
           headerState = newHeader
           perasState = initPerasState lcfg ledgerState headerState
@@ -848,7 +842,6 @@ withFile Nothing = \f -> f IO.stdout
 getBlockApplicationMetrics ::
   forall blk.
   ( HasAnalysis blk
-  , All Top (HardForkIndices blk)
   , LedgerSupportsProtocol blk
   , BlockSupportsPeras blk
   , StateSupportsPerasEpochContext blk
@@ -902,7 +895,7 @@ getBlockApplicationMetrics (NumberOfBlocks nrBlocks) mOutFile env = do
 
       IO.hFlush outFileHandle
 
-    LedgerDB.push intLedgerDB (maybe id prependDiffs ebDiffs nextLedgerSt)
+    LedgerDB.push intLedgerDB (maybe id (prependDiffs . fst) ebDiffs nextLedgerSt)
 
     pure ()
 
@@ -1030,12 +1023,20 @@ reproMempoolForge numBlks env = do
               timed $
                 IOLike.evaluate $
                   applyChainTick OmitLedgerEvents lCfg slot (ledgerState st)
+            -- Reforge all the mempool's transactions: its capacity holds them,
+            -- and a day is no time limit.
+            capacity <- IOLike.atomically $ Mempool.getCapacity mempool
             ((), durSnap, mutSnap, gcSnap) <- timed $ do
-              snap <-
-                Mempool.getSnapshotFor mempool slot ticked $
-                  LedgerDB.forkerReadTables forker
+              txs <-
+                Mempool.getSnapshotFor
+                  mempool
+                  slot
+                  ticked
+                  (LedgerDB.forkerReadTables forker)
+                  (capacity, Measure.zero)
+                  (24 * 60 * 60)
 
-              pure $ length (Mempool.snapshotTxs snap) `seq` Mempool.snapshotStateHash snap `seq` ()
+              pure $ length (Mempool.rankingBlockTxs txs) `seq` ()
 
             let sizes = HasAnalysis.blockTxSizes blk
             traceWith tracer $

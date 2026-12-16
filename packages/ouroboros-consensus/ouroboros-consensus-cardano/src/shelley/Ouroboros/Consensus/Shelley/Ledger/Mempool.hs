@@ -26,6 +26,7 @@
 -- ouroboros-consensus; ouroboros-consensus-cardano should just be "glue code".
 module Ouroboros.Consensus.Shelley.Ledger.Mempool
   ( GenTx (..)
+  , LocalTxMonitorTx (..)
   , SL.ApplyTxError (..)
   , TxId (..)
   , DijkstraEbMeasure (..)
@@ -42,7 +43,6 @@ module Ouroboros.Consensus.Shelley.Ledger.Mempool
   , fromExUnits
   ) where
 
-import Cardano.Base.Bytes (byteArrayFromByteString)
 import qualified Cardano.Crypto.Hash as Hash
 import Cardano.Crypto.Leios (LeiosCommittee (..), LeiosSeat (..))
 import Cardano.Ledger.Allegra (ApplyTxError (AllegraApplyTxError))
@@ -58,6 +58,7 @@ import Cardano.Ledger.Alonzo.Core
   , ppMaxBlockExUnitsL
   , ppProtocolVersionL
   , sizeTxF
+  , toEraCBOR
   , txIdTx
   , wireSizeTxF
   )
@@ -84,7 +85,7 @@ import Cardano.Ledger.Binary
 import Cardano.Ledger.Conway (ApplyTxError (ConwayApplyTxError))
 import qualified Cardano.Ledger.Conway.PParams as SL
 import qualified Cardano.Ledger.Conway.Rules as ConwayEra
-import qualified Cardano.Ledger.Conway.UTxO as SL
+import qualified Cardano.Ledger.Conway.UTxO as Conway
 import Cardano.Ledger.Dijkstra (ApplyTxError (DijkstraApplyTxError))
 import Cardano.Ledger.Dijkstra.PParams
   ( ppLeiosQuorumStakeThresholdL
@@ -94,6 +95,7 @@ import Cardano.Ledger.Dijkstra.PParams
   , ppMaxRefScriptSizePerEndorserBlockL
   )
 import qualified Cardano.Ledger.Dijkstra.Rules as DijkstraEra
+import Cardano.Ledger.Dijkstra.UTxO as Dijkstra
 import qualified Cardano.Ledger.Hashes as SL
 import Cardano.Ledger.Mary (ApplyTxError (MaryApplyTxError))
 import Cardano.Ledger.Plutus.ExUnits (OrdExUnits (..))
@@ -182,6 +184,23 @@ instance
   (Typeable era, Typeable proto) =>
   ShowProxy (Validated (GenTx (ShelleyBlock proto era)))
 
+-- | The era chooses the ledger payload through 'EraLocalTxMonitorTx', keeping
+-- the phase-2 validity flag without changing the submission representation.
+newtype instance LocalTxMonitorTx (ShelleyBlock proto era)
+  = ShelleyLocalTxMonitorTx (EraLocalTxMonitorTx era)
+
+deriving instance
+  Eq (EraLocalTxMonitorTx era) =>
+  Eq (LocalTxMonitorTx (ShelleyBlock proto era))
+
+deriving instance
+  Show (EraLocalTxMonitorTx era) =>
+  Show (LocalTxMonitorTx (ShelleyBlock proto era))
+
+instance
+  (Typeable era, Typeable proto) =>
+  ShowProxy (LocalTxMonitorTx (ShelleyBlock proto era))
+
 type instance ApplyTxErr (ShelleyBlock proto era) = SL.ApplyTxError era
 
 -- orphaned instance
@@ -231,6 +250,9 @@ instance
 
   txForgetValidated (ShelleyValidatedTx txid vtx) = ShelleyTx txid (SL.getValidatedMempoolTx vtx)
 
+  validatedTxToLocalTxMonitorTx (ShelleyValidatedTx _txid validated) =
+    ShelleyLocalTxMonitorTx (validatedTxToEraLocalTxMonitorTx validated)
+
   getTransactionKeySets (ShelleyTx _ tx) =
     LedgerTables $
       KeysMK $
@@ -241,11 +263,9 @@ instance
     ($ txt) <$> mkEraMkMempoolApplyTxError (Proxy @era)
 
   txLeiosMemoizedHashAndBytes (ShelleyTx _txid tx) = case getLeiosEraDict (Proxy @era) of
-    -- TODO: Use @SL.originalByteArray@ once ledger PR #6307 is available:
-    -- https://github.com/IntersectMBO/cardano-ledger/pull/6307
     Just LeiosEraDict ->
       let !txHash = SL.extractHash (SL.hashAnnotated (SL.unwrapMempoolTx tx))
-          !bytes = byteArrayFromByteString (SL.originalBytes (SL.unwrapMempoolTx tx))
+          !bytes = SL.originalByteArray (SL.unwrapMempoolTx tx)
        in Just $! (txHash, bytes)
     Nothing -> Nothing
 
@@ -303,6 +323,24 @@ instance ShelleyCompatible proto era => ToCBOR (GenTx (ShelleyBlock proto era)) 
 instance ShelleyCompatible proto era => FromCBOR (GenTx (ShelleyBlock proto era)) where
   fromCBOR =
     fmap mkShelleyTx $
+      unwrapCBORinCBOR $
+        eraDecoder @era $
+          (. Full) . runAnnotator <$> decCBOR
+
+-- | Keep the same CBOR-in-CBOR framing as 'GenTx'. The payload's instances
+-- select the submission format before Dijkstra and the block format after it.
+instance
+  (L.Era era, Typeable proto, EncCBOR (EraLocalTxMonitorTx era)) =>
+  ToCBOR (LocalTxMonitorTx (ShelleyBlock proto era))
+  where
+  toCBOR (ShelleyLocalTxMonitorTx tx) = wrapCBORinCBOR (toEraCBOR @era) tx
+
+instance
+  (L.Era era, Typeable proto, DecCBOR (Annotator (EraLocalTxMonitorTx era))) =>
+  FromCBOR (LocalTxMonitorTx (ShelleyBlock proto era))
+  where
+  fromCBOR =
+    fmap ShelleyLocalTxMonitorTx $
       unwrapCBORinCBOR $
         eraDecoder @era $
           (. Full) . runAnnotator <$> decCBOR
@@ -773,18 +811,19 @@ blockCapacityConwayMeasure st =
 txMeasureRefScripts ::
   forall proto era.
   ( ShelleyCompatible proto era
-  , L.BabbageEraTxBody era
   , TxRefScriptsSizeTooBig era
   , SL.ConwayEraPParams era
   ) =>
+  -- | The size of the reference scripts, as the era's ledger counts them.
+  (SL.UTxO era -> Tx TopTx era -> Int) ->
   TickedLedgerState (ShelleyBlock proto era) ValuesMK ->
   GenTx (ShelleyBlock proto era) ->
   V.Validation (TxErrorSG era) RefScriptSize
-txMeasureRefScripts st (ShelleyTx _txid (SL.unwrapMempoolTx -> tx')) =
+txMeasureRefScripts refScriptsSize st (ShelleyTx _txid (SL.unwrapMempoolTx -> tx')) =
   RefScriptSize <$> refScriptBytes
  where
   ValuesMK utxo = getLedgerTables $ projectLedgerTables st
-  txsz = SL.txNonDistinctRefScriptsSize (SL.UTxO $ coerceMapKeys utxo) tx' :: Int
+  txsz = refScriptsSize (SL.UTxO $ coerceMapKeys utxo) tx'
 
   pparams = getPParams $ tickedShelleyLedgerState st
 
@@ -926,7 +965,7 @@ instance
   type TxMeasurePhase2 (ShelleyBlock p ConwayEra) = RefScriptSize
   txWireSize (ShelleyTx _ tx) = wrapCBORinCBOROverhead (tx ^. wireSizeTxF)
   txMeasurePhase1 _cfg st tx = runValidation $ txMeasureAlonzo st tx
-  txMeasurePhase2 _cfg st tx = runValidation $ txMeasureRefScripts st tx
+  txMeasurePhase2 _cfg st tx = runValidation $ txMeasureRefScripts Conway.txNonDistinctRefScriptsSize st tx
   blockCapacityTxMeasure _cfg = uncurry TxMeasure . blockCapacityConwayMeasure
 
   type TxEbMeasure (ShelleyBlock p ConwayEra) = TxMeasure (ShelleyBlock p ConwayEra)
@@ -944,7 +983,7 @@ instance
   type TxMeasurePhase2 (ShelleyBlock p DijkstraEra) = RefScriptSize
   blockCapacityTxMeasure _cfg = uncurry TxMeasure . blockCapacityConwayMeasure
   txMeasurePhase1 _cfg st tx = runValidation $ txMeasureAlonzo st tx
-  txMeasurePhase2 _cfg st tx = runValidation $ txMeasureRefScripts st tx
+  txMeasurePhase2 _cfg st tx = runValidation $ txMeasureRefScripts Dijkstra.batchNonDistinctRefScriptsSize st tx
   txWireSize (ShelleyTx _ tx) = wrapCBORinCBOROverhead (tx ^. wireSizeTxF)
 
   type TxEbMeasure (ShelleyBlock p DijkstraEra) = DijkstraEbMeasure

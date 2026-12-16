@@ -21,6 +21,7 @@ module Ouroboros.Consensus.Leios.Protocol
   , defaultGetCertifiableLeiosAnnouncement
   , WhyNotCertifiable (..)
   , defaultGetContainsLeiosCert
+  , defaultGetLeiosKeys
   , defaultGetLeiosLedgerView
   , defaultLeiosAnnouncementToCertify
   , defaultValidateLeiosAnnouncement
@@ -28,6 +29,7 @@ module Ouroboros.Consensus.Leios.Protocol
   ) where
 
 import Cardano.Binary (FromCBOR (..), ToCBOR (..))
+import Cardano.Crypto.Leios (LeiosSigningKey)
 import Cardano.Ledger.BaseTypes (Milliseconds32, UnitInterval)
 import Cardano.Ledger.Binary.Plain (decodeRecordNamed)
 import Cardano.Ledger.Keys (KeyHash, KeyRole (BlockIssuer))
@@ -36,6 +38,7 @@ import qualified Codec.CBOR.Decoding as CBOR
 import qualified Codec.CBOR.Encoding as CBOR
 import Control.Monad.Except (Except)
 import qualified Data.Text as T
+import Data.Word (Word32, Word64)
 import GHC.Generics (Generic)
 import NoThunks.Class (NoThunks)
 import Ouroboros.Consensus.Block.Abstract (SlotNo)
@@ -137,6 +140,8 @@ data LeiosLedgerView = MkLeiosLedgerView
   , llvMaxEbBodySize :: !BytesSize
   -- ^ the largest endorser block the ledger admits, not counting its
   -- transactions
+  , llvMaxTxSize :: !BytesSize
+  -- ^ the largest transaction size permitted by the ledger's maxTxSize check
   , llvMaxEbTxsSize :: !BytesSize
   -- ^ the largest total size of the transactions an endorser block references
   }
@@ -156,9 +161,17 @@ data CertRbInfo = MkCertRbInfo
   deriving stock (Eq, Show, Generic)
   deriving anyclass NoThunks
 
+-- Allow one percent above ledger maxTxSize to bound the serialized sizes
+-- in EB references. This is an early lumpiness check: maxTxSize is assumed
+-- to be at least 1 kB, so the margin covers the small CBOR size differences.
+-- The ledger still applies its exact sizeTxF check during validation.
+-- Widen before multiplying, since maxTxSize itself can technically fill a Word32.
 leiosEbByteSizeBounds :: LeiosLedgerView -> LeiosEbByteSizes SizeLimit
 leiosEbByteSizeBounds llv =
-  MkLeiosEbByteSizes (llvMaxEbBodySize llv) (fromIntegral (llvMaxEbTxsSize llv))
+  MkLeiosEbByteSizes
+    (llvMaxEbBodySize llv)
+    ((fromIntegral :: Word32 -> Word64) (llvMaxTxSize llv) * 101 `div` 100)
+    ((fromIntegral :: Word32 -> Word64) (llvMaxEbTxsSize llv))
 
 -- | Whether an announcement's operational certificate issue number (OCIN) is
 -- at least the one our immutable tip records for its issuer.
@@ -166,7 +179,8 @@ leiosEbByteSizeBounds llv =
 -- A stale one is accepted from the peer but neither processed nor relayed; see
 -- 'validateLeiosAnnouncement'.
 data OCINStaleness = FreshOCIN | StaleOCIN
-  deriving stock (Eq, Show)
+  deriving stock (Eq, Show, Generic)
+  deriving anyclass NoThunks
 
 class ConsensusProtocol p => LeiosProtocol p where
   -- | The announcement carried by the header with this view, if any.
@@ -188,6 +202,14 @@ class ConsensusProtocol p => LeiosProtocol p where
   -- To decide whether a new block can certify, use
   -- 'leiosAnnouncementToCertify'.
   getCertifiableLeiosAnnouncement :: proxy p -> ChainDepState p -> Maybe LeiosAnnouncement
+
+  -- | The BLS keys to vote with, of the node's credentials to lead.
+  --
+  -- A list, as in a key rotation the credentials hold the old and the new key:
+  -- an epoch's committee comes from an earlier stake snapshot, so the node
+  -- keeps voting with whichever key that committee holds. A bundle of several
+  -- pools' keys works the same way.
+  getLeiosKeys :: proxy p -> CanBeLeader p -> [LeiosSigningKey]
 
   -- | The protocol-level validation of a relayed announcement's header, done
   -- out of context: against the immutable tip's chain-dependent state ticked to
@@ -256,6 +278,10 @@ defaultLeiosAnnouncementToCertify ::
   Ticked (ChainDepState p) ->
   Either NotCertifiable LeiosAnnouncement
 defaultLeiosAnnouncementToCertify _cfg _slot _st = Left $ NoCertifiableAnnouncement NothingAnnounced
+
+-- | 'getLeiosKeys' for a protocol that has no Leios.
+defaultGetLeiosKeys :: proxy p -> CanBeLeader p -> [LeiosSigningKey]
+defaultGetLeiosKeys _proxy _canBeLeader = []
 
 -- | 'getLeiosLedgerView' for a protocol that has no Leios.
 defaultGetLeiosLedgerView :: proxy p -> LedgerView p -> Maybe LeiosLedgerView

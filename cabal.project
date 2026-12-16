@@ -16,7 +16,7 @@ index-state:
   -- Bump this if you need newer packages from Hackage
   , hackage.haskell.org 2026-11-05T09:32:28Z
   -- Bump this if you need newer packages from CHaP
-  , cardano-haskell-packages 2026-12-01T19:19:30Z
+  , cardano-haskell-packages 2026-12-11T21:41:42Z
 
 constraints:
   -- cardano-rpc (cardano-api master) needs grapesy >= 1.2.1, as in cardano-node master
@@ -27,8 +27,6 @@ constraints:
   , any.proto-lens >= 0.7.1.7
   -- https://github.com/channable/alfred-margaret/pull/76
   , any.alfred-margaret < 2.1.1.0 || > 2.1.1.0
-  -- Force cardano-crypto-class 2.6.x to avoid backtracking into 2.5.x
-  , any.cardano-crypto-class ^>= 2.6
 
 -- acts has a finitary flag; disabling it avoids pulling in finitary entirely,
 -- which sidesteps the GHC type-checker plugin incompatibility with
@@ -47,6 +45,12 @@ package cardano-api
 -- when you are in the dev shell, you can change the path
 packages:
    -- intersectmbo
+  packages/cardano-base/cardano-base
+  packages/cardano-base/cardano-crypto-class
+  packages/cardano-base/cardano-crypto-leios
+
+  packages/cardano-keys/cardano-keys
+
   packages/cardano-config
 
   packages/cardano-node/cardano-node
@@ -100,10 +104,7 @@ packages:
   packages/ouroboros-network/monoidal-synchronisation
 
 -- Needed when cross compiling
-extra-packages: alex, dmq-node
-
-allow-older:
-  , dmq-node:ouroboros-consensus
+extra-packages: alex
 
 test-show-details: direct
 
@@ -150,6 +151,11 @@ allow-newer:
 
 allow-newer:
   , ekg-forward:ouroboros-network
+  , ekg-forward:network-mux
+  , kes-agent:cardano-crypto-class
+  , kes-agent:network-mux
+  , kes-agent:ouroboros-network
+  , cardano-config:cardano-crypto-class
   , cardano-keys:cardano-ledger-core
   , cardano-keys:cardano-ledger-shelley
   , cardano-keys:cardano-protocol
@@ -170,8 +176,11 @@ allow-newer:
   , cardano-config:cardano-ledger-dijkstra
   , cardano-config:cardano-ledger-shelley
 
+-- The big PR's ouroboros-consensus is 5.5.0.0 (main); the release-node-11.3
+-- packages bound it below 5.5.
+allow-newer: *:ouroboros-consensus
+
 allow-older:
-  , cardano-node:ouroboros-consensus
   , cardano-node:cardano-rpc
 
   , cardano-api:ouroboros-consensus

@@ -217,7 +217,6 @@ cardanoConfigToPartialNodeConfiguration cfg =
                         (maybe V2InMemory fromCfgBackend
                                (strictMaybeToMaybe (Cfg.backendSelector ledgerDbCfg)))
                         noDeprecatedOptions))
-      , pncPerasEnabled = Last (Just (runIdentity (Cfg.perasEnabled perasCfg)))
       }
   where
     protoCfg = Cfg.protocolConfiguration cfg
@@ -225,7 +224,6 @@ cardanoConfigToPartialNodeConfiguration cfg =
     mempCfg = Cfg.mempoolConfiguration cfg
     storeCfg = Cfg.storageConfiguration cfg
     lcc = Cfg.localConnectionsConfig cfg
-    perasCfg = Cfg.perasConfiguration cfg
     ledgerDbCfg = runIdentity (Cfg.ledgerDbConfiguration storeCfg)
     consensusModeVal = runIdentity (Cfg.getConsensusConfiguration (Cfg.consensusConfiguration cfg))
 
@@ -464,6 +462,4 @@ adapterGaps =
       <> " — the PBftSignatureThreshold and LastKnownBlockVersion-* keys are deliberately"
       <> " not modelled by cardano-config (they now come from consensus defaults), so"
       <> " Nothing and a fixed 1/0/0 are used here"
-  , "ncPerasEnabled: cardano-config does not model PerasEnabled yet, so the node"
-      <> " default (False) is used here"
   ]

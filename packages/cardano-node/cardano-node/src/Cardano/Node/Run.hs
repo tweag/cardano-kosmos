@@ -26,7 +26,6 @@ module Cardano.Node.Run
 import           Cardano.Api (File (..), FileDirection (..))
 import           Cardano.Api.Error (displayError)
 import qualified Cardano.Api as Api
-import           Cardano.Base.FeatureFlags (CardanoFeatureFlag (..))
 import           System.Random (randomIO)
 
 import qualified Cardano.Crypto.Init as Crypto
@@ -77,7 +76,7 @@ import           Ouroboros.Consensus.Node (SnapshotPolicyArgs (..),
                    NodeDatabasePaths (..), nonImmutableDbPath, RunNodeArgs (..), StdRunNodeArgs (..))
 import           Ouroboros.Consensus.Protocol.Praos.AgentClient (KESAgentClientTrace)
 import           Ouroboros.Consensus.Ledger.SupportsMempool (GenTxId)
-import           Ouroboros.Consensus.Node (RunNodeArgs (..),
+import           Ouroboros.Consensus.Node (PreparationLeadSlots (..), RunNodeArgs (..),
                    SnapshotPolicyArgs (..), StdRunNodeArgs (..))
 import qualified Ouroboros.Consensus.Node as Node (NodeDatabasePaths (..), getChainDB, run)
 import           Ouroboros.Consensus.Node.Genesis
@@ -431,10 +430,9 @@ handleSimpleNode blockType shelleyGenesisHash pInfo mkBlockForging tracers forgi
           , rnGetUseBootstrapPeers = readTVar useBootstrapVar
           , rnTxSubmissionLogicVersion = ncTxSubmissionLogicVersion nc
           , rnTxSubmissionInitDelay = ncTxSubmissionInitDelay nc
-          , rnFeatureFlags =
-              if ncPerasEnabled nc
-                then Set.singleton PerasFlag
-                else Set.empty
+          , rnFeatureFlags = mempty -- TODO(10.7) forward this to CLI options?
+            -- As cardano-config's PreparedForging defaults to, until it is read.
+          , rnPreparedForgingLeadSlots = OneSlotBefore
           }
 #ifdef UNIX
     -- initial `SIGHUP` handler, which rereads the topology file and the RPC config from the main configuration file
@@ -1032,8 +1030,7 @@ mkDiffusionConfiguration
     , Diffusion.dcMuxForkPolicy
     , Diffusion.dcLocalMuxForkPolicy
     , Diffusion.dcEgressPollInterval       = ncEgressPollInterval nc
-      -- Keep no mux counters: nothing traces them yet
-    , Diffusion.dcMuxCountersInterval      = 0
+    , Diffusion.dcMuxCountersInterval      = Configuration.defaultMuxCountersInterval
     }
   where
     dcPeerSelectionTargets = PeerSelectionTargets {

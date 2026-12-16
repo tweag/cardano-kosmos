@@ -15,11 +15,10 @@ module Cardano.Benchmarking.GeneratorTx.NodeToNode
 
 import           Cardano.Benchmarking.LogTypes (EnvConsts (..), SendRecvConnect,
                    SendRecvTxSubmission2)
+import           Cardano.Network.Diffusion.Configuration (defaultNodeTxSubmissionConfig)
 import           Cardano.Network.NodeToClient (chainSyncPeerNull)
 import           Cardano.Network.NodeToNode (NetworkConnectTracers (..))
 import qualified Cardano.Network.NodeToNode as NtN
-import           Cardano.Network.Diffusion.Configuration (defaultNodeTxSubmissionConfig)
-import           Ouroboros.Network.TxSubmission.Inbound.V2 (TxSubmissionLogicVersion (..))
 import           Cardano.Prelude (forever, liftIO, throwIO)
 import           Cardano.TxGenerator.Setup.NixService (defaultKeepaliveTimeout, getKeepaliveTimeout)
 import           Ouroboros.Consensus.Block.Abstract
@@ -53,6 +52,7 @@ import           Ouroboros.Network.Protocol.PeerSharing.Client (PeerSharingClien
 import           Ouroboros.Network.Protocol.TxSubmission2.Client (TxSubmissionClient,
                    txSubmissionClientPeer)
 import           Ouroboros.Network.Snocket (socketSnocket)
+import           Ouroboros.Network.TxSubmission.Inbound.V2 (TxSubmissionLogicVersion (..))
 
 import           Prelude
 
@@ -109,8 +109,6 @@ benchmarkConnectTxSubmit EnvConsts { .. } handshakeTracer submissionTracer codec
 
   n2nVer :: NodeToNodeVersion
   n2nVer = NodeToNodeV_16
-  miniProtocolParameters =
-    NtN.mkDefaultMiniProtocolParameters TxSubmissionLogicV1 defaultNodeTxSubmissionConfig
   blkN2nVer :: BlockNodeToNodeVersion blk
   blkN2nVer = supportedVers Map.! n2nVer
   supportedVers :: Map.Map NodeToNodeVersion (BlockNodeToNodeVersion blk)
@@ -138,7 +136,8 @@ benchmarkConnectTxSubmit EnvConsts { .. } handshakeTracer submissionTracer codec
        }) $
       \n2nData ->
         mkApp $
-        NtN.nodeToNodeProtocols mempty miniProtocolParameters
+        NtN.nodeToNodeProtocols mempty
+          (NtN.mkDefaultMiniProtocolParameters TxSubmissionLogicV1 defaultNodeTxSubmissionConfig)
           NtN.NodeToNodeProtocols
             { NtN.chainSyncProtocol = InitiatorProtocolOnly $ MiniProtocolCb $ \_ctx channel ->
                                         runPeer

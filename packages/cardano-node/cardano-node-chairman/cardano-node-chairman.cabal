@@ -1,7 +1,7 @@
 cabal-version: 3.0
 
 name:                   cardano-node-chairman
-version:                11.2.3
+version:                11.2.4
 synopsis:               The cardano full node
 description:            The cardano full node.
 category:               Cardano,
@@ -68,7 +68,7 @@ test-suite chairman-tests
 
   build-depends:      , cardano-api
                       , cardano-testnet
-                      , cardano-crypto-class ^>=2.6
+                      , cardano-crypto-class ^>=2.7
                       , data-default-class
                       , filepath
                       , hedgehog

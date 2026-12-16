@@ -3,7 +3,7 @@
 
   nixConfig = {
     extra-substituters = ["https://cache.iog.io"];
-    extra-trusted-public-keys = ["hydra.iohk.io:f/Ea+s+dFdN+3Y/G+FDgSq+a5NEWhJGzdjvKNGv0/EQ="];
+    extra-trusted-public-keys = ["cache.iog.io:WRJe6Seo/cztEAe2f1vTQw26eX+7A37tnps9jdUsgJA="];
   };
 
   inputs = {
@@ -84,7 +84,7 @@
   } @ input: let
     inherit (builtins) elem match;
     inherit (nixpkgs) lib;
-    inherit (lib) collect getAttr genAttrs filterAttrs hasPrefix head isDerivation mapAttrs optionalAttrs optional optionals recursiveUpdate;
+    inherit (lib) collect genAttrs filterAttrs hasPrefix head isDerivation mapAttrs optionalAttrs optional optionals recursiveUpdate;
     inherit (utils.lib) eachSystem flattenTree;
     inherit (iohkNix.lib) prefixNamesWith;
     removeRecurse = lib.filterAttrsRecursive (n: _: n != "recurseForDerivations");
@@ -143,7 +143,6 @@
         {
           # Add some executables from other relevant packages
           inherit (bech32.components.exes) bech32;
-          inherit (dmq-node.components.exes) dmq-node;
           inherit (ouroboros-consensus.components.exes) db-analyser db-synthesizer db-truncater snapshot-converter;
           inherit (kes-agent.components.exes) kes-agent kes-agent-control;
           # Add cardano-node, cardano-cli and tx-generator with their git revision stamp.
@@ -360,7 +359,6 @@
           "db-analyser"
           "db-synthesizer"
           "db-truncater"
-          "dmq-node"
           "kes-agent"
           "kes-agent-control"
           "snapshot-converter"
@@ -534,17 +532,27 @@
         // (let
           pkgs = self.legacyPackages.${defaultSystem};
         in {
-          inherit
-            (pkgs.callPackages iohkNix.utils.ciJobsAggregates {
-              ciJobs =
-                mapAttrs (_: getAttr "required") flake.ciJobs
-                // {
-                  # Ensure hydra notify:
-                  gitrev = pkgs.writeText "gitrev" pkgs.gitrev;
-                };
-            })
-            required
-            ;
+          # Ensure hydra notify: changes with every commit, and so does
+          # `required` through it.
+          gitrev = pkgs.writeText "gitrev" pkgs.gitrev;
+
+          # Hydra's evaluator (nix-eval-jobs) runs its workers with the
+          # garbage collector disabled, so a job costs every byte its
+          # evaluation allocates. Given the per-system `required` jobs as
+          # derivations, this one job had to evaluate every job of every
+          # system in a single worker: about 70 GB. Named by job instead
+          # (as nixos/release-combined.nix does for `tested`), they are
+          # resolved from the jobs the evaluator has already evaluated
+          # on their own. Built outside Hydra, this derivation therefore
+          # does not depend on its constituents: build
+          # `hydraJobs.<system>.required` for that.
+          required = pkgs.releaseTools.aggregate {
+            name = "required";
+            meta.description = "All jobs required to pass CI";
+            constituents =
+              map (system: "${system}.required") supportedSystems
+              ++ ["gitrev"];
+          };
         });
 
       # Allows precise paths (avoid fallbacks) with nix build/eval:
@@ -576,7 +584,6 @@
           db-analyser
           db-synthesizer
           db-truncater
-          dmq-node
           locli
           snapshot-converter
           tx-generator

@@ -4,6 +4,7 @@
 {-# LANGUAGE FlexibleInstances #-}
 {-# LANGUAGE GADTs #-}
 {-# LANGUAGE LambdaCase #-}
+{-# LANGUAGE PackageImports #-}
 {-# LANGUAGE QuantifiedConstraints #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TypeApplications #-}
@@ -36,7 +37,6 @@ import           Cardano.Node.Tracing.Tracers.NodeVersion (getNodeVersion)
 import           Cardano.Node.Tracing.Tracers.Rpc ()
 import           Cardano.Node.Tracing.Tracers.Shutdown ()
 import           Cardano.Node.Tracing.Tracers.Startup ()
-import           Control.Tracer (nullTracer)
 import           Ouroboros.Consensus.Ledger.Inspect (LedgerEvent)
 import           Ouroboros.Consensus.MiniProtocol.ChainSync.Client (TraceChainSyncClientEvent)
 import qualified Ouroboros.Consensus.Network.NodeToClient as NodeToClient
@@ -56,13 +56,12 @@ import qualified Ouroboros.Network.Diffusion as Diffusion
 
 import           Codec.CBOR.Read (DeserialiseFailure)
 import           Control.Monad (unless)
+import           "contra-tracer" Control.Tracer (nullTracer)
 import           Data.Aeson (ToJSON (..))
 import           Data.Proxy (Proxy (..))
 import           Network.Mux.Trace (TraceLabelPeer (..))
 import qualified Network.Mux.Trace as Mux
 import           Network.Mux.Tracing ()
-
-import Ouroboros.Consensus.Block.SupportsPeras (PerasError)
 
 -- | Construct tracers for all system components.
 --
@@ -384,9 +383,6 @@ mkConsensusTracers configReflection trBase trForward mbTrEKG _trDataPoint trConf
                 ["Peras", "Vote", "Forging"]
     configureTracers configReflection trConfig [perasVoteForgingTr]
 
-    !testnetTrac <- mkCardanoTracer trBase trForward mbTrEKG ["Testnet"]
-    configureTracers configReflection trConfig [testnetTrac]
-
     pure $ Consensus.Tracers
       { Consensus.chainSyncClientTracer = mkTracer $
           traceWith chainSyncClientTr
@@ -451,12 +447,12 @@ mkConsensusTracers configReflection trBase trForward mbTrEKG _trDataPoint trConf
           traceWith perasCertInclusionTr
       , Consensus.perasVoteForgingTracer = mkTracer $
           traceWith perasVoteForgingTr
+      -- Leios is not traced yet.
+      , Consensus.leiosFetchClientTracer = nullTracer
       , Consensus.leiosFetchServerTracer = nullTracer
       , Consensus.leiosDbTracer = nullTracer
-      , Consensus.testnetTracer = mkTracer $ traceWith testnetTrac
-      , Consensus.leiosNotifyClientTracer = nullTracer
       , Consensus.leiosVoteStateTracer = nullTracer
-      , Consensus.leiosFetchClientTracer = nullTracer
+      , Consensus.leiosVotingTracer = nullTracer
       }
 
 mkNodeToClientTracers :: forall blk.
@@ -605,6 +601,11 @@ mkDiffusionTracers configReflection trBase trForward mbTrEKG _trDataPoint trConf
                 ["Net", "Mux", "Remote"]
     configureTracers configReflection trConfig [dtMuxTr]
 
+    !dtMuxCountersTr <- mkCardanoTracer
+                trBase trForward mbTrEKG
+                ["Net", "Mux", "Counters"]
+    configureTracers configReflection trConfig [dtMuxCountersTr]
+
     !dtChannelTracer <- mkCardanoTracer
                 trBase trForward mbTrEKG
                 ["Net", "Mux", "Remote", "Channel"]
@@ -728,6 +729,8 @@ mkDiffusionTracers configReflection trBase trForward mbTrEKG _trDataPoint trConf
     pure $ Diffusion.Tracers
        { Diffusion.dtMuxTracer = mkTracer $
            traceWith dtMuxTr
+       , Diffusion.dtMuxCountersTracer = mkTracer $
+           traceWith dtMuxCountersTr
        , Diffusion.dtChannelTracer = mkTracer $
            traceWith dtChannelTracer
        , Diffusion.dtBearerTracer = mkTracer $
@@ -736,7 +739,6 @@ mkDiffusionTracers configReflection trBase trForward mbTrEKG _trDataPoint trConf
            traceWith dtHandshakeTracer
        , Diffusion.dtLocalMuxTracer = mkTracer $
            traceWith dtLocalMuxTr
-       , Diffusion.dtMuxCountersTracer = nullTracer
        , Diffusion.dtLocalChannelTracer = mkTracer $
            traceWith dtLocalChannelTracer
        , Diffusion.dtLocalBearerTracer = mkTracer $

@@ -60,6 +60,10 @@ A key that sits next to `Configuration` rather than inside it moves inside. If
 the same key sits in both places, the one inside `Configuration` wins, and
 `migrate` raises an `EnvelopeKeyCollision` warning.
 
+A key that sits on its own, rather than in the section it belongs to, moves into
+that section. If the section already holds the same key, the one inside the
+section wins, and `migrate` raises a `SectionKeyCollision` warning.
+
 ## Renamed keys
 
 `migrate` rewrites these names. The parser rejects the old ones.

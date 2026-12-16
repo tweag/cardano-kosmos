@@ -1,6 +1,19 @@
 # Revision history for cardano-config
 
-## Unreleased
+## 3.0.0.0 -- unreleased
+
+The configuration format moves to version 3, so the package version is
+`3.0.0.0`. A `cardano-config-3.x.x.x` reads every format version up to and
+including 3, and writes 3. The schema is published under the new `v3` tag, which
+is cut with this release.
+
+Version 3 changes no key's name or place, so migrating a version 2 document
+only stamps the new `Version` and `$schema`. You do not have to migrate on
+disk: the parser migrates a version 2 document in memory before it reads it,
+and reports `OutdatedFormatVersion`.
+
+A new format version is needed because the changes below change what the
+schema validates, and the `v2` schema cannot change under its tag.
 
 ### Genesis hash mismatches in words
 
@@ -20,6 +33,44 @@ decoder's message on one line, for a file that does not decode. The file is in
 `errFile`, as before, so the message does not repeat it. This covers the Byron
 genesis too. `refreshGenesisHashes` reports a file it cannot read in the same
 words.
+
+### A flat key no longer overrides its section
+
+`migrate` used to merge a flat key into the section it belongs to, so a flat
+`ConsensusMode` beside `Consensus.ConsensusMode`, either at the top level or
+directly inside `Configuration`, overrode the section's value without a word.
+A configuration edited by hand while moving to the envelope could fall back from
+Genesis to Praos this way. The value inside the section now wins, the flat one
+is dropped, and the new `SectionKeyCollision` warning names the section and the
+key. `ConfigWarning` gains that constructor, so code that matches on every
+constructor has to handle it.
+
+### Leios
+
+A new `Leios` section holds the Leios options. It has no defaults: an option it
+leaves out takes the consensus default. It is held in the new
+`leiosConfiguration` field, of type `LeiosConfiguration`, of both
+`NodeConfigurationFromFile` and `NodeConfiguration`.
+
+It takes `AnnouncementAgeLimits`, an object of two limits, in seconds: `Send`,
+the age past which the node neither relays an announcement nor offers at its
+point, and `Receive`, the age past which it disconnects an upstream peer that
+relays one. Both are required once the object is stated. `Send` cannot be
+negative and `Receive` must exceed it. Left out, the consensus defaults apply
+(300 and 600 seconds); a network whose immutable tip is only minutes old, such
+as a test network, needs smaller ones.
+
+### Consensus
+
+The `Consensus` section now takes `PreparedForging`, whether the node starts
+preparing a block one slot before a slot it leads. It defaults to `true`. It is
+held in the new `preparedForging` field of `ConsensusConfiguration`.
+
+`migrate` nests a top-level `PreparedForging` under `Consensus`.
+
+`ConsensusConfiguration` is now a record of two fields rather than a newtype,
+so code that builds it with the positional constructor has to change.
+`getConsensusConfiguration` still reads the consensus mode.
 
 ## 2.2.3.0 -- 26-10-2026
 

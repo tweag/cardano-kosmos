@@ -1,8 +1,9 @@
 {
-    "Version": 2,
+    "Version": 3,
     "Configuration": {
         "Consensus": {
-            "ConsensusMode": "PraosMode"
+            "ConsensusMode": "PraosMode",
+            "PreparedForging": true
         },
         "HermodTracing": {
             "Options": {
@@ -15,6 +16,7 @@
                 }
             }
         },
+        "Leios": {},
         "LocalConnections": {
             "EnableGrpc": false
         },

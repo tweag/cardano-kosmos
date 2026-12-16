@@ -41,3 +41,12 @@ if impl(ghc >=9.14)
     , dictionary-sharing:containers
     , dependent-map:containers
     , safe-wild-cards:template-haskell
+
+source-repository-package
+  type: git
+  location: https://github.com/IntersectMBO/cardano-base
+  tag: 8fc9b8199ce6f7c480a33bad973f8bde1d34ab28
+  --sha256: sha256-Xmsk+N+HmDaKVXPvlLwwXpj5NUa5gkSCs/3Qb9D+YjI=
+  subdir:
+    cardano-crypto-class
+    cardano-crypto-leios

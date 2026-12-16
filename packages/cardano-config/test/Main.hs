@@ -68,6 +68,7 @@ import qualified Data.Aeson.KeyMap as KM
 import Data.Functor.Identity (runIdentity)
 import Data.IP (IP)
 import Data.List (isInfixOf, sort)
+import Data.Maybe (fromMaybe, isJust)
 import qualified Data.Text as T
 import Data.Word (Word64)
 import System.FS.API (fsPathToList)
@@ -106,6 +107,7 @@ cases =
   , backendRoundTripCase
   , migrateSiblingCase
   , migrateEnvelopeCollisionCase
+  , migrateSectionCollisionCase
   , migrateEnvelopedRenameCase
   , migrateRenameCollisionCase
   , sectionNotInlineCase
@@ -130,6 +132,8 @@ cases =
   , defaultConfigParityCase
   , experimentalHardForksDefaultCase
   , perasEnabledCase
+  , preparedForgingCase
+  , leiosAnnouncementAgeLimitsCase
   , mempoolAllUnsetCase
   , mempoolAllSetCase
   , mempoolMixedCase
@@ -314,9 +318,10 @@ migrateCase =
 
 -- | 'migrate' brings every document it accepts to the current format version,
 -- which is why there is one parse path rather than one per version. A legacy
--- document and a version-1 document both come out at 'currentFormatVersion',
--- with the @$schema@ that goes with it. Reading a version-1 document still
--- works and reports 'OutdatedFormatVersion'. A version past the newest is
+-- document, a version-1 document and a version-2 document all come out at
+-- 'currentFormatVersion', with the @$schema@ that goes with it. Reading a
+-- version-1 or a version-2 document still works and reports
+-- 'OutdatedFormatVersion'. A version past the newest is
 -- rejected, naming it, and so is one below the oldest: 1 is the lowest version
 -- there has ever been, so 0 names no format, and without the check it would be
 -- read as a legacy document and quietly migrated.
@@ -327,18 +332,27 @@ formatVersionCompatibilityCase =
     older <- decodeData "test/examples/version1.json" :: IO (Either String Value)
     legacy <- decodeData "test/examples/legacy-fullconfig.json" :: IO (Either String Value)
     (parsed, warnings) <- parseConfigurationFiles olderPath
+    v2Path <- getDataFileName "test/examples/version2.json"
+    v2 <- decodeData "test/examples/version2.json" :: IO (Either String Value)
+    (parsedV2, warningsV2) <- parseConfigurationFiles v2Path
     unsupportedPath <- getDataFileName "test/examples/version-unsupported.json"
     unsupported <- try (parseConfigurationFiles unsupportedPath)
     nonPositivePath <- getDataFileName "test/examples/version-nonpositive.json"
     nonPositive <- try (parseConfigurationFiles nonPositivePath)
-    expectOk $ case (older, legacy) of
-      (Left err, _) -> Just ("could not read the version-1 fixture: " <> err)
-      (_, Left err) -> Just ("could not read the legacy fixture: " <> err)
-      (Right olderValue, Right legacyValue)
+    expectOk $ case (older, v2, legacy) of
+      (Left err, _, _) -> Just ("could not read the version-1 fixture: " <> err)
+      (_, Left err, _) -> Just ("could not read the version-2 fixture: " <> err)
+      (_, _, Left err) -> Just ("could not read the legacy fixture: " <> err)
+      (Right olderValue, Right v2Value, Right legacyValue)
         | not (upgraded olderValue) -> Just "a version-1 document was not upgraded"
+        | not (upgraded v2Value) -> Just "a version-2 document was not upgraded"
         | not (upgraded legacyValue) -> Just "a legacy document was not upgraded"
         | OutdatedFormatVersion 1 currentFormatVersion `notElem` warnings ->
             Just ("reading a version-1 document did not report it: " <> show warnings)
+        | OutdatedFormatVersion 2 currentFormatVersion `notElem` warningsV2 ->
+            Just ("reading a version-2 document did not report it: " <> show warningsV2)
+        | Left err <- resolveConfiguration (C.defaultCliArgs v2Path) parsedV2 ->
+            Just ("the version-2 document did not resolve: " <> show err)
         | otherwise -> case resolveConfiguration (C.defaultCliArgs olderPath) parsed of
             Left err -> Just ("the version-1 document did not resolve: " <> show err)
             Right _ -> case (unsupported, nonPositive) of
@@ -357,7 +371,7 @@ formatVersionCompatibilityCase =
         && KM.lookup (K.fromString "$schema") o == Just (String (schemaId "config.schema.json"))
     _ -> False
 
--- | A version-1 envelope written with the version-1 spellings reaches version 2
+-- | A version-1 envelope written with the version-1 spellings reaches the current version
 -- with the renames applied: the snapshot options @SnapshotInterval@\/@SlotOffset@
 -- become @Interval@\/@Offset@, the sections lose their @Config@ suffix, a
 -- @"NoOverride"@ mempool capacity override is
@@ -387,7 +401,7 @@ version1RenamesCase =
                 other -> Just ("unexpected resolved snapshot options: " <> show other)
  where
   -- The same document with a numeric override: after 'migrate' it sits at
-  -- version 2 under the current names only.
+  -- the current version under the current names only.
   migratedProblem v1 = case fst (migrated (withNumericOverride v1)) of
     m@(Object top)
       | KM.lookup (K.fromString "Version") top /= Just (Number (fromIntegral currentFormatVersion)) ->
@@ -900,6 +914,39 @@ migrateEnvelopeCollisionCase =
       [ ("Configuration", obj [("Mempool", obj [("MempoolCapacityOverride", Number 100)])])
       , ("Mempool", obj [("MempoolCapacityOverride", Number 999)])
       ]
+
+-- | A flat key, whether a top-level sibling of @Configuration@ or directly
+-- inside it, does not override the same key inside its section: the value in
+-- the section is kept, the flat one is dropped, and 'SectionKeyCollision' names
+-- the two (IntersectMBO/cardano-config#42). Without a collision the flat key
+-- still nests under its section.
+migrateSectionCollisionCase :: TestTree
+migrateSectionCollisionCase =
+  testCase "migrate keeps a section's value over a flat key beside it (with a warning)" $
+    expectOk $
+      case (outcome topLevel, outcome insideConfiguration, outcome alone) of
+        ((Just "GenesisMode", True), (Just "GenesisMode", True), (Just "PraosMode", False)) -> Nothing
+        results -> Just ("(ConsensusMode, warned) for top-level, inside Configuration, alone: " <> show results)
+ where
+  genesis = obj [("Consensus", obj [("ConsensusMode", str "GenesisMode")])]
+  topLevel = obj [("Configuration", genesis), ("ConsensusMode", str "PraosMode")]
+  insideConfiguration =
+    obj
+      [
+        ( "Configuration"
+        , obj [("Consensus", obj [("ConsensusMode", str "GenesisMode")]), ("ConsensusMode", str "PraosMode")]
+        )
+      ]
+  alone = obj [("Configuration", obj [("ConsensusMode", str "PraosMode")])]
+  outcome doc =
+    let (migratedDoc, warnings) = migrated doc
+        mode = case atPath ["Configuration", "Consensus", "ConsensusMode"] migratedDoc of
+          Just (String m) -> Just (T.unpack m)
+          _ -> Nothing
+        leftFlat = isJust (atPath ["Configuration", "ConsensusMode"] migratedDoc)
+     in ( if leftFlat then Nothing else mode
+        , SectionKeyCollision (T.pack "Consensus") (T.pack "ConsensusMode") `elem` warnings
+        )
 
 -- | 'migrate' rewrites a pre-rename field name even when the document is
 -- /already/ enveloped (the parser used to skip migration for enveloped
@@ -1453,6 +1500,62 @@ perasEnabledCase =
             , [ks | UnrecognisedKeys ks <- warnings]
             )
 
+-- | @PreparedForging@ defaults to true, takes the value the configuration
+-- states, and rejects a lead in slots. A legacy top-level @PreparedForging@
+-- nests under @Consensus@.
+preparedForgingCase :: TestTree
+preparedForgingCase =
+  testCase "PreparedForging defaults to true, and a number of slots is rejected" $ do
+    absent <- resolvePatched (obj [])
+    stated <- resolvePatched (inSection "Consensus" [("PreparedForging", Bool False)])
+    slots <- resolvePatched (inSection "Consensus" [("PreparedForging", Number 1)])
+    let prepared = fmap (runIdentity . C.preparedForging . C.consensusConfiguration)
+        legacy =
+          atPath ["Configuration", "Consensus", "PreparedForging"] $
+            fst (migrated (obj [("PreparedForging", Bool False)]))
+    expectOk $ case (prepared absent, prepared stated, slots) of
+      (Right True, Right False, Left (C.SectionDecodeError "Consensus" _))
+        | legacy /= Just (Bool False) ->
+            Just ("migrate did not nest PreparedForging under Consensus: " <> show legacy)
+        | otherwise -> Nothing
+      (a, st, n) ->
+        Just
+          ( "absent: "
+              <> show a
+              <> "; false: "
+              <> show st
+              <> "; 1: "
+              <> either show (const "resolved") n
+          )
+
+-- | @Leios.AnnouncementAgeLimits@ is unset when left out, for the
+-- consensus defaults, and takes the two limits the configuration states. A
+-- receive limit that does not exceed the send limit is rejected, and so are a
+-- negative send limit and an object that states only one limit.
+leiosAnnouncementAgeLimitsCase :: TestTree
+leiosAnnouncementAgeLimitsCase =
+  testCase "AnnouncementAgeLimits takes both limits, with Receive above Send" $ do
+    absent <- resolvePatched (obj [])
+    stated <- resolvePatched (limits [("Send", Number 60), ("Receive", Number 120)])
+    equal <- resolvePatched (limits [("Send", Number 120), ("Receive", Number 120)])
+    negative <- resolvePatched (limits [("Send", Number (-1)), ("Receive", Number 120)])
+    sendOnly <- resolvePatched (limits [("Send", Number 60)])
+    let pair = fmap (fmap both . C.leiosAnnouncementAgeLimits . C.leiosConfiguration)
+        both l = (C.announcementAgeSend l, C.announcementAgeReceive l)
+        rejected = \case
+          Left (C.SectionDecodeError "Leios" _) -> True
+          _ -> False
+    expectOk $ case (pair absent, pair stated) of
+      (Right SNothing, Right (SJust (60, 120)))
+        | not (rejected equal) -> Just ("Receive equal to Send: " <> outcome equal)
+        | not (rejected negative) -> Just ("a negative Send: " <> outcome negative)
+        | not (rejected sendOnly) -> Just ("Send alone: " <> outcome sendOnly)
+        | otherwise -> Nothing
+      (a, st) -> Just ("absent: " <> show a <> "; 60 and 120: " <> show st)
+ where
+  limits fields = inSection "Leios" [("AnnouncementAgeLimits", obj fields)]
+  outcome = either show (const "resolved")
+
 -- | All three mempool timeouts unset resolves to the coupled default (1, 1.5, 5).
 mempoolAllUnsetCase :: TestTree
 mempoolAllUnsetCase =
@@ -1855,6 +1958,28 @@ chainKey = ("GrpcTlsChainCertificateFiles", Array (pure (str "tls/intermediate.p
 -- | A JSON string (the test module does not enable @OverloadedStrings@).
 str :: String -> Value
 str = String . T.pack
+
+-- | Resolve @test/examples/all-sections.json@, with @patch@ deep-merged over
+-- the configuration it states, as a relay. The patch goes in where the file's
+-- own values are, so a value a section's codec rejects surfaces as a
+-- 'C.SectionDecodeError'.
+resolvePatched :: Value -> IO (Either C.ConfigResolutionError C.NodeConfiguration)
+resolvePatched patch = do
+  path <- getDataFileName "test/examples/all-sections.json"
+  (cfg, _) <- parseConfigurationFiles path
+  let cli = fromMaybe (error "could not build CLI arguments") (cliArgs [])
+      patched = cfg{userConfiguration = mergeValues (userConfiguration cfg) patch}
+  pure (fst <$> resolveConfiguration cli patched)
+
+-- | A configuration body holding one section with the given keys.
+inSection :: String -> [(String, Value)] -> Value
+inSection name fields = obj [(name, obj fields)]
+
+-- | The value at a path of object keys, if every step finds one.
+atPath :: [String] -> Value -> Maybe Value
+atPath [] v = Just v
+atPath (k : ks) (Object o) = KM.lookup (K.fromString k) o >>= atPath ks
+atPath _ _ = Nothing
 
 -- | The snapshot fields, in a fixed order, for comparison.
 snapshotFields :: SnapshotOptions -> [Maybe Word64]

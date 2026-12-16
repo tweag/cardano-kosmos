@@ -5,6 +5,6 @@
 ;
 [subrepo]
 	remote = git@github.com:IntersectMBO/cardano-config.git
-	branch = e50871837e949b37084e930c9bf48213765263ad
-	commit = e50871837e949b37084e930c9bf48213765263ad
-	tree = d732c6ae5ea1347042f8b1117427caf8843ca980
+	branch = 42f1216a444776fbce623cad2caa37dafecae29b
+	commit = 42f1216a444776fbce623cad2caa37dafecae29b
+	tree = 762dce9b7a9dc3846973d369677505ebf2d22d15

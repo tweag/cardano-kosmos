@@ -58,6 +58,10 @@
 --     @ByronGenesisFile@) is merged into the body and regrouped, not dropped; if it
 --     collides with a key already inside @Configuration@ the enveloped value wins
 --     and an 'EnvelopeKeyCollision' warning is raised;
+--   * a flat key, top-level or inside @Configuration@, whose section already
+--     states that key (e.g. a flat @ConsensusMode@ beside
+--     @Consensus.ConsensusMode@) is dropped: the value inside the section wins,
+--     and a 'SectionKeyCollision' warning is raised;
 --   * where both the old and the current name of a renamed field are present the
 --     current name wins, with a 'RenamedKeyCollision' warning;
 --   * a document already in the envelope is reshaped idempotently.
@@ -385,7 +389,7 @@ reshape (Object top)
               KM.insert "Version" version $
                 withMinNodeVersion $
                   KM.singleton "Configuration" (Object configuration)
-        , collisionWarnings
+        , collisionWarnings <> shadowedWarnings
         )
  where
   declared = KM.lookup "Version" top
@@ -461,20 +465,41 @@ reshape (Object top)
   -- A mixed input (a section object plus some of its flat keys, or HermodTracing
   -- alongside flat tracing keys) is deep-merged. Every section present holds an
   -- object (checked above), so nesting never has to merge into a non-object.
+  --
+  -- A flat key whose section already states that key is dropped rather than
+  -- merged, and the value inside the section is kept: the section is where the
+  -- key lives now, and the flat copy is left over from before the envelope.
+  -- Merging would let whichever of the two the fold reaches last win.
   configuration = KM.foldrWithKey place KM.empty renamedBody
   place k v
-    | key `elem` tracingObsoleteKeys = id
-    | key `elem` tracingLegacyKeys = nestUnderAs "HermodTracing" k
-    | key == "ApplicationName" = nestUnderAs "HermodTracing" (K.fromText "TraceOptionNodeName")
-    | Just section <- lookup key propertyToSection = nestUnderAs section k
-    | otherwise = keepFlat
+    | K.toText k `elem` tracingObsoleteKeys = id
+    | Just nesting <- nestingOf k =
+        if statedInSection nesting then id else nestUnderAs nesting
+    | otherwise = KM.insertWith mergeValues k v
+   where
+    nestUnderAs (section, targetKey) =
+      KM.insertWith mergeValues (K.fromText section) (Object (KM.singleton targetKey v))
+  -- The section a flat body key nests under, and the key it takes there: the
+  -- original key, except a top-level @ApplicationName@ is nested as
+  -- @TraceOptionNodeName@. 'Nothing' for a key that stays where it is.
+  nestingOf k
+    | key `elem` tracingLegacyKeys = Just ("HermodTracing", k)
+    | key == "ApplicationName" = Just ("HermodTracing", K.fromText "TraceOptionNodeName")
+    | Just section <- lookup key propertyToSection = Just (section, k)
+    | otherwise = Nothing
    where
     key = K.toText k
-    keepFlat = KM.insertWith mergeValues k v
-    -- Nest @v@ under @section@ using @targetKey@ (the original key, except a
-    -- top-level @ApplicationName@ is nested as @TraceOptionNodeName@).
-    nestUnderAs section targetKey =
-      KM.insertWith mergeValues (K.fromText section) (Object (KM.singleton targetKey v))
+  -- Whether the body's own section object already states the key.
+  statedInSection (section, targetKey) = case KM.lookup (K.fromText section) renamedBody of
+    Just (Object s) -> targetKey `KM.member` s
+    _ -> False
+  shadowedWarnings =
+    [ SectionKeyCollision section (K.toText targetKey)
+    | k <- KM.keys renamedBody
+    , K.toText k `notElem` tracingObsoleteKeys
+    , Just nesting@(section, targetKey) <- [nestingOf k]
+    , statedInSection nesting
+    ]
 reshape v = Right (v, [])
 
 -- | Whether a value is a JSON object.

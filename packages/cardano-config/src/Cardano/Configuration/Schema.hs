@@ -42,6 +42,7 @@ module Cardano.Configuration.Schema
 import Autodocodec.Schema (jsonSchemaViaCodec)
 import Cardano.Configuration.Common (defaultGrpcListenAddress, filePathFormatMarker)
 import Cardano.Configuration.File.Consensus (ConsensusConfiguration)
+import Cardano.Configuration.File.Leios (LeiosConfiguration)
 import Cardano.Configuration.File.Mempool (MempoolConfiguration)
 import Cardano.Configuration.File.Network (LocalConnectionsConfig, NetworkConfiguration)
 import Cardano.Configuration.File.Peras (PerasConfiguration)
@@ -66,7 +67,7 @@ import Paths_cardano_config (version)
 -- no @$schema@). Used internally for merging; 'publish' makes them public.
 rawStorageSchema, rawConsensusSchema, rawProtocolSchema, rawNetworkSchema :: Value
 rawLocalConnectionsSchema, rawMempoolSchema, rawTestingSchema, rawTracingSchema :: Value
-rawPerasSchema :: Value
+rawPerasSchema, rawLeiosSchema :: Value
 rawStorageSchema = toJSON (jsonSchemaViaCodec @(StorageConfiguration StrictMaybe))
 rawConsensusSchema = toJSON (jsonSchemaViaCodec @(ConsensusConfiguration StrictMaybe))
 rawProtocolSchema = toJSON (jsonSchemaViaCodec @(ProtocolConfiguration StrictMaybe))
@@ -76,6 +77,7 @@ rawMempoolSchema = toJSON (jsonSchemaViaCodec @(MempoolConfiguration StrictMaybe
 rawTestingSchema = toJSON (jsonSchemaViaCodec @(TestingConfiguration StrictMaybe))
 rawTracingSchema = toJSON (jsonSchemaViaCodec @TracingConfiguration)
 rawPerasSchema = toJSON (jsonSchemaViaCodec @(PerasConfiguration StrictMaybe))
+rawLeiosSchema = toJSON (jsonSchemaViaCodec @LeiosConfiguration)
 
 -- The components that are sections of their own. Tracing is deliberately
 -- absent: it is not a section, only the single top-level @HermodTracing@ key
@@ -92,6 +94,7 @@ rawComponentSchemas =
       , ("Mempool", rawMempoolSchema)
       , ("Testing", rawTestingSchema)
       , ("Peras", rawPerasSchema)
+      , ("Leios", rawLeiosSchema)
       ]
   ]
 
@@ -374,7 +377,7 @@ draftURI = "http://json-schema.org/draft-07/schema#"
 -- document to @X@ before parsing it. Each new version therefore costs one
 -- migration step, not one parse path.
 currentFormatVersion :: Int
-currentFormatVersion = 2
+currentFormatVersion = 3
 
 -- | The newest format version implied by the package version: its first
 -- component, with the pre-1.0 series (@0.x.x.x@) counting as heading for version
@@ -411,8 +414,9 @@ packageFormatVersion = case versionBranch version of
 -- documents the canonical form alone.
 --
 -- The tag must exist for the URL to resolve. @v1@ was cut alongside
--- @cardano-config-1.1.0.0@. @v2@ is cut alongside @cardano-config-2.0.0.0@, so
--- the URLs the schemas carry today resolve only once that tag exists.
+-- @cardano-config-1.1.0.0@ and @v2@ alongside @cardano-config-2.0.0.0@. @v3@ is
+-- cut alongside @cardano-config-3.0.0.0@, so the URLs the schemas carry today
+-- resolve only once that tag exists.
 schemaTag :: Text
 schemaTag = "v" <> T.pack (show currentFormatVersion)
 

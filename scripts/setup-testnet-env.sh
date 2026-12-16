@@ -134,19 +134,19 @@ jq --argjson peras "$peras_genesis" \
 echo "Changing configuration params"
 
 if [ $start_directly_in_dijkstra ]; then
-  jq ".TestDijkstraHardForkAtEpoch = 0 |
-      .ExperimentalHardForksEnabled = true" $configurationFile | sponge $configurationFile
+  jq ".Configuration.Testing.TestDijkstraHardForkAtEpoch = 0 |
+      .Configuration.Testing.ExperimentalHardForksEnabled = true" $configurationFile | sponge $configurationFile
 fi
 
 dijkstraGenesisHash=$($CARDANO_CLI hash genesis-file --genesis "$DEVENV_PATH/dijkstra-genesis.json")
 shelleyGenesisHash=$($CARDANO_CLI hash genesis-file --genesis "$DEVENV_PATH/shelley-genesis.json")
 
 jq --argjson trace_options "$trace_options" \
-  '.TraceOptions = $trace_options |
+  '.Configuration.HermodTracing.TraceOptions = $trace_options |
   .Configuration.Testing.DijkstraGenesisHash = "'$dijkstraGenesisHash'" |
   .Configuration.Protocol.ShelleyGenesisHash = "'$shelleyGenesisHash'" |
   .Configuration.Peras.PerasEnabled = true |
-  .TraceOptionForwarder = { queueSize: 512 }' $configurationFile | sponge $configurationFile
+  .Configuration.HermodTracing.TraceOptionForwarder = { queueSize: 512 }' $configurationFile | sponge $configurationFile
 
 num_of_nodes=$(find "$DEVENV_PATH/node-data/" -mindepth 1 -type d | wc -l)
 

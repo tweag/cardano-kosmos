@@ -1,0 +1,40 @@
+let { Scenario, count_dreps, mk_complete_links, .. } = import "../schemas/scenario.ncl"
+in {
+  name = "leader",
+  description = "4 SPOs, 2 relays, pool1 holds 85% of the stake, no faults",
+  topology = {
+    magic = 42,
+    nodes = [
+      { name = "pool1",
+        role = 'spo,
+        stake = 85/100,
+      },
+      { name = "pool2",
+        role = 'spo,
+        stake = 5/100,
+      },
+      { name = "pool3",
+        role = 'spo,
+        stake = 5/100,
+      },
+      { name = "pool4",
+        role = 'spo,
+        stake = 5/100,
+      },
+      { name = "relay1",
+        role = 'relay,
+      },
+      { name = "relay2",
+        role = 'relay,
+      },
+    ],
+    links = mk_complete_links nodes,
+  },
+  genesis = {
+    max_lovelace_supply = 100000020000000,
+    num_dreps = count_dreps topology.nodes,
+    peras_params = {
+      target_committee_size = 4,
+    },
+  },
+} | Scenario

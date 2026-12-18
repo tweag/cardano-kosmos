@@ -56,7 +56,7 @@ in
     chairman = mk_chairman input scenario & depends_on_first_node,
     victoria-logs = mk_victoria_logs input & depends_on_first_node,
     vlagent = mk_vlagent input scenario topology,
-    oracle = oracle_process & depends_on_first_node,
+    oracle = oracle_process input & depends_on_first_node,
   } & (if std.record.has_field "port" input.prometheus then {
     victoria-metrics = mk_victoria_metrics input scenario topology & depends_on_first_node,
     grafana = mk_grafana input,

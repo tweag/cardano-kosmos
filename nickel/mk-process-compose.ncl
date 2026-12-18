@@ -12,6 +12,7 @@ let
   mk_canary = import "./process/canary.ncl",
   mk_envoy = import "./process/envoy.ncl",
   oracle_process = import "./process/oracle.ncl",
+  mk_testing_sidecar = import "./process/testing-sidecar.ncl",
 in
 let
   mk_proxy = fun input depends_on_first_node => match {
@@ -62,6 +63,9 @@ in
     grafana = mk_grafana input,
     sidecar = mk_sidecar input scenario & depends_on_first_node,
     canary = mk_canary input scenario,
+  } else {})
+  & (if std.record.has_field "testing" input then {
+    testing-sidecar = mk_testing_sidecar input & depends_on_first_node,
   } else {})
   & ( mk_proxy input depends_on_first_node )
   & mk_cardano_nodes input topology scenario.env pools pools_map_path,

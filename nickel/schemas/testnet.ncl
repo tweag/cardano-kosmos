@@ -79,6 +79,12 @@ let export = {
       poll | Number | default = 0.2,
     },
     trace_options | { _ | TraceOption },
+    testing | {
+      # The script exported to JSON.
+      script | String,
+      # Stop the testnet when the script ends.
+      exit_on_end | Bool | default = false,
+    } | optional,
   },
   TestnetConfig = {
     nodes_arg | String,

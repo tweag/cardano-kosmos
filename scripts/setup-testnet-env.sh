@@ -171,7 +171,7 @@ for node_idx in $(seq 1 $num_of_nodes); do
   newTopology=$(echo $testnetTopology | jq '.node_topologies['"$((node_idx - 1))"']')
   echo $newTopology > "$DEVENV_PATH/node-data/node$node_idx/topology.json"
   # Each node gets its own configuration, so that a node can be reconfigured
-  # alone (e.g. by testnet-dsl). Genesis files stay in $DEVENV_PATH.
+  # alone. Genesis files stay in $DEVENV_PATH.
   jq 'walk(if type == "object" then with_entries(
         if (.key | endswith("GenesisFile")) then .value = "../../" + .value else . end)
       else . end)' "$configurationFile" > "$DEVENV_PATH/node-data/node$node_idx/configuration.yaml"

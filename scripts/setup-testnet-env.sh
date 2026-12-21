@@ -13,11 +13,11 @@ if command -v buck2 >/dev/null 2>&1; then
 else
   cabal build cardano-node-chairman cardano-testnet cardano-cli cardano-node cardano-tracer
 
-  CARDANO_CLI=$(cabal list-bin cardano-cli)
-  CARDANO_TESTNET=$(cabal list-bin cardano-testnet)
-  CARDANO_NODE=$(cabal list-bin cardano-node)
-  CARDANO_NODE_CHAIRMAN=$(cabal list-bin cardano-node-chairman)
-  CARDANO_TRACER=$(cabal list-bin cardano-tracer:cardano-tracer)
+  CARDANO_CLI=$(cabal list-bin cardano-cli:exe:cardano-cli)
+  CARDANO_TESTNET=$(cabal list-bin cardano-testnet:exe:cardano-testnet)
+  CARDANO_NODE=$(cabal list-bin cardano-node:exe:cardano-node)
+  CARDANO_NODE_CHAIRMAN=$(cabal list-bin cardano-node-chairman:exe:cardano-node-chairman)
+  CARDANO_TRACER=$(cabal list-bin cardano-tracer:exe:cardano-tracer)
 fi
 
 export CARDANO_CLI CARDANO_TESTNET CARDANO_NODE CARDANO_NODE_CHAIRMAN CARDANO_TRACER
@@ -123,11 +123,8 @@ jq ".securityParam = $security_param_k |
 
 jq ".protocolConsts.k = $security_param_k" $byronGenesisFile | sponge $byronGenesisFile
 
-# create-testnet-data writes the full PlutusV4 parameter list, but the ledger's
-# Dijkstra genesis decoder only accepts the initial 251 parameters.
 jq --argjson peras "$peras_genesis" \
-  '.plutusV4CostModel |= .[:251] |
-   .perasCertBoost = $peras.cert_boost |
+  '.perasCertBoost = $peras.cert_boost |
    .perasHealingFactor = $peras.healing_factor |
    .perasMinCandidateBlockAge = $peras.min_candidate_block_age_slots |
    .perasTargetCommitteeSize = $peras.target_committee_size |
@@ -137,19 +134,19 @@ jq --argjson peras "$peras_genesis" \
 echo "Changing configuration params"
 
 if [ $start_directly_in_dijkstra ]; then
-  jq ".TestDijkstraHardForkAtEpoch = 0 |
-      .ExperimentalHardForksEnabled = true" $configurationFile | sponge $configurationFile
+  jq ".Configuration.Testing.TestDijkstraHardForkAtEpoch = 0 |
+      .Configuration.Testing.ExperimentalHardForksEnabled = true" $configurationFile | sponge $configurationFile
 fi
 
 dijkstraGenesisHash=$($CARDANO_CLI hash genesis-file --genesis "$DEVENV_PATH/dijkstra-genesis.json")
 shelleyGenesisHash=$($CARDANO_CLI hash genesis-file --genesis "$DEVENV_PATH/shelley-genesis.json")
 
 jq --argjson trace_options "$trace_options" \
-  '.TraceOptions = $trace_options |
+  '.Configuration.HermodTracing.TraceOptions = $trace_options |
   .Configuration.Testing.DijkstraGenesisHash = "'$dijkstraGenesisHash'" |
   .Configuration.Protocol.ShelleyGenesisHash = "'$shelleyGenesisHash'" |
   .Configuration.Peras.PerasEnabled = true |
-  .TraceOptionForwarder = { queueSize: 512 }' $configurationFile | sponge $configurationFile
+  .Configuration.HermodTracing.TraceOptionForwarder = { queueSize: 512 }' $configurationFile | sponge $configurationFile
 
 num_of_nodes=$(find "$DEVENV_PATH/node-data/" -mindepth 1 -type d | wc -l)
 

@@ -2,6 +2,9 @@
 
 ## 1.21.0.0
 
+* Add `NFData (TransitionConfig era)` constraint to `EraTransition`
+* Add `NFData` instance for `FromByronTranslationContext` and `TransitionConfig ShelleyEra`
+* Add `unsafeMakeValidatedTxFromStAnnTx`
 * Replace `Tx TopTx era` and `UTxO era` arguments of `validateFeeTooSmallUTxO` with `StAnnTx TopTx era`
 * Add `mkShelleyBlockEnv`
 * Add `BlockEnv` and `mkBlockEnv` type family to `ApplyBlock`
@@ -36,6 +39,13 @@
 
 ### `testlib`
 
+* Add `impEpochFirstSlot`
+* Add `impPlutusScriptsL`
+* Remove `Test.Cardano.Ledger.Shelley.JSON` module
+* Add `ToExpr (TransitionConfig era)` constraint to `ShelleyEraTest` type class
+* Add `ToExpr` instance for `FromByronTranslationContext`, `InjectionData`, `ShelleyGenesis`, `ShelleyGenesisStaking`, `ShelleyExtraConfig` `NominalDiffTimeMicro` and `TransitionConfig ShelleyEra`.
+* Add `EraSpec` instance for `ShelleyEra` into new `Test.Cardano.Ledger.Shelley.Spec` module
+* Rename `trySubmitMempoolTx` to `tryApplyMempoolTx`
 * Add `tickToCurSlot`
 * Add `impScriptsProvided` method to `ShelleyEraImp`
 * Add `impWitsPState` method to `ShelleyEraImp`
@@ -53,6 +63,7 @@
 * Add `getPState`
 * Add `EraForecast` superclass to `ShelleyEraImp`, together with `Eq`, `ToExpr`, `NFData` and `Typeable` superclasses for the `TICKF` event
 * Add `ToExpr` instance for `ShelleyTickfEvent`
+* Add `fixupFeeOf` and `fixupMinFee`
 
 ## 1.20.0.0
 

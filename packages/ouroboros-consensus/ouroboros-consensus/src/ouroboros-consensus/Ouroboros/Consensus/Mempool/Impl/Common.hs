@@ -45,7 +45,6 @@ module Ouroboros.Consensus.Mempool.Impl.Common
   , tickLedgerState
   ) where
 
-import Control.Concurrent.Class.MonadSTM.Strict.TMVar (newTMVarIO)
 import Control.Monad.Trans.Except (runExcept)
 import Control.Tracer
 import qualified Data.Aeson as Aeson
@@ -286,16 +285,16 @@ data MempoolEnv m blk = MempoolEnv
   { mpEnvLedger :: LedgerInterface m blk
   , mpEnvForker :: StrictMVar m (ReadOnlyForker m LedgerState blk)
   , mpEnvLedgerCfg :: LedgerConfig blk
-  , mpEnvStateVar :: StrictTMVar m (InternalState blk)
-  -- ^ The single, authoritative internal state of the mempool, which doubles as
-  -- the /writer/ lock. Writers (adds, removes and the sync merge) 'takeTMVar'
-  -- it, do their work, and 'putTMVar' the new state; readers ('getSnapshot',
-  -- 'getCapacity', 'getSnapshotFor') 'readTMVar' it. Because it is a single
+  , mpEnvStateVar :: StrictSVar m (InternalState blk)
+  -- ^ The single, authoritative internal state of the mempool. Writers (adds,
+  -- removes and the sync merge) serialize through it with 'withSVar' /
+  -- 'withSVarAnd'; readers ('getSnapshot', 'getCapacity', 'getSnapshotFor')
+  -- use 'readSVarSTM', which never blocks, instead reading the last
+  -- committed state while a writer is in flight. Because it is a single
   -- cell, the whole capacity accounting has one source of truth and cannot
-  -- diverge. A reader only ever blocks for the duration a writer holds the
-  -- lock; the sync keeps that short by doing its large LedgerDB read /before/
-  -- taking the lock (see 'implSyncWithLedger'), so only the (sub-second) merge
-  -- is under it.
+  -- diverge. Writers still serialize against each other; the sync keeps that
+  -- window short by doing its large LedgerDB read /before/ taking the lock
+  -- (see 'implSyncWithLedger'), so only the (sub-second) merge is under it.
   , mpEnvAddTxsRemoteFifo :: StrictMVar m ()
   , mpEnvAddTxsAllFifo :: StrictMVar m ()
   , mpEnvTracer :: Tracer m (TraceEventMempool blk)
@@ -326,7 +325,7 @@ initMempoolEnv ledgerInterface cfg capacityOverride mbTimeoutConfig tracer = do
       frkMVar <- newMVar frk
       let (slot, st') = tickLedgerState cfg (ForgeInUnknownSlot st)
       isVar <-
-        newTMVarIO $
+        uncheckedNewSVar $
           initInternalState capacityOverride TxSeq.zeroTicketNo cfg slot st'
       addTxRemoteFifo <- newMVar ()
       addTxAllFifo <- newMVar ()
@@ -728,12 +727,11 @@ data TraceEventMempool blk
       (ChainHash blk)
       -- | How long computing the snapshot took, in seconds ('DiffTime').
       DiffTime
-      -- | 'Nothing' when the cached mempool state was reused; otherwise the
-      -- number of reapplication steps performed and whether reapplication
-      -- processed every transaction ('EndReached') or hit the time limit
-      -- ('TimeoutReached') — in the latter case the snapshot holds only a
-      -- prefix of the mempool's transactions.
-      (Maybe (StepCount, DoneType))
+      -- | The number of reapplication steps performed and whether
+      -- reapplication processed every transaction ('EndReached') or hit the
+      -- time limit ('TimeoutReached') — in the latter case the snapshot holds
+      -- only a prefix of the mempool's transactions.
+      (StepCount, DoneType)
   | -- | We will try to add a transaction.
     TraceMempoolAttemptingAdd (GenTx blk)
   | -- | When performing a re-sync we will read the LedgerDB tip twice. This

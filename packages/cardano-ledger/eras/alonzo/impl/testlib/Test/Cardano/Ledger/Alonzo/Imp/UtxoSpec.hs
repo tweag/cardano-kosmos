@@ -24,10 +24,9 @@ import Cardano.Ledger.TxIn
 import Control.Monad (forM)
 import qualified Data.Map.NonEmpty as NEM
 import qualified Data.Map.Strict as Map
-import Data.Ratio ((%))
 import qualified Data.Set as Set
 import qualified Data.Set.NonEmpty as NES
-import Lens.Micro (to, (%~), (&), (.~), (<>~), (^.))
+import Lens.Micro ((%~), (&), (.~), (<>~), (^.))
 import qualified PlutusLedgerApi.Common as P
 import Test.Cardano.Ledger.Alonzo.ImpTest
 import Test.Cardano.Ledger.Core.Utils
@@ -77,9 +76,7 @@ spec = describe "UTXO" $ do
       )
       [injectFailure $ OutputTooBigUTxO [outputTooBigEntry pp tooBigTxOut]]
 
-  -- The formal specification does not check the number of collateral inputs
-  -- TODO: Re-enable once it does, by removing this override
-  disableInConformanceIt "TooManyCollateralInputs" $ do
+  it "TooManyCollateralInputs" $ do
     maxCollateralInputs <- getsPParams ppMaxCollateralInputsL
     collateralInputs <- replicateM (fromIntegral maxCollateralInputs + 1) freshFundedTxIn
     submitFailingTx
@@ -93,6 +90,30 @@ spec = describe "UTXO" $ do
               , mismatchExpected = maxCollateralInputs
               }
       ]
+
+  describe "Overlapping spending and collateral inputs are allowed" $ do
+    it "in a transaction without phase-2 scripts" $ do
+      txIn <- freshFundedTxIn
+      submitTx_ $
+        mkBasicTx mkBasicTxBody
+          & bodyTxL . inputsTxBodyL .~ [txIn]
+          & bodyTxL . collateralInputsTxBodyL .~ [txIn]
+
+    describe "in a phase-2 invalid transaction" $
+      forM_ (eraLanguages @era) $ \lang ->
+        withSLanguage lang $ \slang ->
+          it (show lang) $ do
+            addr <-
+              if lang >= PlutusV4
+                then freshKeyAddrNoPtr_
+                else freshKeyAddr_
+            txIn <- sendCoinTo addr (Coin 3_000_000)
+            txInScript <- produceScript . hashPlutusScript $ alwaysFailsWithDatum slang
+            let tx =
+                  mkBasicTx mkBasicTxBody
+                    & bodyTxL . inputsTxBodyL .~ [txInScript, txIn]
+                    & bodyTxL . collateralInputsTxBodyL .~ [txIn]
+            submitPhase2Invalid_ tx
 
   forM_ (eraLanguages @era) $ \lang ->
     withSLanguage lang $ \slang ->
@@ -135,11 +156,9 @@ spec = describe "UTXO" $ do
                   & bodyTxL . inputsTxBodyL <>~ [scriptInput]
                   & bodyTxL . collateralInputsTxBodyL <>~ [collateralInput]
                   & auxDataTxL .~ SJust auxData
-          percentage <-
-            getsNES $ nesEsL . curPParamsEpochStateL . ppCollateralPercentageL . to toInteger
+          pp <- getsPParams id
           submitFailingTxM tx $ \txFixed -> do
-            let expectedCollateral =
-                  Coin . ceiling $ txFixed ^. bodyTxL . feeTxBodyL . to unCoin * percentage % 100
+            let expectedCollateral = requiredCollateral pp $ txFixed ^. bodyTxL . feeTxBodyL
             pure [injectFailure $ InsufficientCollateral (toDeltaCoin collateral) expectedCollateral]
 
         it "ScriptsNotPaidUTxO" $ do
@@ -176,12 +195,11 @@ spec = describe "UTXO" $ do
 
         it "NoCollateralInputs" $ do
           scriptInput <- produceScript . hashPlutusScript $ alwaysSucceedsWithDatum slang
-          percentage <- toInteger <$> getsPParams ppCollateralPercentageL
+          pp <- getsPParams id
           withPostFixup (rederiveAddrTxWits . (bodyTxL . collateralInputsTxBodyL .~ mempty)) $
             submitFailingTxM (mkBasicTx mkBasicTxBody & bodyTxL . inputsTxBodyL .~ [scriptInput]) $
               \txFixed -> do
-                let expectedCollateral =
-                      Coin . ceiling $ txFixed ^. bodyTxL . feeTxBodyL . to unCoin * percentage % 100
+                let expectedCollateral = requiredCollateral pp $ txFixed ^. bodyTxL . feeTxBodyL
                 pure
                   [ injectFailure $ InsufficientCollateral (DeltaCoin 0) expectedCollateral
                   , injectFailure NoCollateralInputs

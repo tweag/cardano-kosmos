@@ -53,6 +53,7 @@ nodeConfigurationToJSON geneses nc =
     , "Mempool" .= toJSON (weakenMempool (mempoolConfiguration nc))
     , "Testing" .= toJSON (weakenTesting (testingConfiguration nc))
     , "Peras" .= toJSON (weakenPeras (perasConfiguration nc))
+    , "Leios" .= toJSON (leiosConfiguration nc)
     , "Runtime" .= runtimeValue nc
     ]
       <> tracingFields
@@ -110,7 +111,10 @@ weakenStorage s =
 
 weakenConsensus :: File.ConsensusConfiguration Identity -> File.ConsensusConfiguration StrictMaybe
 weakenConsensus c =
-  File.ConsensusConfiguration{File.getConsensusConfiguration = j (File.getConsensusConfiguration c)}
+  File.ConsensusConfiguration
+    { File.getConsensusConfiguration = j (File.getConsensusConfiguration c)
+    , File.preparedForging = j (File.preparedForging c)
+    }
 
 weakenProtocol :: File.ProtocolConfiguration Identity -> File.ProtocolConfiguration StrictMaybe
 weakenProtocol p =
@@ -152,7 +156,7 @@ weakenNetwork n =
     , File.peerSharing = File.peerSharing n
     , File.responderCoreAffinityPolicy = j (File.responderCoreAffinityPolicy n)
     , File.experimentalProtocolsEnabled = j (File.experimentalProtocolsEnabled n)
-    , File.txSubmissionLogicVersion = j (File.txSubmissionLogicVersion n)
+    , File.txSubmissionLogic = j (File.txSubmissionLogic n)
     , File.txSubmissionInitDelay = j (File.txSubmissionInitDelay n)
     }
 

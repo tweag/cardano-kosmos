@@ -16,12 +16,14 @@ module Test.Cardano.Ledger.Alonzo.TreeDiff (
 import Cardano.Ledger.Alonzo (AlonzoEra)
 import Cardano.Ledger.Alonzo.BlockBody
 import Cardano.Ledger.Alonzo.Core
+import Cardano.Ledger.Alonzo.Genesis
 import Cardano.Ledger.Alonzo.PParams
 import Cardano.Ledger.Alonzo.Plutus.Context
 import Cardano.Ledger.Alonzo.Plutus.Evaluate
 import Cardano.Ledger.Alonzo.Plutus.TxInfo
 import Cardano.Ledger.Alonzo.Rules
 import Cardano.Ledger.Alonzo.Scripts
+import Cardano.Ledger.Alonzo.Transition
 import Cardano.Ledger.Alonzo.Tx
 import Cardano.Ledger.Alonzo.TxAuxData
 import Cardano.Ledger.Alonzo.TxBody
@@ -153,7 +155,7 @@ instance
   ) =>
   ToExpr (AlonzoStAnnTx TopTx era)
   where
-  toExpr stAnnTx@(AlonzoStAnnTx _ _ _ _ _ _ _ _ _) =
+  toExpr stAnnTx@(AlonzoStAnnTx _ _ _ _ _ _ _ _ _ _) =
     let AlonzoStAnnTx {..} = stAnnTx
      in Rec "AlonzoStAnnTx" $
           OMap.fromList
@@ -166,6 +168,7 @@ instance
             , ("asatPlutusLanguagesUsed", toExpr asatPlutusLanguagesUsed)
             , ("asatPlutusScriptsWithContext", toExpr asatPlutusScriptsWithContext)
             , ("asatUTxO", toExpr asatUTxO)
+            , ("asatLedgerTxInfo", App "<LedgerTxInfo>" [])
             ]
 
 instance ToExpr (SupportedPlutusRunnable era) where
@@ -252,3 +255,11 @@ instance
 deriving newtype instance ToExpr (Tx TopTx AlonzoEra)
 
 instance ToExpr (AlonzoBlockBodyLimits era)
+
+instance ToExpr (UpgradeAlonzoPParams Identity)
+
+instance ToExpr AlonzoExtraConfig
+
+instance ToExpr AlonzoGenesis
+
+instance ToExpr (TransitionConfig AlonzoEra)

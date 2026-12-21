@@ -198,7 +198,7 @@ class
 
   -- | For fee calculation and estimations of impact on block space
   -- To replace `sizeTxF` after it has been proved equivalent to it .
-  sizeTxForFeeCalculation :: (HasCallStack, SafeToHash (TxWits era), Typeable l) => Tx l era -> Word32
+  sizeTxForFeeCalculation :: HasCallStack => Tx l era -> Word32
   sizeTxForFeeCalculation tx =
     errorFail $
       integralToBounded @Int @Word32 $
@@ -218,12 +218,17 @@ class
     Int ->
     Coin
 
-  -- This getter is defined in `EraTx`, instead of `EraTxBody` in order to work around the GHC bug: <link TBA>
+  -- This getter is defined in `EraTx`, instead of `EraTxBody` in order to work around the GHC bug:
+  -- https://gitlab.haskell.org/ghc/ghc/-/work_items/28267
 
   -- | This getter will produce all inputs from the UTxO map that this transaction is
   -- referencing, even if some of them cannot be spent by the transaction. For example
   -- starting with Babbage era it will also include reference inputs.
   allInputsTxBodyF :: SimpleGetter (TxBody TopTx era) (Set TxIn)
+
+  -- | All `TxId` from the transaction. Prior to Dijkstra it will always be a singleton, since
+  -- it is only the Nested Transactions that make many `TxId`s per transaction possible.
+  allTxIdsTx :: Tx TopTx era -> Set TxId
 
 class
   ( EraTxOut era
@@ -517,6 +522,7 @@ class
   , NFData (TxWits era)
   , ToJSON (TxWits era)
   , FromJSON (TxWits era)
+  , SafeToHash (TxWits era)
   ) =>
   EraTxWits era
   where

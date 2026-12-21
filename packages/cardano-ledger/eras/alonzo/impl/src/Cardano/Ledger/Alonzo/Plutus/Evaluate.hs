@@ -40,15 +40,15 @@ import Cardano.Ledger.Alonzo.Plutus.Context (
   SupportedPlutusRunnable (..),
   toScriptHashByPurpose,
  )
-import Cardano.Ledger.Alonzo.Plutus.TxInfo (mkPlutusWithContext)
+import Cardano.Ledger.Alonzo.Plutus.TxInfo (AlonzoContextError, mkPlutusWithContext)
 import Cardano.Ledger.Alonzo.Scripts (lookupPlutusScript, plutusScriptLanguage, toAsItem, toAsIx)
 import Cardano.Ledger.Alonzo.TxWits (unRedeemersL)
 import Cardano.Ledger.Alonzo.UTxO (
-  AlonzoEraUTxO,
+  AlonzoEraUTxO (..),
   AlonzoScriptsNeeded (..),
   resolveNeededPlutusScriptsWithPurpose,
  )
-import Cardano.Ledger.BaseTypes (ProtVer (..))
+import Cardano.Ledger.BaseTypes (Inject, ProtVer (..))
 import Cardano.Ledger.Plutus.CostModels (CostModels, costModelsValid)
 import Cardano.Ledger.Plutus.Evaluate (
   PlutusWithContext (..),
@@ -59,6 +59,7 @@ import Cardano.Ledger.Plutus.Evaluate (
 import Cardano.Ledger.Plutus.ExUnits
 import Cardano.Ledger.Plutus.Language (Language (..), plutusLanguage)
 import Cardano.Ledger.Plutus.TxInfo (exBudgetToExUnits)
+import Cardano.Ledger.Shelley.API.Mempool (ApplyTx (mkStAnnTx))
 import Cardano.Ledger.State (EraUTxO (..), ScriptsProvided (..), UTxO (..))
 import Cardano.Ledger.TxIn (TxIn)
 import Cardano.Slotting.EpochInfo (EpochInfo)
@@ -85,8 +86,9 @@ collectPlutusScriptsWithContext ::
   ( AlonzoEraTxBody era
   , AlonzoEraTxWits era
   , AlonzoEraUTxO era
-  , ScriptsNeeded era ~ AlonzoScriptsNeeded era
   , EraPlutusContext era
+  , ScriptsNeeded era ~ AlonzoScriptsNeeded era
+  , Inject (AlonzoContextError era) (ContextError era)
   ) =>
   EpochInfo (Either Text) ->
   SystemStart ->
@@ -121,6 +123,7 @@ scriptsWithContextFromLedgerTxInfo ::
   ( AlonzoEraTxWits era
   , AlonzoEraUTxO era
   , EraPlutusContext era
+  , Inject (AlonzoContextError era) (ContextError era)
   ) =>
   LedgerTxInfo level era ->
   CostModels ->
@@ -131,6 +134,7 @@ scriptsWithContextFromLedgerTxInfo lti =
 scriptsWithContextFromLedgerTxInfoWithResult ::
   ( AlonzoEraTxWits era
   , AlonzoEraUTxO era
+  , Inject (AlonzoContextError era) (ContextError era)
   ) =>
   LedgerTxInfo level era ->
   TxInfoResult era ->
@@ -151,7 +155,7 @@ scriptsWithContextFromLedgerTxInfoWithResult lti txInfoResult costModels =
     apply (plutusScriptRunnable, plutusPurpose, redeemerData, exUnits) = do
       let lang =
             case plutusScriptRunnable of
-              SupportedPlutusRunnable srp -> plutusLanguage srp
+              SupportedPlutusRunnable spr -> plutusLanguage spr
       costModel <- maybe (Left (NoCostModel lang)) Right $ Map.lookup lang $ costModelsValid costModels
       first BadTranslation $
         mkPlutusWithContext
@@ -280,9 +284,11 @@ type RedeemerReportWithLogs era =
 evalTxExUnits ::
   forall era.
   ( AlonzoEraTx era
+  , ApplyTx era
   , AlonzoEraUTxO era
   , EraPlutusContext era
   , ScriptsNeeded era ~ AlonzoScriptsNeeded era
+  , Inject (AlonzoContextError era) (ContextError era)
   ) =>
   PParams era ->
   -- | The transaction.
@@ -304,12 +310,17 @@ evalTxExUnits pp tx utxo epochInfo systemStart =
 --
 --  The execution budgets in the supplied transaction are completely ignored.
 --  The results of 'evalTxExUnitsWithLogs' are intended to replace them.
+--
+--  Only the redeemers of the top-level transaction are evaluated. Sub-transactions only
+--  contribute to the context of the top-level scripts, for example the guards.
 evalTxExUnitsWithLogs ::
   forall era.
   ( AlonzoEraTx era
+  , ApplyTx era
   , AlonzoEraUTxO era
   , EraPlutusContext era
   , ScriptsNeeded era ~ AlonzoScriptsNeeded era
+  , Inject (AlonzoContextError era) (ContextError era)
   ) =>
   PParams era ->
   -- | The transaction.
@@ -330,29 +341,18 @@ evalTxExUnitsWithLogs ::
   RedeemerReportWithLogs era
 evalTxExUnitsWithLogs pp tx utxo epochInfo systemStart = Map.mapWithKey findAndCount rdmrs
   where
+    stAnnTx = mkStAnnTx epochInfo systemStart pp utxo mempty tx
     keyedByPurpose (plutusPurpose, _) = hoistPlutusPurpose toAsIx plutusPurpose
     purposeToScriptHash = fromElems keyedByPurpose scriptsNeeded
-    ledgerTxInfo =
-      LedgerTxInfo
-        { ltiProtVer = protVer
-        , ltiEpochInfo = epochInfo
-        , ltiSystemStart = systemStart
-        , ltiUTxO = utxo
-        , ltiTx = tx
-        , ltiScriptsUsed = plutusScriptsUsed
-        , ltiScriptHashesUsed = toScriptHashByPurpose plutusScriptsUsed
-        , ltiLevelTxInfo = LedgerTopTxInfo mempty
-        }
+    ledgerTxInfo = ledgerTxInfoStAnnTx stAnnTx
     txInfoResult = mkTxInfoResult ledgerTxInfo
     maxBudget = pp ^. ppMaxTxExUnitsL
-    txBody = tx ^. bodyTxL
     wits = tx ^. witsTxL
     rdmrs = wits ^. rdmrsTxWitsL . unRedeemersL
     protVer = pp ^. ppProtocolVersionL
     costModels = costModelsValid $ pp ^. ppCostModelsL
-    provided@(ScriptsProvided scriptsProvided) = getScriptsProvided utxo tx
-    needed@(AlonzoScriptsNeeded scriptsNeeded) = getScriptsNeeded utxo txBody
-    (_, plutusScriptsUsed) = resolveNeededPlutusScriptsWithPurpose protVer provided needed mempty
+    ScriptsProvided scriptsProvided = scriptsProvidedStAnnTx stAnnTx
+    AlonzoScriptsNeeded scriptsNeeded = scriptsNeededStAnnTx stAnnTx
     findAndCount pointer (redeemerData, exUnits) = do
       (plutusPurpose, plutusScriptHash) <-
         note (RedeemerPointsToUnknownScriptHash pointer) $

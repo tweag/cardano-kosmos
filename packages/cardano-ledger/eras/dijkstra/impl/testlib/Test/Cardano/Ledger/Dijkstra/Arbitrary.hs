@@ -117,7 +117,7 @@ instance Arbitrary (TxBody TopTx DijkstraEra) where
       <*> arbitrary
       <*> arbitrary
 
-instance Arbitrary (UpgradeDijkstraPParams Identity DijkstraEra) where
+instance Arbitrary (UpgradeDijkstraPParams Identity) where
   arbitrary =
     UpgradeDijkstraPParams
       <$> arbitrary
@@ -189,15 +189,10 @@ instance Arbitrary (MempoolTx DijkstraEra) where
     UnsafeMkMempoolTx . (isPhase2ValidTxL .~ Phase2Valid) <$> arbitrary
 
 instance Era era => Arbitrary (DijkstraTxCert era) where
-  arbitrary =
-    oneof
-      [ DijkstraTxCertDeleg <$> arbitrary
-      , DijkstraTxCertPool <$> arbitrary
-      , DijkstraTxCertGov <$> arbitrary
-      ]
+  arbitrary = genericArbitraryU
 
 instance Arbitrary DijkstraDelegCert where
-  arbitrary = DijkstraRegDelegCert <$> arbitrary <*> arbitrary <*> arbitrary
+  arbitrary = genericArbitraryU
 
 instance
   ( EraPParams era
@@ -235,7 +230,7 @@ instance
   Arbitrary (PredicateFailure (EraRule "LEDGER" era)) =>
   Arbitrary (EbLedgersPredFailure era)
   where
-  arbitrary = LedgerFailureInEBLEDGERS <$> arbitrary
+  arbitrary = genericArbitraryU
 
 deriving newtype instance Arbitrary (EbWasNotAnnounced era)
 
@@ -248,6 +243,20 @@ deriving newtype instance Arbitrary (EbAnnouncementHashMismatch era)
 deriving newtype instance Arbitrary (EbAnnouncementSizeMismatch era)
 
 deriving newtype instance Arbitrary (EbAlreadyApplied era)
+
+deriving newtype instance Arbitrary (EbTxsSizeTooBig era)
+
+deriving newtype instance Arbitrary (EbExUnitsTooBig era)
+
+deriving newtype instance Arbitrary (EbRefScriptsSizeTooBig era)
+
+deriving newtype instance Arbitrary (EbTxsCountMismatch era)
+
+instance Arbitrary (EbTxHashMismatch era) where
+  arbitrary = genericArbitraryU
+
+instance Arbitrary (EbTxSizeMismatch era) where
+  arbitrary = genericArbitraryU
 
 instance
   ( Era era

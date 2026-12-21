@@ -83,6 +83,7 @@ import Ouroboros.Consensus.Leios.Protocol
   , defaultGetCertifiableLeiosAnnouncement
   , defaultGetContainsLeiosCert
   , defaultGetLeiosAnnouncement
+  , defaultGetLeiosKeys
   , defaultGetLeiosLedgerView
   , defaultLeiosAnnouncementToCertify
   , defaultValidateLeiosAnnouncement
@@ -336,6 +337,7 @@ instance SL.PraosCrypto c => LeiosProtocol (TPraos c) where
   getCertifiableLeiosAnnouncement = defaultGetCertifiableLeiosAnnouncement
   validateLeiosAnnouncement = defaultValidateLeiosAnnouncement
   leiosAnnouncementToCertify = defaultLeiosAnnouncementToCertify
+  getLeiosKeys = defaultGetLeiosKeys
   getLeiosLedgerView = defaultGetLeiosLedgerView
 
 instance SL.PraosCrypto c => PerasProtocol (TPraos c) where
@@ -495,7 +497,7 @@ meetsLeaderThreshold
 
 -- | Crossing between eras that both run this protocol changes nothing.
 instance TranslateProto (TPraos c) (TPraos c) era where
-  translateLedgerView _prx _ctx = id
+  translateLedgerView _prx _ctx _maxTxSize = id
   translateChainDepState _ = id
 
 {-------------------------------------------------------------------------------

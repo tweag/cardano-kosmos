@@ -8,13 +8,19 @@
 
 module Test.Cardano.Ledger.Dijkstra.Imp.SubUtxoSpec (spec) where
 
+import Cardano.Ledger.Alonzo.Plutus.Context (CollectError (..))
+import Cardano.Ledger.Alonzo.Plutus.TxInfo (AlonzoContextError (..))
+import Cardano.Ledger.Alonzo.Scripts
 import Cardano.Ledger.BaseTypes
 import Cardano.Ledger.Coin
+import qualified Cardano.Ledger.Conway.Rules as Conway
 import Cardano.Ledger.Core
 import Cardano.Ledger.Dijkstra.Core
 import Cardano.Ledger.Dijkstra.Rules
+import Cardano.Ledger.Plutus
 import Cardano.Ledger.Tools
 import Cardano.Ledger.TxIn
+import Cardano.Slotting.EpochInfo (epochInfoSlotToUTCTime)
 import Control.Monad.State (gets)
 import Data.Foldable (toList)
 import Data.List.NonEmpty (NonEmpty)
@@ -26,6 +32,7 @@ import qualified Data.Set.NonEmpty as NES
 import Lens.Micro ((&), (.~), (<>~), (^.))
 import Test.Cardano.Ledger.Dijkstra.ImpTest
 import Test.Cardano.Ledger.Imp.Common
+import Test.Cardano.Ledger.Plutus.Examples
 
 spec :: forall era. DijkstraEraImp era => SpecWith (ImpInit (LedgerSpec era))
 spec = describe "SUBUTXO" $ do
@@ -43,6 +50,40 @@ spec = describe "SUBUTXO" $ do
       submitFailingSubTx
         (mkBasicTx $ mkBasicTxBody & vldtTxBodyL .~ validityInterval)
         [injectFailure $ SubOutsideValidityIntervalUTxO @era validityInterval currentSlot]
+
+  describe "SubOutsideForecast" $ do
+    let mkTxWithPlutusSubTx :: SlotNo -> ImpTestM era (Tx TopTx era)
+        mkTxWithPlutusSubTx upperBound = do
+          txIn <- produceScript . hashPlutusScript $ alwaysSucceedsWithDatum SPlutusV4
+          let subTx =
+                mkBasicTx $
+                  mkBasicTxBody
+                    & inputsTxBodyL .~ [txIn]
+                    & vldtTxBodyL .~ ValidityInterval SNothing (SJust upperBound)
+          fixupTx $ mkTopTxWithSubTxs [subTx]
+
+    it "accepts a Plutus sub-transaction whose upper bound is the last slot before the forecast horizon" $ do
+      currentSlot <- gets (^. impCurSlotNoG)
+      let horizon = currentSlot + 10
+      tx <- mkTxWithPlutusSubTx (horizon - 1)
+      withForecastHorizon horizon . withNoFixup $ submitTx_ tx
+
+    disableInConformanceIt
+      "rejects a Plutus sub-transaction whose upper bound is at the forecast horizon"
+      $ do
+        currentSlot <- gets (^. impCurSlotNoG)
+        let horizon = currentSlot + 10
+        tx <- mkTxWithPlutusSubTx horizon
+        withForecastHorizon horizon $ do
+          globals <- gets (^. impGlobalsL)
+          err <- expectLeft $ epochInfoSlotToUTCTime (epochInfo globals) (systemStart globals) horizon
+          withNoFixup $
+            submitFailingTx
+              tx
+              [ injectFailure $ SubOutsideForecast @era horizon
+              , injectFailure $
+                  Conway.CollectErrors [BadTranslation . inject $ TimeTranslationPastHorizon @era err]
+              ]
 
   describe "SubOutputTooBigUTxO" $ do
     it "an output holding a minted asset, once only ada-only values fit" $ do
@@ -164,6 +205,25 @@ spec = describe "SUBUTXO" $ do
           , mkBasicTx $ mkBasicTxBody & referenceInputsTxBodyL .~ [txIn]
           ]
       getUTxO >>= (`expectUTxOContent` [(txIn, isNothing)])
+
+    describe "spending a collateral input in a sub-tx" $ do
+      it "in a transaction without phase-2 scripts" $ do
+        txIn <- freshFundedTxIn
+        submitTx_ $
+          mkTopTxWithSubTxs [mkBasicTx $ mkBasicTxBody & inputsTxBodyL .~ [txIn]]
+            & bodyTxL . collateralInputsTxBodyL .~ [txIn]
+
+      describe "in a phase-2 invalid transaction" $
+        forM_ (eraLanguages @era) $ \lang ->
+          withSLanguage lang $ \slang ->
+            it (show lang) $ do
+              txIn <- freshKeyAddr_ >>= flip sendCoinTo (Coin 3_000_000)
+              txInScript <- produceScript . hashPlutusScript $ alwaysFailsWithDatum slang
+              let tx =
+                    mkTopTxWithSubTxs [mkBasicTx $ mkBasicTxBody & inputsTxBodyL .~ [txIn]]
+                      & bodyTxL . inputsTxBodyL .~ [txInScript]
+                      & bodyTxL . collateralInputsTxBodyL .~ [txIn]
+              submitPhase2Invalid_ tx
 
   describe "SubOutputBootAddrAttrsTooBig" $ do
     it "an output to a bootstrap address whose attributes exceed the limit" $ do

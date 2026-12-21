@@ -1,6 +1,3 @@
-{-# LANGUAGE TemplateHaskell #-}
-{-# LANGUAGE TypeApplications #-}
-
 -- | Golden-ish tests: every example configuration must parse through the
 -- autodocodec-derived parsers (and the full file pipeline). This is the most
 -- reliable validation we have, since the parser shares its codec with the
@@ -23,16 +20,12 @@ module Main (main) where
 import Cardano.Configuration (resolveConfiguration)
 import qualified Cardano.Configuration as C
 import Cardano.Configuration.CliArgs
-  ( CliArgs
-  , credentials
+  ( credentials
   , grpcEndpointCLI
-  , parseCliArgs
   , shelleyBLSKey
   )
 import Cardano.Configuration.Edit
-  ( configurationDocumentFromValue
-  , readConfigurationDocument
-  , refreshGenesisHashes
+  ( readConfigurationDocument
   , writeConfigurationDocument
   )
 import Cardano.Configuration.File
@@ -44,8 +37,6 @@ import Cardano.Configuration.File.Storage
   , SnapshotPolicy (..)
   , resolveSnapshotPolicy
   )
-import Cardano.Configuration.Genesis (GenesisReadError (..), readGenesisFile)
-import Cardano.Configuration.Genesis.Byron (readByronGenesisConfig)
 import Cardano.Configuration.Genesis.Injection
   ( InjectionSlot (..)
   , InjectionSource (..)
@@ -61,61 +52,32 @@ import Cardano.Configuration.Schema
   , packageFormatVersion
   , schemaId
   )
-import Cardano.Crypto.Hash (Blake2b_256, Hash, hashFromTextAsHex, hashToTextAsHex)
-import Cardano.Crypto.ProtocolMagic (RequiresNetworkMagic (RequiresNoMagic))
-import Cardano.Ledger.Alonzo.Genesis (AlonzoGenesis)
 import Cardano.Ledger.BaseTypes (StrictMaybe (..), isSJust, strictMaybeToMaybe)
-import Cardano.Ledger.Conway.Genesis (ConwayGenesis)
-import Cardano.Ledger.Dijkstra.Genesis (DijkstraGenesis)
-import Cardano.Ledger.Shelley.Genesis (ShelleyGenesis)
 import Control.Exception (SomeException, evaluate, try)
 import Control.Monad (foldM)
 import Data.Aeson
-  ( FromJSON
-  , Object
+  ( Object
   , Result (..)
   , Value (..)
   , eitherDecodeFileStrict'
-  , encodeFile
   , fromJSON
   , toJSON
   )
 import qualified Data.Aeson.Key as K
 import qualified Data.Aeson.KeyMap as KM
-import Data.FileEmbed (makeRelativeToProject)
 import Data.Functor.Identity (runIdentity)
 import Data.IP (IP)
 import Data.List (isInfixOf, sort)
-import Data.Maybe (fromJust)
+import Data.Maybe (fromMaybe, isJust)
 import qualified Data.Text as T
 import Data.Word (Word64)
-import Language.Haskell.TH.Syntax (lift)
-import Options.Applicative (defaultPrefs, execParserPure, getParseResult, info)
-import System.Directory (copyFile, doesFileExist)
 import System.FS.API (fsPathToList)
 import System.FilePath (takeDirectory, takeFileName, (</>))
 import System.IO.Temp (withSystemTempDirectory)
+import Test.Cardano.Configuration.Fixtures (cliArgs, decodeData, expectOk, getDataFileName)
+import qualified Test.Cardano.Configuration.Genesis as Genesis
 import Test.Tasty (TestTree, defaultMain, testGroup)
 import Test.Tasty.HUnit (Assertion, assertBool, assertFailure, testCase)
-
--- | The package directory (the one holding the @.cabal@ file), resolved at
--- compile time by @file-embed@. The fixtures live under it.
-packageRoot :: FilePath
-packageRoot = $(makeRelativeToProject "." >>= lift)
-
--- | Resolve a fixture path relative to the package root. This replaces the
--- @Paths_cardano_config@ function of the same name, which resolved the same
--- files through the Cabal data directory the package no longer installs.
---
--- The baked-in root can be gone by the time the tests run: @haskell.nix@
--- builds the suite in one derivation and runs it in another, and on Darwin each
--- gets its own randomly named build directory. The run then happens in the
--- unpacked source tree, so the path is resolved against the working directory
--- instead.
-getDataFileName :: FilePath -> IO FilePath
-getDataFileName p = do
-  baked <- doesFileExist (packageRoot </> "cardano-config.cabal")
-  pure (if baked then packageRoot </> p else p)
 
 main :: IO ()
 main = defaultMain $ testGroup "cardano-config" (cases <> [schemaTests])
@@ -145,6 +107,7 @@ cases =
   , backendRoundTripCase
   , migrateSiblingCase
   , migrateEnvelopeCollisionCase
+  , migrateSectionCollisionCase
   , migrateEnvelopedRenameCase
   , migrateRenameCollisionCase
   , sectionNotInlineCase
@@ -169,6 +132,10 @@ cases =
   , defaultConfigParityCase
   , experimentalHardForksDefaultCase
   , perasEnabledCase
+  , preparedForgingCase
+  , txSubmissionLogicCase
+  , txSubmissionLogicMigrateCase
+  , leiosAnnouncementAgeLimitsCase
   , mempoolAllUnsetCase
   , mempoolAllSetCase
   , mempoolMixedCase
@@ -182,24 +149,7 @@ cases =
   , injectionConflictCase
   , injectionMainnetCase
   , injectionMissingFileCase
-  , dijkstraGenesisDecodeCase
-  , dijkstraGenesisHashMismatchCase
-  , genesisHashRequiredCase
-  , genesisHashPresentCase
-  , experimentalGenesisGateCase
-  , experimentalGenesisRequiredCase
-  , decodeCase
-      "test/examples/mainnet-shelley-genesis.json (decodes via the ledger instances)"
-      (decodeData "test/examples/mainnet-shelley-genesis.json" :: IO (Either String ShelleyGenesis))
-  , decodeCase
-      "test/examples/mainnet-alonzo-genesis.json (decodes via the ledger instances)"
-      (decodeData "test/examples/mainnet-alonzo-genesis.json" :: IO (Either String AlonzoGenesis))
-  , decodeCase
-      "test/examples/mainnet-conway-genesis.json (decodes via the ledger instances)"
-      (decodeData "test/examples/mainnet-conway-genesis.json" :: IO (Either String ConwayGenesis))
-  , byronGenesisDecodeCase
-  , refreshMissingHashesCase
-  , refreshStaleHashesCase
+  , Genesis.tests
   , documentRoundTripCase
   ]
 
@@ -209,28 +159,10 @@ cases =
 migrated :: Value -> (Value, [ConfigWarning])
 migrated = either (error . renderMigrationError) id . migrate
 
--- | Fail the assertion with the message when one is present, otherwise pass.
-expectOk :: Maybe String -> Assertion
-expectOk = maybe (pure ()) assertFailure
-
--- | Decode a packaged data file (resolved via 'getDataFileName') through its
--- 'FromJSON' instance.
-decodeData :: FromJSON a => FilePath -> IO (Either String a)
-decodeData p = getDataFileName p >>= eitherDecodeFileStrict'
-
 -- | Build a JSON object from string-keyed pairs (test convenience, mirroring the
 -- @KM.fromList . map (first K.fromString)@ used by the inline fixtures).
 obj :: [(String, Value)] -> Value
 obj = Object . KM.fromList . map (\(k, v) -> (K.fromString k, v))
-
--- | Decode a single example via its 'FromJSON' instance, forcing the result.
-decodeCase :: Show a => String -> IO (Either String a) -> TestTree
-decodeCase label act =
-  testCase label $ do
-    res <- act
-    case res of
-      Left err -> assertFailure err
-      Right v -> () <$ evaluate (length (show v))
 
 -- | Parse a full configuration file through the whole pipeline.
 parseCase :: FilePath -> TestTree
@@ -388,9 +320,11 @@ migrateCase =
 
 -- | 'migrate' brings every document it accepts to the current format version,
 -- which is why there is one parse path rather than one per version. A legacy
--- document and a version-1 document both come out at 'currentFormatVersion',
--- with the @$schema@ that goes with it. Reading a version-1 document still
--- works and reports 'OutdatedFormatVersion'. A version past the newest is
+-- document and a version-1, version-2 or version-3 document all come out at
+-- 'currentFormatVersion', with the @$schema@ that goes with it. Reading a
+-- version-1, version-2 or version-3 document still works and reports
+-- 'OutdatedFormatVersion', and the version-3 @TxSubmissionLogicVersion@ is
+-- read as the version-4 @TxSubmissionLogic@. A version past the newest is
 -- rejected, naming it, and so is one below the oldest: 1 is the lowest version
 -- there has ever been, so 0 names no format, and without the check it would be
 -- read as a legacy document and quietly migrated.
@@ -401,18 +335,42 @@ formatVersionCompatibilityCase =
     older <- decodeData "test/examples/version1.json" :: IO (Either String Value)
     legacy <- decodeData "test/examples/legacy-fullconfig.json" :: IO (Either String Value)
     (parsed, warnings) <- parseConfigurationFiles olderPath
+    v2Path <- getDataFileName "test/examples/version2.json"
+    v2 <- decodeData "test/examples/version2.json" :: IO (Either String Value)
+    (parsedV2, warningsV2) <- parseConfigurationFiles v2Path
+    v3Path <- getDataFileName "test/examples/version3.json"
+    v3 <- decodeData "test/examples/version3.json" :: IO (Either String Value)
+    (parsedV3, warningsV3) <- parseConfigurationFiles v3Path
     unsupportedPath <- getDataFileName "test/examples/version-unsupported.json"
     unsupported <- try (parseConfigurationFiles unsupportedPath)
     nonPositivePath <- getDataFileName "test/examples/version-nonpositive.json"
     nonPositive <- try (parseConfigurationFiles nonPositivePath)
-    expectOk $ case (older, legacy) of
-      (Left err, _) -> Just ("could not read the version-1 fixture: " <> err)
-      (_, Left err) -> Just ("could not read the legacy fixture: " <> err)
-      (Right olderValue, Right legacyValue)
+    expectOk $ case (older, v2, v3, legacy) of
+      (Left err, _, _, _) -> Just ("could not read the version-1 fixture: " <> err)
+      (_, Left err, _, _) -> Just ("could not read the version-2 fixture: " <> err)
+      (_, _, Left err, _) -> Just ("could not read the version-3 fixture: " <> err)
+      (_, _, _, Left err) -> Just ("could not read the legacy fixture: " <> err)
+      (Right olderValue, Right v2Value, Right v3Value, Right legacyValue)
         | not (upgraded olderValue) -> Just "a version-1 document was not upgraded"
+        | not (upgraded v2Value) -> Just "a version-2 document was not upgraded"
+        | not (upgraded v3Value) -> Just "a version-3 document was not upgraded"
         | not (upgraded legacyValue) -> Just "a legacy document was not upgraded"
         | OutdatedFormatVersion 1 currentFormatVersion `notElem` warnings ->
             Just ("reading a version-1 document did not report it: " <> show warnings)
+        | OutdatedFormatVersion 2 currentFormatVersion `notElem` warningsV2 ->
+            Just ("reading a version-2 document did not report it: " <> show warningsV2)
+        | Left err <- resolveConfiguration (C.defaultCliArgs v2Path) parsedV2 ->
+            Just ("the version-2 document did not resolve: " <> show err)
+        | OutdatedFormatVersion 3 currentFormatVersion `notElem` warningsV3 ->
+            Just ("reading a version-3 document did not report it: " <> show warningsV3)
+        -- Version 3 wrote TxSubmissionLogicVersion, which version 4 reads as
+        -- TxSubmissionLogic.
+        | Left err <- resolveConfiguration (C.defaultCliArgs v3Path) parsedV3 ->
+            Just ("the version-3 document did not resolve: " <> show err)
+        | Right (resolvedV3, _) <- resolveConfiguration (C.defaultCliArgs v3Path) parsedV3
+        , let logic = runIdentity (C.txSubmissionLogic (C.networkConfiguration resolvedV3))
+        , logic /= C.TxSubmissionLogicV2 C.defaultNodeTxSubmissionConfig ->
+            Just ("the version-3 document's TxSubmissionLogicVersion was not migrated: " <> show logic)
         | otherwise -> case resolveConfiguration (C.defaultCliArgs olderPath) parsed of
             Left err -> Just ("the version-1 document did not resolve: " <> show err)
             Right _ -> case (unsupported, nonPositive) of
@@ -431,7 +389,7 @@ formatVersionCompatibilityCase =
         && KM.lookup (K.fromString "$schema") o == Just (String (schemaId "config.schema.json"))
     _ -> False
 
--- | A version-1 envelope written with the version-1 spellings reaches version 2
+-- | A version-1 envelope written with the version-1 spellings reaches the current version
 -- with the renames applied: the snapshot options @SnapshotInterval@\/@SlotOffset@
 -- become @Interval@\/@Offset@, the sections lose their @Config@ suffix, a
 -- @"NoOverride"@ mempool capacity override is
@@ -461,7 +419,7 @@ version1RenamesCase =
                 other -> Just ("unexpected resolved snapshot options: " <> show other)
  where
   -- The same document with a numeric override: after 'migrate' it sits at
-  -- version 2 under the current names only.
+  -- the current version under the current names only.
   migratedProblem v1 = case fst (migrated (withNumericOverride v1)) of
     m@(Object top)
       | KM.lookup (K.fromString "Version") top /= Just (Number (fromIntegral currentFormatVersion)) ->
@@ -974,6 +932,39 @@ migrateEnvelopeCollisionCase =
       [ ("Configuration", obj [("Mempool", obj [("MempoolCapacityOverride", Number 100)])])
       , ("Mempool", obj [("MempoolCapacityOverride", Number 999)])
       ]
+
+-- | A flat key, whether a top-level sibling of @Configuration@ or directly
+-- inside it, does not override the same key inside its section: the value in
+-- the section is kept, the flat one is dropped, and 'SectionKeyCollision' names
+-- the two (IntersectMBO/cardano-config#42). Without a collision the flat key
+-- still nests under its section.
+migrateSectionCollisionCase :: TestTree
+migrateSectionCollisionCase =
+  testCase "migrate keeps a section's value over a flat key beside it (with a warning)" $
+    expectOk $
+      case (outcome topLevel, outcome insideConfiguration, outcome alone) of
+        ((Just "GenesisMode", True), (Just "GenesisMode", True), (Just "PraosMode", False)) -> Nothing
+        results -> Just ("(ConsensusMode, warned) for top-level, inside Configuration, alone: " <> show results)
+ where
+  genesis = obj [("Consensus", obj [("ConsensusMode", str "GenesisMode")])]
+  topLevel = obj [("Configuration", genesis), ("ConsensusMode", str "PraosMode")]
+  insideConfiguration =
+    obj
+      [
+        ( "Configuration"
+        , obj [("Consensus", obj [("ConsensusMode", str "GenesisMode")]), ("ConsensusMode", str "PraosMode")]
+        )
+      ]
+  alone = obj [("Configuration", obj [("ConsensusMode", str "PraosMode")])]
+  outcome doc =
+    let (migratedDoc, warnings) = migrated doc
+        mode = case atPath ["Configuration", "Consensus", "ConsensusMode"] migratedDoc of
+          Just (String m) -> Just (T.unpack m)
+          _ -> Nothing
+        leftFlat = isJust (atPath ["Configuration", "ConsensusMode"] migratedDoc)
+     in ( if leftFlat then Nothing else mode
+        , SectionKeyCollision (T.pack "Consensus") (T.pack "ConsensusMode") `elem` warnings
+        )
 
 -- | 'migrate' rewrites a pre-rename field name even when the document is
 -- /already/ enveloped (the parser used to skip migration for enveloped
@@ -1527,6 +1518,159 @@ perasEnabledCase =
             , [ks | UnrecognisedKeys ks <- warnings]
             )
 
+-- | @PreparedForging@ defaults to true, takes the value the configuration
+-- states, and rejects a lead in slots. A legacy top-level @PreparedForging@
+-- nests under @Consensus@.
+preparedForgingCase :: TestTree
+preparedForgingCase =
+  testCase "PreparedForging defaults to true, and a number of slots is rejected" $ do
+    absent <- resolvePatched (obj [])
+    stated <- resolvePatched (inSection "Consensus" [("PreparedForging", Bool False)])
+    slots <- resolvePatched (inSection "Consensus" [("PreparedForging", Number 1)])
+    let prepared = fmap (runIdentity . C.preparedForging . C.consensusConfiguration)
+        legacy =
+          atPath ["Configuration", "Consensus", "PreparedForging"] $
+            fst (migrated (obj [("PreparedForging", Bool False)]))
+    expectOk $ case (prepared absent, prepared stated, slots) of
+      (Right True, Right False, Left (C.SectionDecodeError "Consensus" _))
+        | legacy /= Just (Bool False) ->
+            Just ("migrate did not nest PreparedForging under Consensus: " <> show legacy)
+        | otherwise -> Nothing
+      (a, st, n) ->
+        Just
+          ( "absent: "
+              <> show a
+              <> "; false: "
+              <> show st
+              <> "; 1: "
+              <> either show (const "resolved") n
+          )
+
+-- | @TxSubmissionLogic@ defaults to @"V1"@. @{ "V2": {} }@ is the V2 logic
+-- with ten of each txid count, and the V2 object takes the counts the
+-- configuration states. A count of 0 is rejected, and so is a V1 that carries
+-- settings.
+txSubmissionLogicCase :: TestTree
+txSubmissionLogicCase =
+  testCase "TxSubmissionLogic defaults to V1, and only V2 takes the txid counts" $ do
+    absent <- resolvePatched (obj [])
+    v2Defaults <- resolvePatched (logic (v2 []))
+    v2Stated <-
+      resolvePatched
+        (logic (v2 [("MaxUnacknowledgedTxIds", Number 30), ("MaxTxIdsToRequest", Number 20)]))
+    zero <- resolvePatched (logic (v2 [("MaxTxIdsToRequest", Number 0)]))
+    v1WithSettings <- resolvePatched (logic (obj [("V1", obj [("MaxTxIdsToRequest", Number 3)])]))
+    let logicOf = fmap (runIdentity . C.txSubmissionLogic . C.networkConfiguration)
+        rejected = \case
+          Left (C.SectionDecodeError "Network" _) -> True
+          _ -> False
+    expectOk $ case (logicOf absent, logicOf v2Defaults, logicOf v2Stated) of
+      ( Right C.TxSubmissionLogicV1
+        , Right (C.TxSubmissionLogicV2 (C.NodeTxSubmissionConfig 10 10))
+        , Right (C.TxSubmissionLogicV2 (C.NodeTxSubmissionConfig 30 20))
+        )
+          | not (rejected zero) -> Just ("a count of 0: " <> outcome zero)
+          | not (rejected v1WithSettings) -> Just ("V1 with settings: " <> outcome v1WithSettings)
+          | otherwise -> Nothing
+      (a, d, st) ->
+        Just ("absent: " <> show a <> "; V2 {}: " <> show d <> "; V2 30/20: " <> show st)
+ where
+  logic v = inSection "Network" [("TxSubmissionLogic", v)]
+  v2 fields = obj [("V2", obj fields)]
+  outcome = either show (const "resolved")
+
+-- | The legacy @TxSubmissionLogicVersion@ migrates to @TxSubmissionLogic@
+-- under @Network@: V1 to @"V1"@, V2 to the V2 logic with its default
+-- settings. The node's flat @TxSubmissionMax*@ settings move into the V2
+-- object, where a setting the object already states wins with a warning, and
+-- are dropped under V1, stated or by default.
+txSubmissionLogicMigrateCase :: TestTree
+txSubmissionLogicMigrateCase =
+  testCase "migrate folds TxSubmissionLogicVersion and its flat settings into TxSubmissionLogic" $
+    expectOk $ case () of
+      _
+        | legacyOf "TxSubmissionLogicV1" /= Just (str "V1") ->
+            Just ("migrate of TxSubmissionLogicV1: " <> show (legacyOf "TxSubmissionLogicV1"))
+        | legacyOf "TxSubmissionLogicV2" /= Just (v2 []) ->
+            Just ("migrate of TxSubmissionLogicV2: " <> show (legacyOf "TxSubmissionLogicV2"))
+        | flatV2 /= Just (v2 [("MaxUnacknowledgedTxIds", Number 30), ("MaxTxIdsToRequest", Number 20)])
+            || not (null flatV2Warnings) ->
+            Just ("migrate of flat V2 settings: " <> show flatV2 <> " " <> show flatV2Warnings)
+        | flatV1 /= (Just (str "V1"), Nothing, Nothing) ->
+            Just ("migrate of flat V1 settings: " <> show flatV1)
+        | flatDefault /= (Nothing, Nothing, Nothing) ->
+            Just ("migrate of flat settings without a logic: " <> show flatDefault)
+        | stated /= Just (v2 [("MaxUnacknowledgedTxIds", Number 5), ("MaxTxIdsToRequest", Number 20)])
+            || statedWarnings /= [statedCollision] ->
+            Just
+              ("migrate of a flat setting the V2 object states: " <> show stated <> " " <> show statedWarnings)
+        | otherwise -> Nothing
+ where
+  v2 fields = obj [("V2", obj fields)]
+  logicAt = atPath ["Configuration", "Network", "TxSubmissionLogic"]
+  legacyOf version = logicAt (fst (migrated (obj [("TxSubmissionLogicVersion", str version)])))
+  -- The node's flat settings, beside its flat logic version.
+  flatSettings =
+    [ ("TxSubmissionMaxUnacknowledgedTxIds", Number 30)
+    , ("TxSubmissionMaxTxIdsToRequest", Number 20)
+    ]
+  withVersion version = obj (("TxSubmissionLogicVersion", str version) : flatSettings)
+  (flatV2Doc, flatV2Warnings) = migrated (withVersion "TxSubmissionLogicV2")
+  flatV2 = logicAt flatV2Doc
+  -- The logic, and whatever is left of the two flat settings under Network.
+  leftovers doc =
+    ( logicAt doc
+    , atPath ["Configuration", "Network", "TxSubmissionMaxUnacknowledgedTxIds"] doc
+    , atPath ["Configuration", "Network", "TxSubmissionMaxTxIdsToRequest"] doc
+    )
+  flatV1 = leftovers (fst (migrated (withVersion "TxSubmissionLogicV1")))
+  flatDefault = leftovers (fst (migrated (obj flatSettings)))
+  (statedDoc, statedWarnings) =
+    migrated $
+      obj
+        ( ("Network", obj [("TxSubmissionLogic", v2 [("MaxUnacknowledgedTxIds", Number 5)])])
+            : flatSettings
+        )
+  stated = logicAt statedDoc
+  statedCollision =
+    RenamedKeyCollision (T.pack "TxSubmissionMaxUnacknowledgedTxIds") (T.pack "MaxUnacknowledgedTxIds")
+
+-- | @Leios.AnnouncementAgeLimits@ is unset when left out, for the
+-- consensus defaults, and takes the two limits the configuration states. A
+-- receive limit that does not exceed the send limit is rejected, and so are a
+-- negative send limit and an object that states only one limit. The node's
+-- legacy top-level @LeiosAnnouncementAgeLimits@ migrates to
+-- @Leios.AnnouncementAgeLimits@.
+leiosAnnouncementAgeLimitsCase :: TestTree
+leiosAnnouncementAgeLimitsCase =
+  testCase "AnnouncementAgeLimits takes both limits, with Receive above Send" $ do
+    absent <- resolvePatched (obj [])
+    stated <- resolvePatched (limits [("Send", Number 60), ("Receive", Number 120)])
+    equal <- resolvePatched (limits [("Send", Number 120), ("Receive", Number 120)])
+    negative <- resolvePatched (limits [("Send", Number (-1)), ("Receive", Number 120)])
+    sendOnly <- resolvePatched (limits [("Send", Number 60)])
+    let pair = fmap (fmap both . C.leiosAnnouncementAgeLimits . C.leiosConfiguration)
+        both l = (C.announcementAgeSend l, C.announcementAgeReceive l)
+        rejected = \case
+          Left (C.SectionDecodeError "Leios" _) -> True
+          _ -> False
+        legacyLimits = obj [("Send", Number 300), ("Receive", Number 600)]
+        legacy = fst (migrated (obj [("LeiosAnnouncementAgeLimits", legacyLimits)]))
+        legacyNested = atPath ["Configuration", "Leios", "AnnouncementAgeLimits"] legacy
+        legacyFlat = atPath ["Configuration", "LeiosAnnouncementAgeLimits"] legacy
+    expectOk $ case (pair absent, pair stated) of
+      (Right SNothing, Right (SJust (60, 120)))
+        | legacyNested /= Just legacyLimits || legacyFlat /= Nothing ->
+            Just ("migrate did not nest LeiosAnnouncementAgeLimits under Leios: " <> show legacy)
+        | not (rejected equal) -> Just ("Receive equal to Send: " <> outcome equal)
+        | not (rejected negative) -> Just ("a negative Send: " <> outcome negative)
+        | not (rejected sendOnly) -> Just ("Send alone: " <> outcome sendOnly)
+        | otherwise -> Nothing
+      (a, st) -> Just ("absent: " <> show a <> "; 60 and 120: " <> show st)
+ where
+  limits fields = inSection "Leios" [("AnnouncementAgeLimits", obj fields)]
+  outcome = either show (const "resolved")
+
 -- | All three mempool timeouts unset resolves to the coupled default (1, 1.5, 5).
 mempoolAllUnsetCase :: TestTree
 mempoolAllUnsetCase =
@@ -1930,8 +2074,27 @@ chainKey = ("GrpcTlsChainCertificateFiles", Array (pure (str "tls/intermediate.p
 str :: String -> Value
 str = String . T.pack
 
-cliArgs :: [String] -> Maybe CliArgs
-cliArgs = getParseResult . execParserPure defaultPrefs (info parseCliArgs mempty)
+-- | Resolve @test/examples/all-sections.json@, with @patch@ deep-merged over
+-- the configuration it states, as a relay. The patch goes in where the file's
+-- own values are, so a value a section's codec rejects surfaces as a
+-- 'C.SectionDecodeError'.
+resolvePatched :: Value -> IO (Either C.ConfigResolutionError C.NodeConfiguration)
+resolvePatched patch = do
+  path <- getDataFileName "test/examples/all-sections.json"
+  (cfg, _) <- parseConfigurationFiles path
+  let cli = fromMaybe (error "could not build CLI arguments") (cliArgs [])
+      patched = cfg{userConfiguration = mergeValues (userConfiguration cfg) patch}
+  pure (fst <$> resolveConfiguration cli patched)
+
+-- | A configuration body holding one section with the given keys.
+inSection :: String -> [(String, Value)] -> Value
+inSection name fields = obj [(name, obj fields)]
+
+-- | The value at a path of object keys, if every step finds one.
+atPath :: [String] -> Value -> Maybe Value
+atPath [] v = Just v
+atPath (k : ks) (Object o) = KM.lookup (K.fromString k) o >>= atPath ks
+atPath _ _ = Nothing
 
 -- | The snapshot fields, in a fixed order, for comparison.
 snapshotFields :: SnapshotOptions -> [Maybe Word64]
@@ -2129,186 +2292,6 @@ expectInjectionRejection fixture expected = do
       | otherwise -> Just ("rejected, but with an unexpected error: " <> show e)
     Right _ -> Just ("expected rejection mentioning " <> show expected)
 
-dijkstraGenesisDecodeCase :: TestTree
-dijkstraGenesisDecodeCase =
-  testCase "test/examples/dijkstra-genesis.json (decodes via the ledger instance)" $ do
-    path <- getDataFileName "test/examples/dijkstra-genesis.json"
-    res <-
-      readGenesisFile @DijkstraGenesis
-        ( fromJust $
-            hashFromTextAsHex (T.pack "d939e640f5aece1b33b15345b7ae095aa2d8f93f703292e8ec1564c6b02d5f30")
-        )
-        path
-    case res of
-      Left err -> assertFailure (show err)
-      Right g -> () <$ evaluate (length (show g))
-
--- | Reading a genesis file with a wrong expected hash is rejected.
-dijkstraGenesisHashMismatchCase :: TestTree
-dijkstraGenesisHashMismatchCase =
-  testCase "test/examples/dijkstra-genesis.json (wrong hash is rejected)" $ do
-    path <- getDataFileName "test/examples/dijkstra-genesis.json"
-    let wrongHash :: Hash Blake2b_256 a
-        wrongHash = fromJust $ hashFromTextAsHex (T.pack (replicate 64 '0'))
-    res <- readGenesisFile @DijkstraGenesis wrongHash path
-    expectOk $ case res of
-      Left (GenesisHashMismatch{}) -> Nothing
-      Left err -> Just ("expected a hash mismatch, got: " <> show err)
-      Right _ -> Just "expected a hash mismatch, but the read succeeded"
-
--- | A @DijkstraGenesisFile@ without a @DijkstraGenesisHash@ is rejected at parse
--- time: a genesis file must come with a pinned hash.
-genesisHashRequiredCase :: TestTree
-genesisHashRequiredCase =
-  testCase "test/examples/testing-dijkstra-nohash.json (genesis file requires a hash)" $ do
-    res <-
-      decodeData "test/examples/testing-dijkstra-nohash.json" ::
-        IO (Either String (TestingConfiguration StrictMaybe))
-    expectOk $ case res of
-      Left err
-        | "DijkstraGenesisHash" `isInfixOf` err -> Nothing
-        | otherwise -> Just ("rejected, but with an unexpected error: " <> err)
-      Right _ -> Just "expected rejection (missing DijkstraGenesisHash), but decoding succeeded"
-
--- | A @DijkstraGenesisFile@ accompanied by a @DijkstraGenesisHash@ decodes.
-genesisHashPresentCase :: TestTree
-genesisHashPresentCase =
-  decodeCase
-    "test/examples/testing-dijkstra.json (genesis file + hash decodes)"
-    ( decodeData "test/examples/testing-dijkstra.json" ::
-        IO (Either String (TestingConfiguration StrictMaybe))
-    )
-
--- | The experimental (Dijkstra) genesis is gated on the
--- @ExperimentalHardForksEnabled@ testing flag, as it is in @cardano-node@: with
--- the flag off the named @DijkstraGenesisFile@ is ignored outright and
--- 'experimentalGenesisConfig' is 'SNothing' on both the parse result and the
--- resolved configuration; with the flag on it is read, hash-checked and decoded
--- into an 'SJust'.
---
--- The gated-off fixture pins a deliberately wrong @DijkstraGenesisHash@, so
--- parsing it at all proves the file is not merely dropped after being read: it
--- is never opened.
---
--- Neither case says anything about it. A @DijkstraGenesisFile@ named while the
--- flag is off is passed over in silence, deliberately: turning the flag on
--- hard-forks the node onto an experimental era, which is coordinated across a
--- network, so no warning should read as a nudge towards it. This pins that
--- parsing is silent in both cases.
-experimentalGenesisGateCase :: TestTree
-experimentalGenesisGateCase =
-  testCase "the Dijkstra genesis is gated on ExperimentalHardForksEnabled" $ do
-    (off, offWarnings) <- getDataFileName gatedOff >>= parseConfigurationFiles
-    (on, onWarnings) <- getDataFileName gatedOn >>= parseConfigurationFiles
-    -- Nothing may mention the ignored file, by name or otherwise.
-    let mentions ws = [w | w <- map renderConfigWarning ws, "ijkstra" `isInfixOf` w]
-    case cliArgs [] of
-      Nothing -> assertFailure "could not build default CLI arguments"
-      Just cli -> do
-        offResolved <- resolved cli off
-        onResolved <- resolved cli on
-        expectOk $
-          case (experimentalGenesisConfig off, experimentalGenesisConfig on) of
-            (SNothing, SJust _)
-              | SNothing <- C.experimentalGenesisConfig offResolved
-              , SJust _ <- C.experimentalGenesisConfig onResolved
-              , null (mentions offWarnings)
-              , null (mentions onWarnings) ->
-                  Nothing
-            _ ->
-              Just $
-                "unexpected gating: off="
-                  <> show (isSJust (experimentalGenesisConfig off))
-                  <> " offResolved="
-                  <> show (isSJust (C.experimentalGenesisConfig offResolved))
-                  <> " on="
-                  <> show (isSJust (experimentalGenesisConfig on))
-                  <> " onResolved="
-                  <> show (isSJust (C.experimentalGenesisConfig onResolved))
-                  <> " offMentions="
-                  <> show (mentions offWarnings)
-                  <> " onMentions="
-                  <> show (mentions onWarnings)
- where
-  gatedOff = "test/examples/dijkstra-gated-off.json"
-  gatedOn = "test/examples/dijkstra-gated-on.json"
-  resolved cli cfg =
-    either (assertFailure . show) (pure . fst) (resolveConfiguration cli cfg)
-
--- | The other half of the gating: @ExperimentalHardForksEnabled: true@ without a
--- @DijkstraGenesisFile@ is rejected outright, as it is by @cardano-node@ (which
--- makes the genesis file a mandatory key of the block it parses only when the
--- flag is on). Enabling an era with no genesis to run it from is not a
--- configuration anyone meant to write.
---
--- The rejection is a resolution error, not a parse error, because
--- 'finalizeTesting' is where both keys are in hand; parsing the file on its own
--- still succeeds. The message is asserted on, not merely the failure: someone who
--- turned the flag on has to be able to fix their file from it, so it names both
--- keys.
-experimentalGenesisRequiredCase :: TestTree
-experimentalGenesisRequiredCase =
-  testCase "ExperimentalHardForksEnabled without a DijkstraGenesisFile is rejected" $ do
-    (cfg, _) <- getDataFileName fixture >>= parseConfigurationFiles
-    expectOk $ case cliArgs [] of
-      Nothing -> Just "could not build default CLI arguments"
-      Just cli -> case resolveConfiguration cli cfg of
-        Right _ -> Just "expected the configuration to be rejected, but it resolved"
-        Left err
-          | all (`isInfixOf` show err) named -> Nothing
-          | otherwise -> Just ("rejected, but with an unexpected message: " <> show err)
- where
-  fixture = "test/examples/dijkstra-gated-on-nofile.json"
-  -- The message has to name the flag, the key to add and its hash key.
-  named = ["ExperimentalHardForksEnabled", "DijkstraGenesisFile", "DijkstraGenesisHash"]
-
--- | The Byron genesis decodes (canonical JSON) and its hash checks out via the
--- ledger's reader. The expected hash is the real mainnet Byron genesis hash.
-byronGenesisDecodeCase :: TestTree
-byronGenesisDecodeCase =
-  testCase "test/examples/mainnet-byron-genesis.json (decodes + hash-checks via the ledger)" $ do
-    path <- getDataFileName "test/examples/mainnet-byron-genesis.json"
-    case hashFromTextAsHex (T.pack "5f20df933584822601f9e3f8c024eb5eb252fe8cefb24d1317dc3d432e940ebb") of
-      Nothing -> assertFailure "could not parse the expected Byron genesis hash"
-      Just expected -> do
-        res <- readByronGenesisConfig RequiresNoMagic expected path
-        expectOk (either (Just . ("Byron read failed: " <>)) (const Nothing) res)
-
--- | A configuration written without genesis hashes reads as a document, and
--- once its hashes are filled in it parses with every genesis file checked.
-refreshMissingHashesCase :: TestTree
-refreshMissingHashesCase =
-  testCase "refreshGenesisHashes fills in the genesis hashes a configuration leaves out" $
-    withEditFixtures $ \dir -> do
-      (document, _) <- configurationDocumentFromValue (editConfiguration [])
-      refreshed <- refreshGenesisHashes dir document
-      writeConfigurationDocument (dir </> "config.json") refreshed
-      expectEditHashes (dir </> "config.json")
-
--- | A configuration whose genesis hashes are out of date is rejected when
--- parsed, still reads as a document, and parses once its hashes are refreshed.
-refreshStaleHashesCase :: TestTree
-refreshStaleHashesCase =
-  testCase "refreshGenesisHashes replaces genesis hashes that are out of date" $
-    withEditFixtures $ \dir -> do
-      let file = dir </> "config.json"
-          stale = replicate 64 '0'
-      encodeFile file . editConfiguration $
-        [ (key, stale)
-        | key <-
-            [ "ByronGenesisHash"
-            , "ShelleyGenesisHash"
-            , "AlonzoGenesisHash"
-            , "ConwayGenesisHash"
-            , "DijkstraGenesisHash"
-            ]
-        ]
-      rejected <- try @SomeException (parseConfigurationFiles file)
-      assertBool "the out-of-date hashes are rejected" (either (const True) (const False) rejected)
-      (document, _) <- readConfigurationDocument file
-      refreshGenesisHashes dir document >>= writeConfigurationDocument file
-      expectEditHashes file
-
 -- | Writing a document and reading it back gives the same document.
 documentRoundTripCase :: TestTree
 documentRoundTripCase =
@@ -2318,75 +2301,6 @@ documentRoundTripCase =
       writeConfigurationDocument (dir </> "config.json") document
       (document', _) <- readConfigurationDocument (dir </> "config.json")
       assertBool "the document changed on the way" (document == document')
-
--- | Run an edit case in a fresh directory holding the genesis files
--- 'editConfiguration' names.
-withEditFixtures :: (FilePath -> IO a) -> IO a
-withEditFixtures k =
-  withSystemTempDirectory "cardano-config-edit" $ \dir -> do
-    mapM_
-      ( \file -> do
-          source <- getDataFileName ("test/examples" </> file)
-          copyFile source (dir </> file)
-      )
-      [ "mainnet-byron-genesis.json"
-      , "mainnet-shelley-genesis.json"
-      , "mainnet-alonzo-genesis.json"
-      , "mainnet-conway-genesis.json"
-      , "dijkstra-genesis.json"
-      ]
-    k dir
-
--- | A flat configuration naming the mainnet genesis files and the Dijkstra one,
--- with the given extra keys (hashes).
-editConfiguration :: [(String, String)] -> Value
-editConfiguration extra =
-  Object . KM.fromList $
-    [ (K.fromString k, String (T.pack v))
-    | (k, v) <-
-        [ ("ByronGenesisFile", "mainnet-byron-genesis.json")
-        , ("ShelleyGenesisFile", "mainnet-shelley-genesis.json")
-        , ("AlonzoGenesisFile", "mainnet-alonzo-genesis.json")
-        , ("ConwayGenesisFile", "mainnet-conway-genesis.json")
-        , ("DijkstraGenesisFile", "dijkstra-genesis.json")
-        ]
-          <> extra
-    ]
-      <> [(K.fromString "ExperimentalHardForksEnabled", Bool True)]
-
--- | The configuration parses, with every genesis file read and checked, and its
--- genesis hashes are the mainnet ones.
-expectEditHashes :: FilePath -> Assertion
-expectEditHashes file = do
-  (config, _) <- parseConfigurationFiles file
-  let protocol = protocolConfiguration config
-      hashText = T.unpack . hashToTextAsHex
-  assertBool "the Dijkstra genesis is read" (isSJust (experimentalGenesisConfig config))
-  mapM_
-    ( \(era, actual, expected) ->
-        assertBool (era <> " genesis hash: " <> actual) (actual == expected)
-    )
-    [
-      ( "Byron"
-      , hashText (C.hash (C.byronGenesisFile (byronGenesis protocol)))
-      , "5f20df933584822601f9e3f8c024eb5eb252fe8cefb24d1317dc3d432e940ebb"
-      )
-    ,
-      ( "Shelley"
-      , hashText (C.hash (shelleyGenesis protocol))
-      , "1a3be38bcbb7911969283716ad7aa550250226b76a61fc51cc9a9a35d9276d81"
-      )
-    ,
-      ( "Alonzo"
-      , hashText (C.hash (alonzoGenesis protocol))
-      , "7e94a15f55d1e82d10f09203fa1d40f8eede58fd8066542cf6566008068ed874"
-      )
-    ,
-      ( "Conway"
-      , hashText (C.hash (conwayGenesis protocol))
-      , "15a199f895e461ec0ffc6dd4e4028af28a492ab4e806d39cb674c88f7643ef62"
-      )
-    ]
 
 -- | The committed schemas under @schemas/@ (the whole configuration and one per
 -- component) must match the schema derived from the codecs, so the documented

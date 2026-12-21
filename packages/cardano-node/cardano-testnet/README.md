@@ -3,6 +3,38 @@
 `cardano-testnet` starts a local Cardano cluster: it generates the genesis files, keys and configuration for a set of nodes, starts the nodes, and keeps the cluster running until stopped.
 It is useful for testing custom cluster configurations locally.
 
+This is an approximate diagram of the dependencies among the different components:
+
+```mermaid
+stateDiagram-v2
+    ct: cardano-testnet
+    cn: cardano-node
+    cc: cardano-cli
+    ctr: cardano-tracer
+    rpc: cardano-rpc
+    tr: trace-dispatcher
+    ca: cardano-api
+    co: ouroboros-consensus
+    on: ouroboros-network
+    cl: cardano-ledger
+    p: plutus
+    ct --> cn
+    ct --> cc
+    ct --> ctr
+    cn --> ca
+    cn --> rpc
+    cn --> tr
+    cc --> ca
+    ctr --> tr
+    rpc --> ca
+    ca --> co
+    ca --> on
+    co --> on
+    co --> cl
+    ca --> cl
+    cl --> p
+```
+
 ## Getting cardano-testnet
 
 `cardano-testnet` ships with [cardano-node releases](https://github.com/IntersectMBO/cardano-node/releases): release archives contain the `cardano-testnet` binary alongside `cardano-node` and `cardano-cli`.
@@ -448,7 +480,18 @@ A pre-existing manifest from an earlier run in the same directory is deleted bef
 
 ### Status output
 
-`cardano-testnet status --json` prints the health of a testnet as a single JSON object: the state of the network, the exit code of the command, why there is no testnet (when there is none), the freshest tip, and the state and tip of every node, with the error of a node that did not answer.
+`cardano-testnet status --json` prints the health of a testnet as a single JSON object: the state of the network, the exit code of the command, why there is no testnet (when there is none), the freshest tip, where the chain is, and the state and tip of every node, with the error of a node that did not answer.
+Where the chain is means the era, the epoch, and the slot in the epoch of the freshest tip.
+The era is the one the nodes are in, so after a hard fork it differs from the era in the manifest.
+For every node, the output also has its two log files, how many blocks it is behind the node with the most blocks, and what is in its mempool.
+The table shows the same things: a `Chain:` line under the `Network:` line, the `BEHIND` and `MEMPOOL` columns, and the log files after the error of each node that did not answer.
+The node with the most blocks is also asked whether the tip of each other node is on its chain.
+Its name is in the `referenceNode` field.
+A node whose tip is not on that chain is on a fork: its `onLongestChain` field is `false`, and the table has a `Fork:` line that names it.
+This is only a warning: it does not change the state of the node, the state of the network, or the exit code.
+When several nodes have the most blocks but not the same tip, no chain is longer than the others: no node is asked, `referenceNode` and every `onLongestChain` are `null`, and the `Fork:` line names those nodes.
+The fork check is a snapshot: short forks come and go, so the next run can show something else.
+Each question to a node waits at most `--timeout` seconds, and the whole check takes at most twice that long.
 The exit code is 0 while the chain is producing blocks, even when some nodes are not healthy.
 A script that needs every node to be healthy can check the `status` field:
 

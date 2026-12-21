@@ -2,6 +2,7 @@
 {-# LANGUAGE DataKinds #-}
 {-# LANGUAGE FlexibleContexts #-}
 {-# LANGUAGE LambdaCase #-}
+{-# LANGUAGE RecordWildCards #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TypeApplications #-}
 {-# LANGUAGE TypeFamilies #-}
@@ -10,6 +11,7 @@
 module Test.Cardano.Ledger.Api.State.QuerySpec (spec) where
 
 import Cardano.Ledger.Api.Era
+import Cardano.Ledger.Api.Scripts (AlonzoEraScript)
 import Cardano.Ledger.Api.State.Query
 import Cardano.Ledger.BaseTypes
 import Cardano.Ledger.Binary (DecCBOR, EncCBOR)
@@ -42,7 +44,7 @@ import Data.Maybe (isNothing)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import qualified Data.VMap as VMap
-import Lens.Micro ((&), (.~), (^.))
+import Lens.Micro ((&), (.~), (<&>), (^.))
 import Paths_cardano_ledger_api (getDataFileName)
 import System.FilePath ((<.>), (</>))
 import Test.Cardano.Ledger.Api.Arbitrary ()
@@ -105,6 +107,7 @@ eraLedgerStateQueryGoldenSpec qname xs = describe qname $ do
 latestErasSpec ::
   forall era.
   ( ConwayEraGov era
+  , AlonzoEraScript era
   , Default (StashedAVVMAddresses era)
   , GovState era ~ ConwayGovState era
   , ConwayEraCertState era
@@ -610,7 +613,7 @@ queryStakePoolStateSpec =
   describe "GetStakePoolState" $
     prop "reports each requested pool state when it is registered" $
       \arbitraryPState network includeDelegators -> do
-        pState <- (psStakePoolsL . traverse . spsBlsKeyL) (const arbitrary) arbitraryPState
+        pState <- (psStakePoolsL . traverse . spsBlsKeyStateL) (const arbitrary) arbitraryPState
         let stakePools = psStakePools pState
         mPoolKeys <-
           oneof
@@ -627,7 +630,7 @@ queryStakePoolStateSpec =
             let stakePoolState = stakePools Map.! poolId
              in QueryResultStakePoolState
                   { qrspsVrf = sppVrf stakePoolParams
-                  , qrspsBlsKey = spsBlsKey stakePoolState
+                  , qrspsBlsKeyState = spsBlsKey stakePoolState <&> mkQueryResultBlsKeyState
                   , qrspsPledge = sppPledge stakePoolParams
                   , qrspsCost = sppCost stakePoolParams
                   , qrspsMargin = sppMargin stakePoolParams
@@ -643,4 +646,9 @@ queryStakePoolStateSpec =
                   , qrspsFutureStakePoolParams =
                       maybeToStrictMaybe $ Map.lookup poolId $ qpsrFutureStakePoolParams poolStateResult
                   }
+          mkQueryResultBlsKeyState BlsKeyState {..} =
+            QueryResultBlsKeyState
+              { qrbksKey = bksKey
+              , qrbksRegisteredIn = bksRegisteredIn
+              }
         pure @Gen $ result === expected

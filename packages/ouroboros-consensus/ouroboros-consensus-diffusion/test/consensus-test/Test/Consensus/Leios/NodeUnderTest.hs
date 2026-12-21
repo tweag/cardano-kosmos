@@ -14,7 +14,9 @@
 --
 -- The node's node-to-node applications and the versions it offers them at are
 -- built by the node's own 'mkNodeToNodeApps' and
--- 'mkNodeToNodeInitiatorResponderVersions', as a running node builds them.
+-- 'mkNodeToNodeInitiatorResponderVersions', as a running node builds them. Its
+-- node-to-client applications are built by the node's own 'NTC.mkApps', over
+-- typed messages rather than bytes.
 --
 -- Everything outside the node is the test's: the environment runs the other
 -- end of each of the node's connections itself.
@@ -22,6 +24,7 @@ module Test.Consensus.Leios.NodeUnderTest
   ( Blk
   , NodeUnderTest (..)
   , NodeUnderTestConfig (..)
+  , NodeToClientApps
   , NodeVersions
   , PeerAddr (..)
   , Seeds (..)
@@ -30,6 +33,8 @@ module Test.Consensus.Leios.NodeUnderTest
   , decodePeerAddr
   , encodePeerAddr
   , nodeVersionData
+  , nodeSystemTime
+  , slotOnset
   , defaultNodeUnderTestConfig
   , maxEbBodySize
   , withJumpingNode
@@ -40,6 +45,7 @@ module Test.Consensus.Leios.NodeUnderTest
   , withNodeOver
   , withNodeOverDBs
   , withNodeOverDBsAfterUncleanShutdown
+  , withNodeTracers
   , withNodeUnderTest
   ) where
 
@@ -47,7 +53,6 @@ import Cardano.Crypto.Leios (LeiosCommittee)
 import Cardano.Ledger.BaseTypes (Milliseconds32 (..), UnitInterval, knownNonZeroBounded)
 import Cardano.Network.Diffusion.Configuration
   ( defaultChainSyncIdleTimeout
-  , defaultTxSubmissionLogicVersion
   )
 import Cardano.Network.NodeToNode.Version
   ( DiffusionMode (..)
@@ -74,11 +79,14 @@ import Data.Proxy (Proxy (..))
 import Data.Set (Set)
 import qualified Data.Set as Set
 import qualified Network.Mux as Mux
-import Ouroboros.Consensus.Block (SlotNo, WithOrigin (..), blockSlot, getHeader)
+import Network.TypedProtocol.Codec (AnyMessage)
+import qualified Network.TypedProtocol.Stateful.Codec as Stateful
+import Ouroboros.Consensus.Block (Point, SlotNo (..), WithOrigin (..), blockSlot, getHeader)
 import Ouroboros.Consensus.BlockchainTime
   ( BackoffDelay (..)
   , BlockchainTime
   , HardForkBlockchainTimeArgs (..)
+  , RelativeTime (..)
   , SystemTime
   , hardForkBlockchainTime
   , slotLengthFromSec
@@ -95,6 +103,8 @@ import Ouroboros.Consensus.Config.SupportsNode (getNetworkMagic, getSystemStart)
 import qualified Ouroboros.Consensus.HardFork.History as HardFork
 import Ouroboros.Consensus.HeaderValidation (certRbInfo)
 import Ouroboros.Consensus.Ledger.Extended (ledgerState)
+import Ouroboros.Consensus.Ledger.Query (Query)
+import Ouroboros.Consensus.Ledger.SupportsMempool (ApplyTxErr, GenTxId, LocalTxMonitorTx)
 import Ouroboros.Consensus.Leios.Acquisitions (LeiosAcquisitions, newLeiosAcquisitions)
 import Ouroboros.Consensus.Leios.Cert (LeiosClaim)
 import Ouroboros.Consensus.Leios.NewValidClaims (NewLeiosValidClaims (..), mkNewLeiosValidClaims)
@@ -110,9 +120,11 @@ import Ouroboros.Consensus.MiniProtocol.LeiosNotify.Client.Announcements.Validat
   ( LeiosAnnouncementAgeLimits
   , defaultLeiosAnnouncementAgeLimits
   )
+import qualified Ouroboros.Consensus.Network.NodeToClient as NTC
 import qualified Ouroboros.Consensus.Network.NodeToNode as NTN
 import Ouroboros.Consensus.Node
-  ( delaySnapshotsOnceCaughtUp
+  ( TxSubmissionLogic (..)
+  , delaySnapshotsOnceCaughtUp
   , mkNodeKernelArgs
   , mkNodeToNodeApps
   , mkNodeToNodeInitiatorResponderVersions
@@ -135,6 +147,7 @@ import Ouroboros.Consensus.Node.Tracers (Tracers, nullTracers)
 import Ouroboros.Consensus.NodeKernel
   ( NodeKernel
   , NodeKernelArgs (..)
+  , PreparationLeadSlots (..)
   , initNodeKernel
   )
 import Ouroboros.Consensus.Storage.ChainDB.API (ChainDB)
@@ -144,6 +157,7 @@ import qualified Ouroboros.Consensus.Storage.ChainDB.Impl.Args as ChainDB
 import Ouroboros.Consensus.Storage.LedgerDB.V2.InMemory (mkInMemoryArgs)
 import Ouroboros.Consensus.Storage.LeiosDB (LeiosDbHandle, newLeiosDBInMemory)
 import Ouroboros.Consensus.Util.IOLike
+import Ouroboros.Network.Block (Serialised, Tip)
 import Ouroboros.Network.ConnectionId (ConnectionId)
 import qualified Ouroboros.Network.Diffusion.Policies as Diffusion
 import Ouroboros.Network.Hashable (mkUnsafeSalt)
@@ -153,7 +167,12 @@ import Ouroboros.Network.PeerSelection.Governor.Types
   )
 import Ouroboros.Network.PeerSelection.PeerMetric (newPeerMetric)
 import Ouroboros.Network.PeerSelection.PeerSharing (PeerSharing (..))
+import Ouroboros.Network.Protocol.ChainSync.Type (ChainSync)
 import Ouroboros.Network.Protocol.Handshake.Version (Versions)
+import Ouroboros.Network.Protocol.LocalStateQuery.Type (LocalStateQuery)
+import qualified Ouroboros.Network.Protocol.LocalStateQuery.Type as LocalStateQuery
+import Ouroboros.Network.Protocol.LocalTxMonitor.Type (LocalTxMonitor)
+import Ouroboros.Network.Protocol.LocalTxSubmission.Type (LocalTxSubmission)
 import Ouroboros.Network.TxSubmission.Inbound.V1 (TxSubmissionInitDelay (..))
 import System.FS.API (SomeHasFS (..))
 import System.FS.API.Types (mkFsPath)
@@ -226,6 +245,7 @@ data NodeUnderTest m = NodeUnderTest
   , nodeTopLevelConfig :: TopLevelConfig Blk
   , nodeKernel :: NodeKernel m PeerAddr (ConnectionId ()) Blk
   , nodeApps :: BlockNodeToNodeVersion Blk -> NodeApps m
+  , nodeToClientApps :: NodeToClientApps m
   , nodeVersions :: NodeVersions m
   , nodeSeeds :: Seeds StdGen
   , nodeLeiosAcquisitions :: LeiosAcquisitions m
@@ -287,6 +307,18 @@ type NodeApps m =
     ByteString
     ByteString
     NodeToNodeInitiatorResult
+    ()
+
+-- | The node's node-to-client applications, at every mini-protocol's typed
+-- messages ('NTC.identityCodecs').
+type NodeToClientApps m =
+  NTC.Apps
+    m
+    (ConnectionId ())
+    (AnyMessage (ChainSync (Serialised Blk) (Point Blk) (Tip Blk)))
+    (AnyMessage (LocalTxSubmission (GenTx Blk) (ApplyTxErr Blk)))
+    (Stateful.AnyMessage (LocalStateQuery Blk (Point Blk) (Query Blk)) LocalStateQuery.State)
+    (AnyMessage (LocalTxMonitor (GenTxId Blk) (LocalTxMonitorTx Blk) SlotNo))
     ()
 
 -- | The node's node-to-node applications for each version it supports, as it
@@ -405,7 +437,8 @@ withNodeUnderTest cfg tracers nodeDBs leiosDB body = do
               genesisArgs
               DiffusionPipeliningOn
               Nothing
-              defaultTxSubmissionLogicVersion
+              TxSubmissionLogicV1
+              OneSlotBefore
               NoTxSubmissionInitDelay
         kernel <- initNodeKernel kernelArgs
         peerMetrics <- newPeerMetric Diffusion.peerMetricsConfiguration
@@ -427,6 +460,8 @@ withNodeUnderTest cfg tracers nodeDBs leiosDB body = do
             , nodeTopLevelConfig = topLevelConfigOf cfg
             , nodeKernel = kernel
             , nodeApps = apps
+            , nodeToClientApps =
+                NTC.mkApps kernel NTC.nullTracers NTC.identityCodecs (NTC.mkHandlers kernelArgs kernel)
             , nodeVersions =
                 mkNodeToNodeInitiatorResponderVersions
                   (featureFlags kernelArgs)
@@ -466,6 +501,21 @@ withNodeForecastingOnly range body = do
   withNodeUnderTest
     (forecastingOnly testCommittee testQuorumStakeThreshold range)
     nullTracers
+    nodeDBs
+    leiosDB
+    body
+
+-- | 'withNode', but with these tracers.
+withNodeTracers ::
+  Tracers (IOSim s) (ConnectionId PeerAddr) (ConnectionId ()) Blk ->
+  (NodeUnderTest (IOSim s) -> IOSim s a) ->
+  IOSim s a
+withNodeTracers tracers body = do
+  nodeDBs <- emptyNodeDBs
+  leiosDB <- newLeiosDBInMemory
+  withNodeUnderTest
+    (forecastingOnly testCommittee testQuorumStakeThreshold 100000)
+    tracers
     nodeDBs
     leiosDB
     body
@@ -544,6 +594,7 @@ forecastingOnly committee quorumStakeThreshold range =
             , llvVotePeriod = Milliseconds32 4000
             , llvDiffusionPeriod = Milliseconds32 1000
             , llvMaxEbBodySize = maxEbBodySize
+            , llvMaxTxSize = maxBound
             , llvMaxEbTxsSize = maxEbBodySize
             }
       }
@@ -598,6 +649,10 @@ topLevelConfigOf NodeUnderTestConfig{nodeConfigSecurityParam, nodeConfigLedger} 
 mountedIn :: StrictTMVar (IOSim s) MockFS -> ChainDB.RelativeMountPoint -> SomeHasFS (IOSim s)
 mountedIn mockFS (ChainDB.RelativeMountPoint path) =
   SomeHasFS $ subdirectoryHasFS (mkFsPath [path]) (simHasFS mockFS)
+
+-- | The wall-clock onset of the slot on 'nodeSystemTime': slots last a second.
+slotOnset :: SlotNo -> RelativeTime
+slotOnset = RelativeTime . fromIntegral . unSlotNo
 
 -- | The node's wall clock, from its block's system start, as a running node's.
 nodeSystemTime :: SystemTime (IOSim s)

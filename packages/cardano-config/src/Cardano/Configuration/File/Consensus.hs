@@ -22,8 +22,14 @@ data ConsensusMode
   | GenesisMode GenesisConfigFlags
   deriving (Generic, Show)
 
--- | In which mode should the node run.
-newtype ConsensusConfiguration f = ConsensusConfiguration {getConsensusConfiguration :: f ConsensusMode}
+-- | In which mode the node runs, and how it forges.
+data ConsensusConfiguration f = ConsensusConfiguration
+  { getConsensusConfiguration :: f ConsensusMode
+  -- ^ In which mode the node runs.
+  , preparedForging :: f Bool
+  -- ^ Whether the node starts preparing a block one slot before a slot it
+  -- leads.
+  }
 
 deriving instance Show (ConsensusConfiguration StrictMaybe)
 deriving instance Show (ConsensusConfiguration Identity)
@@ -53,8 +59,17 @@ consensusModeNameCodec =
 -- them in any other case is rejected rather than silently dropped.
 instance HasCodec (ConsensusConfiguration StrictMaybe) where
   codec =
-    bimapCodec toConfig fromConfig $
-      object "ConsensusConfiguration" $
+    object "ConsensusConfiguration" $
+      ConsensusConfiguration
+        <$> consensusModeObjectCodec .= getConsensusConfiguration
+        <*> optionalFieldStrict
+          "PreparedForging"
+          "Whether the node starts preparing a block one slot before a slot it leads"
+          .= preparedForging
+   where
+    consensusModeObjectCodec :: JSONObjectCodec (StrictMaybe ConsensusMode)
+    consensusModeObjectCodec =
+      bimapCodec toMode fromMode $
         (,)
           <$> optionalFieldWith
             "ConsensusMode"
@@ -62,19 +77,17 @@ instance HasCodec (ConsensusConfiguration StrictMaybe) where
             "Which consensus mode to run (PraosMode or GenesisMode)"
             .= fst
           <*> optionalField "LowLevelGenesisOptions" "Low-level Genesis tuning (GenesisMode only)" .= snd
-   where
-    toConfig ::
+    toMode ::
       (Maybe ConsensusModeName, Maybe GenesisConfigFlags) ->
-      Either String (ConsensusConfiguration StrictMaybe)
-    toConfig (Just GenesisModeName, mflags) =
-      Right (ConsensusConfiguration (SJust (GenesisMode (fromMaybe def mflags))))
-    toConfig (_, Just _) =
+      Either String (StrictMaybe ConsensusMode)
+    toMode (Just GenesisModeName, mflags) = Right (SJust (GenesisMode (fromMaybe def mflags)))
+    toMode (_, Just _) =
       Left "LowLevelGenesisOptions is only valid when ConsensusMode is GenesisMode"
-    toConfig (Nothing, Nothing) = Right (ConsensusConfiguration SNothing)
-    toConfig (Just PraosModeName, Nothing) = Right (ConsensusConfiguration (SJust PraosMode))
-    fromConfig (ConsensusConfiguration SNothing) = (Nothing, Nothing)
-    fromConfig (ConsensusConfiguration (SJust PraosMode)) = (Just PraosModeName, Nothing)
-    fromConfig (ConsensusConfiguration (SJust (GenesisMode flags))) = (Just GenesisModeName, Just flags)
+    toMode (Nothing, Nothing) = Right SNothing
+    toMode (Just PraosModeName, Nothing) = Right (SJust PraosMode)
+    fromMode SNothing = (Nothing, Nothing)
+    fromMode (SJust PraosMode) = (Just PraosModeName, Nothing)
+    fromMode (SJust (GenesisMode flags)) = (Just GenesisModeName, Just flags)
 
 -- | Configuration options for Genesis parameters
 data GenesisConfigFlags = GenesisConfigFlags

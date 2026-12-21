@@ -22,6 +22,7 @@ import Cardano.Crypto.DSIGN (
   DSIGNAlgorithm,
   VerKeyDSIGN,
  )
+import Cardano.Crypto.Leios (unLeiosVerificationKey)
 import Cardano.Ledger.Address
 import Cardano.Ledger.BaseTypes
 import Cardano.Ledger.Binary (rawEncodeFixedSized)
@@ -30,6 +31,7 @@ import Cardano.Ledger.Coin
 import Cardano.Ledger.Compactible (fromCompact)
 import Cardano.Ledger.Core
 import Cardano.Ledger.Credential
+import Cardano.Ledger.Genesis (NoGenesis)
 import Cardano.Ledger.HKD
 import Cardano.Ledger.Keys
 import Cardano.Ledger.MemoBytes
@@ -39,6 +41,7 @@ import Cardano.Ledger.State
 import Cardano.Ledger.TxIn
 import Cardano.Slotting.Slot (SlotInterval (..))
 import Data.Functor.Identity
+import Data.Proxy (Proxy (..))
 import qualified Data.TreeDiff.OMap as OMap
 import GHC.TypeLits
 import Prettyprinter
@@ -135,8 +138,15 @@ instance
         [ ("pwcProtocolVersion", toExpr pwcProtocolVersion)
         , ("pwcScript", toExpr (plutusRunnableScriptHash pwcScript))
         , ("pwcExUnits", toExpr pwcExUnits)
-        , ("pwcCostModel", toExpr pwcCostModel)
+        , ("pwcLanguageCostModel", toExpr pwcLanguageCostModel)
         ]
+
+instance PlutusLanguage l => ToExpr (LanguageCostModel l) where
+  toExpr costModel =
+    App
+      ("LanguageCostModel " <> show (plutusLanguage (Proxy @l)))
+      [ toExpr (languageCostModelParams costModel)
+      ]
 
 -- MemoBytes
 instance ToExpr t => ToExpr (MemoBytes t)
@@ -182,6 +192,12 @@ instance ToExpr UnitInterval where
   toExpr = toExpr . unboundRational
 
 instance ToExpr NonNegativeInterval where
+  toExpr = toExpr . unboundRational
+
+instance ToExpr PositiveInterval where
+  toExpr = toExpr . unboundRational
+
+instance ToExpr PositiveUnitInterval where
   toExpr = toExpr . unboundRational
 
 instance ToExpr Network
@@ -302,6 +318,9 @@ instance ToExpr (Datum era) where
   toExpr (DatumHash x) = App "DatumHash" [toExpr x]
   toExpr (Datum bd) = App "Datum" [toExpr bd]
 
+instance ToExpr (LeiosVerificationKey pp) where
+  toExpr = toExpr . unLeiosVerificationKey
+
 -- EpochBoundary
 instance ToExpr LeiosSeat where
   toExpr (LeiosSeat w vk) =
@@ -351,9 +370,6 @@ instance ToExpr TxOutSource
 instance ToExpr a => ToExpr (NonZero a) where
   toExpr x = App "NonZero" [toExpr $ unNonZero x]
 
-instance ToExpr PositiveInterval where
-  toExpr = toExpr . unboundRational
-
 instance (ToExpr h, ToExpr (BlockBody era)) => ToExpr (Block h era)
 
 instance ToExpr TestBlockHeader
@@ -364,3 +380,5 @@ instance ToExpr EbAnnouncement
 
 instance ToExpr (Tx TopTx era) => ToExpr (MempoolTx era) where
   toExpr (UnsafeMkMempoolTx tx) = App "UnsafeMkMempoolTx" [toExpr tx]
+
+instance ToExpr (NoGenesis era)

@@ -17,6 +17,7 @@ import Cardano.Ledger.Hashes (HASH)
 import qualified Codec.CBOR.Encoding as CBOR
 import qualified Codec.CBOR.Read as CBOR
 import qualified Codec.CBOR.Write as CBOR
+import Control.Monad.Except (runExcept)
 import Data.Bits (shiftL, shiftR, (.|.))
 import qualified Data.ByteString as BS
 import Data.ByteString.Lazy (ByteString)
@@ -24,11 +25,11 @@ import qualified Data.ByteString.Lazy as BSL
 import qualified Data.ByteString.Short as SBS
 import Data.Containers.ListUtils (nubOrd)
 import Data.Functor ((<&>))
-import Data.List (inits, sort, tails)
+import qualified Data.IntSet.NonEmpty as NEIntSet
 import Data.Maybe (isJust)
 import Data.Proxy (Proxy (..))
 import qualified Data.Vector.Strict as V
-import Data.Word (Word16, Word32, Word64, Word8)
+import Data.Word (Word32, Word64, Word8)
 import Network.TypedProtocol.Codec
   ( ActiveState
   , Codec
@@ -75,7 +76,6 @@ import Test.Tasty.QuickCheck
   , counterexample
   , elements
   , forAllShrink
-  , listOf
   , listOf1
   , oneof
   , shrink
@@ -105,6 +105,12 @@ tests =
             decodeMsgLeiosBlockTxsViaLeiosFetchCodec
               (definite [txsKey, indefinite (twoTxs <> [encodeLeiosTx txA])])
               >>= (@?= Nothing)
+        , testCase "rejects a definite empty tx list" $
+            decodeMsgLeiosBlockTxsViaLeiosFetchCodec (definite [txsKey, definite []])
+              >>= (@?= Nothing)
+        , testCase "rejects an indefinite empty tx list" $
+            decodeMsgLeiosBlockTxsViaLeiosFetchCodec (definite [txsKey, indefinite []])
+              >>= (@?= Nothing)
         , testCase "rejects an indefinite message with an extra field" $
             decodeMsgLeiosBlockTxsViaLeiosFetchCodec (indefinite [txsKey, definite twoTxs, CBOR.encodeWord 0])
               >>= (@?= Nothing)
@@ -114,17 +120,17 @@ tests =
         , testCase "an endorser block CBOR-in-CBOR" $
             decodeMsgLeiosBlockViaLeiosFetchCodec (definite [CBOR.encodeWord 2, cborInCbor (snd oneRefEb)])
               >>= (@?= Just (serialised (snd oneRefEb)))
-        , testCase "a definite bitmaps map" $
+        , testCase "a definite chunk map" $
             decodeMsgLeiosBlockTxsRequestViaLeiosFetchCodec
-              (definite [txsRequestKey, somePoint, definiteMap [bitmap0]])
-              >>= (@?= Just (fst onePoint, [(0, 1)]))
-        , testCase "an indefinite bitmaps map" $
+              (definite [txsRequestKey, somePoint, definiteMap [chunk0]])
+              >>= (@?= Just (fst onePoint, oneTxsBitmap))
+        , testCase "an indefinite chunk map" $
             decodeMsgLeiosBlockTxsRequestViaLeiosFetchCodec
-              (definite [txsRequestKey, somePoint, indefiniteMap [bitmap0]])
-              >>= (@?= Just (fst onePoint, [(0, 1)]))
-        , testCase "rejects indefinite bitmaps past the bound" $
+              (definite [txsRequestKey, somePoint, indefiniteMap [chunk0]])
+              >>= (@?= Just (fst onePoint, oneTxsBitmap))
+        , testCase "rejects a chunk index past the bound" $
             decodeMsgLeiosBlockTxsRequestViaLeiosFetchCodec
-              (definite [txsRequestKey, somePoint, indefiniteMap [bitmap0, bitmap1]])
+              (definite [txsRequestKey, somePoint, indefiniteMap [chunk0, chunkPastBound]])
               >>= (@?= Nothing)
         ]
     , testGroup
@@ -252,8 +258,8 @@ distinctTxHash i = UnsafeHash $ SBS.pack $ replicate 28 0 <> [fromIntegral (i `s
 -- endorser block names those references, and keeps, sizes and hashes exactly
 -- those bytes, as 'hashSerialisedEndorserBlock' hashes them undecoded.
 --
--- The encodings vary whether the map is definite or indefinite, whether each
--- hash is definite or in chunks, and the width of every head.
+-- The encodings vary whether the map is definite or indefinite, and the width
+-- of every head.
 --
 -- TODO Maybe upstream some of this test and/or reuse some upstream components.
 -- It's good to be self-contained, focused, and exhaustive, but that's in
@@ -282,19 +288,9 @@ data EbBytesRecipe = EbBytesRecipe Framing [RefRecipe]
 data Framing = Definite ArgBytes | Indefinite
   deriving Show
 
--- | A reference: its tx hash with the framing of that byte string, and its tx
--- size with the width of that head.
-data RefRecipe = RefRecipe (TxHash, BytesFraming) (BytesSize, ArgBytes)
-  deriving Show
-
--- | A byte string: definite, its head of at least this width, or indefinite,
--- in chunks of these lengths, each with its head of at least this width.
---
--- TODO Dijkstra's decoders accept indefinite-length byte strings, but that
--- support will be revoked before Dijkstra ships. This test will then fail on
--- 'Chunks', and we deliberately leave it to whoever integrates that ledger
--- change to remove 'Chunks' and its branches from this recipe.
-data BytesFraming = DefiniteBytes ArgBytes | Chunks [(Word16, ArgBytes)]
+-- | A reference: its tx hash with the width of that byte string's head, and
+-- its tx size with the width of that head.
+data RefRecipe = RefRecipe (TxHash, ArgBytes) (BytesSize, ArgBytes)
   deriving Show
 
 -- | The fewest bytes a CBOR head spends on its argument after its first byte.
@@ -309,7 +305,7 @@ genEbBytesRecipe = do
  where
   genRef hash =
     RefRecipe
-      <$> ((,) (UnsafeHash (SBS.pack hash)) <$> genBytesFraming)
+      <$> ((,) (UnsafeHash (SBS.pack hash)) <$> genArgBytes)
       <*> ((,) <$> genTxSize <*> genArgBytes)
 
   genTxSize :: Gen Word32
@@ -317,50 +313,24 @@ genEbBytesRecipe = do
 
   genFraming = oneof [Definite <$> genArgBytes, pure Indefinite]
 
-  genBytesFraming = oneof [DefiniteBytes <$> genArgBytes, Chunks <$> genChunks]
-
-  -- The 32 bytes of a hash, cut at some points along them. Cuts may coincide
-  -- or fall at either end, leaving empty chunks.
-  genChunks = do
-    cuts <- sort <$> listOf (choose (0, 32))
-    traverse (\len -> (,) len <$> genArgBytes) $ zipWith (-) (cuts <> [32]) (0 : cuts)
-
   genArgBytes = elements [minBound .. maxBound]
 
 -- | Drop references, but keep one, since the decoder rejects an empty map;
--- shrink each tx size; narrow each head; make the map or a hash definite; and
--- join adjacent chunks. The hashes stay as they are, so they stay distinct.
+-- shrink each tx size; narrow each head; and make the map definite. The hashes
+-- stay as they are, so they stay distinct.
 shrinkEbBytesRecipe :: EbBytesRecipe -> [EbBytesRecipe]
 shrinkEbBytesRecipe (EbBytesRecipe ebFraming refs) =
   [EbBytesRecipe ebFraming' refs | ebFraming' <- shrinkFraming ebFraming]
     <> [EbBytesRecipe ebFraming refs' | refs' <- shrinkList shrinkRef refs, not (null refs')]
  where
-  shrinkRef (RefRecipe (hash, hashFraming) (size, sizeWidth)) =
-    [RefRecipe (hash, hashFraming') (size, sizeWidth) | hashFraming' <- shrinkBytesFraming hashFraming]
-      <> [RefRecipe (hash, hashFraming) (size', sizeWidth) | size' <- shrink size]
-      <> [RefRecipe (hash, hashFraming) (size, sizeWidth') | sizeWidth' <- shrinkArgBytes sizeWidth]
+  shrinkRef (RefRecipe (hash, hashWidth) (size, sizeWidth)) =
+    [RefRecipe (hash, hashWidth') (size, sizeWidth) | hashWidth' <- shrinkArgBytes hashWidth]
+      <> [RefRecipe (hash, hashWidth) (size', sizeWidth) | size' <- shrink size]
+      <> [RefRecipe (hash, hashWidth) (size, sizeWidth') | sizeWidth' <- shrinkArgBytes sizeWidth]
 
   shrinkFraming = \case
     Indefinite -> [Definite minBound]
     Definite w -> Definite <$> shrinkArgBytes w
-
-  -- A definite byte string can only narrow its head. Chunks can become the
-  -- definite byte string with the narrowest head, join two neighbours into one
-  -- chunk with the narrower of their heads, or narrow one chunk's head.
-  shrinkBytesFraming = \case
-    DefiniteBytes w -> DefiniteBytes <$> shrinkArgBytes w
-    Chunks chunks ->
-      DefiniteBytes minBound
-        : [ Chunks (pre <> [(len1 + len2, min w1 w2)] <> post)
-          | (pre, (len1, w1) : (len2, w2) : post) <- splits chunks
-          ]
-          <> [ Chunks (pre <> [(len, w')] <> post)
-             | (pre, (len, w) : post) <- splits chunks
-             , w' <- shrinkArgBytes w
-             ]
-
-  -- Every way to cut the list in two.
-  splits xs = zip (inits xs) (tails xs)
 
   shrinkArgBytes w = takeWhile (< w) [minBound .. w]
 
@@ -368,18 +338,12 @@ ebRecipeBytes :: EbBytesRecipe -> BS.ByteString
 ebRecipeBytes (EbBytesRecipe framing refs) =
   framedBytes 5 framing (length refs) $ foldMap refBytes refs
  where
-  refBytes (RefRecipe (hash, hashFraming) (size, sizeWidth)) =
-    hashBytes hashFraming (hashToBytes hash) <> headBytes 0 sizeWidth (fromIntegral size)
-
-  hashBytes hashFraming bytes = case hashFraming of
-    DefiniteBytes w -> headBytes 2 w (fromIntegral (BS.length bytes)) <> bytes
-    Chunks chunks -> BS.singleton 0x5f <> chunksBytes bytes chunks <> BS.singleton 0xff
-
-  chunksBytes bytes = \case
-    [] -> BS.empty
-    (len, w) : chunks ->
-      let (chunk, rest) = BS.splitAt (fromIntegral len) bytes
-       in headBytes 2 w (fromIntegral len) <> chunk <> chunksBytes rest chunks
+  refBytes (RefRecipe (hash, hashWidth) (size, sizeWidth)) =
+    headBytes 2 hashWidth (fromIntegral (BS.length bytes))
+      <> bytes
+      <> headBytes 0 sizeWidth (fromIntegral size)
+   where
+    bytes = hashToBytes hash
 
 ebRecipeReferences :: EbBytesRecipe -> [(TxHash, BytesSize)]
 ebRecipeReferences (EbBytesRecipe _ refs) = [(hash, size) | RefRecipe (hash, _) (size, _) <- refs]
@@ -433,13 +397,18 @@ decodeViaLeiosFetchCodec stok enc = do
       ByteString
   codec =
     codecLeiosFetch
-      2
+      codecMaxTxs
       encodeLeiosPoint
       decodeLeiosPoint
       encodeSerialisedEndorserBlock
       decodeSerialisedEndorserBlock
       encodeLeiosTx
       decodeLeiosTx
+
+-- | The codec's @maxTxs@: rounds up to the txs bitmap's one 64-bit chunk, so
+-- a chunk index above 0 is past the bound.
+codecMaxTxs :: Int
+codecMaxTxs = 2
 
 decodeMsgLeiosBlockTxsViaLeiosFetchCodec :: CBOR.Encoding -> IO (Maybe [LeiosTx])
 decodeMsgLeiosBlockTxsViaLeiosFetchCodec enc =
@@ -451,13 +420,12 @@ decodeMsgLeiosBlockViaLeiosFetchCodec enc =
   decodeViaLeiosFetchCodec SingBlock enc
     <&> fmap (\case SomeMessage (MsgLeiosBlock eb) -> eb)
 
--- | Decode a 'MsgLeiosBlockTxsRequest'. The codec's bound of two txs admits one
--- bitmap entry.
+-- | Decode a 'MsgLeiosBlockTxsRequest'.
 decodeMsgLeiosBlockTxsRequestViaLeiosFetchCodec ::
-  CBOR.Encoding -> IO (Maybe (LeiosPoint, TxBitmaps))
+  CBOR.Encoding -> IO (Maybe (LeiosPoint, TxsBitmap))
 decodeMsgLeiosBlockTxsRequestViaLeiosFetchCodec enc =
   decodeViaLeiosFetchCodec SingIdle enc <&> \case
-    Just (SomeMessage (MsgLeiosBlockTxsRequest p bitmaps)) -> Just (p, bitmaps)
+    Just (SomeMessage (MsgLeiosBlockTxsRequest p txsBitmap)) -> Just (p, txsBitmap)
     _ -> Nothing
 
 decodeMsgLeiosBlockRequestViaLeiosFetchCodec :: CBOR.Encoding -> IO (Maybe LeiosPoint)
@@ -473,10 +441,22 @@ txsRequestKey = CBOR.encodeWord 3
 somePoint :: CBOR.Encoding
 somePoint = encodeLeiosPoint (fst onePoint)
 
--- | Bitmap entries naming the last tx of the first and of the second run of 64.
-bitmap0, bitmap1 :: CBOR.Encoding
-bitmap0 = CBOR.encodeWord16 0 <> CBOR.encodeWord64 1
-bitmap1 = CBOR.encodeWord16 1 <> CBOR.encodeWord64 1
+-- | A chunk entry naming the bitmap's second tx: eight bytes, 0x40 first.
+-- 'codecMaxTxs' of 2 rounds up to a single, full 64-bit chunk (index 0).
+chunk0 :: CBOR.Encoding
+chunk0 = CBOR.encodeWord16 0 <> CBOR.encodeBytes (BS.pack (0x40 : replicate 7 0))
+
+-- | A chunk entry just past the bitmap's last chunk index: with 'codecMaxTxs'
+-- of 2 rounded up to one 64-bit chunk, chunk index 0 is the only valid one,
+-- so index 1 is past the bound.
+chunkPastBound :: CBOR.Encoding
+chunkPastBound =
+  CBOR.encodeWord16 1 <> CBOR.encodeBytes (BS.pack (0x40 : replicate 7 0))
+
+-- | What 'chunk0' decodes to: the bitmap naming offset 1.
+oneTxsBitmap :: TxsBitmap
+oneTxsBitmap =
+  either (error . show) id $ runExcept $ txsBitmapFromTxIndices codecMaxTxs (NEIntSet.singleton 1)
 
 txsKey :: CBOR.Encoding
 txsKey = CBOR.encodeWord 4

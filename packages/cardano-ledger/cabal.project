@@ -16,7 +16,7 @@ source-repository-package
   subdir: hs
   -- !WARNING!:
   -- MAKE SURE THIS POINTS TO A COMMIT IN `*-artifacts` BEFORE MERGE!
-  tag: fc41b0f836b5d33a3c83312d19fd30c7e9b2d3b2
+  tag: 5ae5e9eb6c3a0eae9f7b27847cddd23ac5eacf54
 
 source-repository-package
   type: git
@@ -27,8 +27,8 @@ source-repository-package
 -- NOTE: If you would like to update the above,
 -- see CONTRIBUTING.md#to-update-the-referenced-agda-ledger-spec
 index-state:
-  , hackage.haskell.org 2026-09-02T14:05:07Z
-  , cardano-haskell-packages 2026-10-16T13:16:21Z
+  , hackage.haskell.org 2026-12-18T14:44:32Z
+  , cardano-haskell-packages 2026-12-17T19:38:43Z
 
 packages:
   -- == Byron era ==

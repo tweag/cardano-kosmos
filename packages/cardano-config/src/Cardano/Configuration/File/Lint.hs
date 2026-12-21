@@ -49,6 +49,11 @@ data ConfigWarning
     -- @Configuration@ envelope and inside it. The value inside @Configuration@ (the
     -- canonical location) is kept and the top-level one is dropped.
     EnvelopeKeyCollision Text
+  | -- | While migrating, a key appeared both flat, at the top level or directly
+    -- inside @Configuration@, and inside the section it belongs to (the section
+    -- first, then the key). The value inside the section (the canonical
+    -- location) is kept and the flat one is dropped.
+    SectionKeyCollision Text Text
   | -- | A consistency check of warning severity did not hold on the resolved
     -- configuration (e.g. the Mithril snapshot policy under the V2LSM backend
     -- without an @LSMExportPath@). The configuration is still accepted; the
@@ -87,6 +92,13 @@ renderConfigWarning = \case
       <> T.unpack key
       <> "\" appears both at the top level and inside Configuration; "
       <> "keeping the value inside Configuration"
+  SectionKeyCollision section key ->
+    "the key \""
+      <> T.unpack key
+      <> "\" appears both on its own and inside the "
+      <> T.unpack section
+      <> " section; keeping the value inside "
+      <> T.unpack section
   ConsistencyWarning msg -> msg
 
 -- | All warnings for an (unwrapped) configuration object.

@@ -92,6 +92,14 @@ It is recommended to use [`nix`](https://nixos.org/download.html) for building e
 
 Haskell files can be built with [`cabal`](https://www.haskell.org/cabal/) inside of a nix shell, which can be entered by invoking `nix develop` from the root directory.
 
+If you don't use `nix`, we recommend running the following command manually, once, after the initial clone of the repo, to set up a few quality-of-life features in `git`:
+
+```bash
+git config set --fixed-value --value=../.gitconfig include.path ../.gitconfig
+```
+
+If you do use `nix`, this will be done by the `shellHook` the first time you use `nix develop`.
+
 ## Nix Cache
 
 When using `nix` it is recommended that you setup the cache, so that it can
@@ -108,7 +116,7 @@ nix.settings = {
     "https://cache.iog.io"
   ];
   trusted-public-keys = [
-    "hydra.iohk.io:f/Ea+s+dFdN+3Y/G+FDgSq+a5NEWhJGzdjvKNGv0/EQ="
+    "cache.iog.io:WRJe6Seo/cztEAe2f1vTQw26eX+7A37tnps9jdUsgJA="
   ];
 };
 ```
@@ -119,7 +127,7 @@ the following in `/etc/nix/nix.conf`:
 ```
 experimental-features = nix-command flakes
 substituters        = https://cache.iog.io https://cache.nixos.org/
-trusted-public-keys = hydra.iohk.io:f/Ea+s+dFdN+3Y/G+FDgSq+a5NEWhJGzdjvKNGv0/EQ= cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=
+trusted-public-keys = cache.iog.io:WRJe6Seo/cztEAe2f1vTQw26eX+7A37tnps9jdUsgJA= cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=
 ```
 
 ## Building the LaTeX documents and executable specifications
@@ -185,6 +193,7 @@ See [CONTRIBUTING](https://github.com/intersectmbo/cardano-ledger/blob/master/CO
 There's some ancient history in the repo that causes `git fsck` version `2.44.0` or later to report errors when running semantic checks on an old version of the `.gitmodules` file.
 
 This can be overcome by running `git config fsck.skipList .git-fsck-skiplist` once, sometime after cloning.
+This will be done automatically if you use `nix develop` or use the command given in the **Building** section.
 
 However, the problem prevents cloning if you have `transfer.fsckObjects` enabled in your global git configuration. You can overcome this by downloading the skiplist file before you clone and then specifying it in a config option to the `clone` command:
 

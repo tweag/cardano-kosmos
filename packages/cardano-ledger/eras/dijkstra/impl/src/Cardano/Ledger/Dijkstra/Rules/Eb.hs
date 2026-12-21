@@ -24,7 +24,11 @@ module Cardano.Ledger.Dijkstra.Rules.Eb (
   EbAnnouncementSizeMismatch (..),
   EbAlreadyApplied (..),
   validateEbReferences,
+  validateEbReferencesSize,
   validateEbAnnouncementSlot,
+  validateEbAnnouncementHash,
+  validateEbAnnouncementSize,
+  validateEbNotApplied,
 ) where
 
 import Cardano.Ledger.BaseTypes (Mismatch (..), Relation (..), ShelleyBase, StrictMaybe (..))
@@ -39,7 +43,15 @@ import Cardano.Ledger.Core
 import Cardano.Ledger.Dijkstra.Block.Endorser (EraEndorserBlock (..))
 import Cardano.Ledger.Dijkstra.Era (DijkstraEra, EB, EBLEDGERS)
 import Cardano.Ledger.Dijkstra.PParams (DijkstraEraPParams, ppMaxEndorserBlockReferencesSizeL)
-import Cardano.Ledger.Dijkstra.Rules.EbLedgers (EbLedgersPredFailure)
+import Cardano.Ledger.Dijkstra.Rules.EbLedgers (
+  EbExUnitsTooBig,
+  EbLedgersPredFailure,
+  EbRefScriptsSizeTooBig,
+  EbTxHashMismatch,
+  EbTxSizeMismatch,
+  EbTxsCountMismatch,
+  EbTxsSizeTooBig,
+ )
 import Cardano.Ledger.Dijkstra.Rules.Ledger (DijkstraLedgerEvent)
 import Cardano.Ledger.Dijkstra.State (ebAnnouncementL, ebIsAppliedL)
 import Cardano.Ledger.Rules.ValidationMode (Test)
@@ -81,7 +93,7 @@ newtype EbWasNotAnnounced era = EbWasNotAnnounced (SafeHash EraIndependentEbRefe
   deriving stock (Show, Generic)
   deriving newtype (Eq, Ord, NFData, EncCBOR, DecCBOR)
 
-newtype EbReferencesSizeTooBig era = EbReferencesSizeTooBig (Mismatch RelLTEQ Int)
+newtype EbReferencesSizeTooBig era = EbReferencesSizeTooBig (Mismatch RelLTEQ Word32)
   deriving stock (Show, Generic)
   deriving newtype (Eq, Ord, NFData, EncCBOR, DecCBOR)
 
@@ -161,7 +173,6 @@ instance
   , Environment (EraRule "EBLEDGERS" era) ~ ShelleyLedgersEnv era
   , State (EraRule "EBLEDGERS" era) ~ LedgerState era
   , Signal (EraRule "EBLEDGERS" era) ~ EndorserBlock era
-  , Monoid (BlockBodyLimits era)
   , DijkstraEraPParams era
   ) =>
   STS (EB era)
@@ -227,7 +238,7 @@ validateEbReferences ::
   PParams era -> EbAnnouncement -> EbReferences era -> Test (EbPredFailure era)
 validateEbReferences pp ebA ebRefs =
   sequenceA_
-    [ first (fmap EbReferencesSizeTooBigInEB) $ validateEbReferencesSize pp ebRefs
+    [ first (fmap EbReferencesSizeTooBigInEB) $ validateEbReferencesSize pp (originalBytesSize32 ebRefs)
     , first (fmap EbAnnouncementHashMismatchInEB) $ validateEbAnnouncementHash announcement ebRefs
     , first (fmap EbAnnouncementSizeMismatchInEB) $ validateEbAnnouncementSize announcement ebRefs
     , first (fmap EbAlreadyAppliedInEB) $ validateEbNotApplied ebA
@@ -236,13 +247,9 @@ validateEbReferences pp ebA ebRefs =
     announcement = ebA ^. ebAnnouncementL
 
 validateEbReferencesSize ::
-  ( DijkstraEraPParams era
-  , EraEndorserBlock era
-  ) =>
-  PParams era -> EbReferences era -> Test (EbReferencesSizeTooBig era)
-validateEbReferencesSize pp ebRefs =
-  let maxEbRefsSize = fromIntegral @Word32 @Int $ pp ^. ppMaxEndorserBlockReferencesSizeL
-      ebRefsSize = originalBytesSize ebRefs
+  DijkstraEraPParams era => PParams era -> Word32 -> Test (EbReferencesSizeTooBig era)
+validateEbReferencesSize pp ebRefsSize =
+  let maxEbRefsSize = pp ^. ppMaxEndorserBlockReferencesSizeL
    in failureUnless (ebRefsSize <= maxEbRefsSize) $
         EbReferencesSizeTooBig
           Mismatch
@@ -313,6 +320,24 @@ instance InjectRuleFailure "EB" EbAnnouncementSizeMismatch DijkstraEra where
 
 instance InjectRuleFailure "EB" EbAlreadyApplied DijkstraEra where
   injectFailure = EbAlreadyAppliedInEB
+
+instance InjectRuleFailure "EB" EbTxsSizeTooBig DijkstraEra where
+  injectFailure = EbLedgersFailure . injectFailure
+
+instance InjectRuleFailure "EB" EbExUnitsTooBig DijkstraEra where
+  injectFailure = EbLedgersFailure . injectFailure
+
+instance InjectRuleFailure "EB" EbRefScriptsSizeTooBig DijkstraEra where
+  injectFailure = EbLedgersFailure . injectFailure
+
+instance InjectRuleFailure "EB" EbTxsCountMismatch DijkstraEra where
+  injectFailure = EbLedgersFailure . injectFailure
+
+instance InjectRuleFailure "EB" EbTxHashMismatch DijkstraEra where
+  injectFailure = EbLedgersFailure . injectFailure
+
+instance InjectRuleFailure "EB" EbTxSizeMismatch DijkstraEra where
+  injectFailure = EbLedgersFailure . injectFailure
 
 instance
   ( Era era

@@ -70,7 +70,6 @@ import Ouroboros.Consensus.Ledger.Abstract (EmptyMK)
 import Ouroboros.Consensus.Ledger.Extended
 import Ouroboros.Consensus.Ledger.Peras (PerasState (..))
 import Ouroboros.Consensus.Ledger.SupportsProtocol (LedgerSupportsProtocol)
-import Ouroboros.Consensus.Leios.Types (SerialisedEndorserBlock (..))
 import Ouroboros.Consensus.Peras.Cert.Inclusion
   ( PerasCertInclusionView
   , mkPerasCertInclusionView
@@ -103,7 +102,8 @@ import qualified Ouroboros.Consensus.Storage.ImmutableDB as ImmutableDB
 import qualified Ouroboros.Consensus.Storage.LedgerDB as LedgerDB
 import Ouroboros.Consensus.Storage.LedgerDB.Forker (ResolveEndorserBlock)
 import Ouroboros.Consensus.Storage.LeiosDB.API
-  ( LeiosDbReader (..)
+  ( LeiosDbReader
+  , lookupEndorserBlock
   )
 import qualified Ouroboros.Consensus.Storage.PerasCertDB as PerasCertDB
 import Ouroboros.Consensus.Storage.PerasVoteDB.API
@@ -438,10 +438,9 @@ getPerasVotingView roundNo env = case cdbPerasEpochContextResolverHandle env of
             <$> getCurrentLedger env
         let params = pecParams epochContext
         let blockMinSlots = perasBlockMinSlots params
-            blockMaxSlots = perasBlockMaxSlots params
         case ( runPerasQry summary $
                  mkPerasVotingView params roundNo latestCertSeen latestCertOnChainRoundNo
-                   =<< perasChainAtCandidateBlock blockMinSlots blockMaxSlots roundNo currentChain
+                   =<< perasChainAtCandidateBlock blockMinSlots roundNo currentChain
              ) of
           Left err ->
             pure $ Left $ PerasVotingViewQryException err
@@ -555,11 +554,9 @@ getKnownEndorserBlock ::
   proxy blk ->
   LeiosDbReader m ->
   ResolveEndorserBlock m
-getKnownEndorserBlock _ reader point = do
-  body <- lookupEbBody reader point
-  txs <- lookupEbClosure reader point
-  maybe (throwIO $ ChainDbMissingEndorserBlock @blk point) pure $
-    MkSerialisedEndorserBlock <$> body <*> txs
+getKnownEndorserBlock _ reader point =
+  lookupEndorserBlock reader point
+    >>= maybe (throwIO $ ChainDbMissingEndorserBlock @blk point) pure
 
 -- | Wrapper around 'getAnyBlockComponent' for blocks we know should exist.
 --

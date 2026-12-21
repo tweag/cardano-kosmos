@@ -1,5 +1,37 @@
 # Changelog for cardano-testnet
 
+## 11.5.0 -- 2026-12-20
+
+- Bumped `cardano-api` to 11.14, `cardano-cli` to 11.9, `cardano-config` to 4.0, `ouroboros-network` to 3.0 and `cardano-diffusion` to 2.0.
+  (compatible)
+  [PR 6805](https://github.com/IntersectMBO/cardano-node/pull/6805)
+
+- `cardano-testnet status` also shows the era, the epoch and the slot in the epoch, what is in the mempool of each node, how many blocks each node is behind, the log files of each node that does not answer, and a warning about nodes on a fork; the whole check can now take up to twice the `--timeout` value; its JSON output has new fields and schema version 2, so check it against the version 2 schema, and set the new fields when building `StatusReport` or `NodeProbeResult` values.
+  (feature, breaking)
+  [PR 6770](https://github.com/IntersectMBO/cardano-node/pull/6770)
+
+- The cardano-testnet library exposes two new functions from Testnet.Signal: pauseProcess suspends a running process with SIGSTOP and returns once it has stopped, and resumeProcess continues it with SIGCONT. On Windows both throw an IOError. The cardano-testnet test suite also gains end-to-end tests for the UTxO RPC mempool methods against a running testnet: ReadMempool returns the pending transactions, WatchMempool streams mempool changes as they happen, and WaitForTx waits until a submitted transaction is confirmed, including the error returned for an invalid transaction reference. No existing function changes.
+  (compatible)
+  [PR 6683](https://github.com/IntersectMBO/cardano-node/pull/6683)
+
+## 11.4.0 -- 2026-12-08
+
+- Bumped `ouroboros-network` to 2.1, `ouroboros-consensus` to 5.5 and `cardano-diffusion` to 1.4.
+  (compatible)
+  [PR 6797](https://github.com/IntersectMBO/cardano-node/pull/6797)
+
+- New `runtimeEnableReadinessChecks` option, on by default; turn it off to get the testnet back as soon as its nodes start, without waiting for blocks, querying the nodes or writing the manifest.
+  (breaking)
+  [PR 6778](https://github.com/IntersectMBO/cardano-node/pull/6778)
+
+- The `runtimeEnableNewEpochStateLogging` and `runtimeEnableChainStallWatchdog` options take `NewEpochStateLogging` and `ChainStallWatchdog` instead of `Bool`; use `NewEpochStateLoggingEnabled`/`NewEpochStateLoggingDisabled` and `ChainStallWatchdogEnabled`/`ChainStallWatchdogDisabled` instead of `True`/`False`.
+  (breaking)
+  [PR 6778](https://github.com/IntersectMBO/cardano-node/pull/6778)
+
+- The chain-stall watchdog counts from genesis start when that lies in the future, so it no longer fires before the first block is due on a testnet with a short forecast horizon.
+  (bugfix)
+  [PR 6778](https://github.com/IntersectMBO/cardano-node/pull/6778)
+
 ## 11.3.1 -- 2026-11-18
 
 - Bumped `cardano-protocol` to 0.2.0.2.

@@ -66,7 +66,7 @@ jobs:
         with:
           extra_nix_config: |
             extra-substituters = https://cache.iog.io https://cache.zw3rk.com
-            extra-trusted-public-keys = hydra.iohk.io:f/Ea+s+dFdN+3Y/G+FDgSq+a5NEWhJGzdjvKNGv0/EQ= loony-tools:pr9m4BkM/5/eSTZlkQyRt57Jz7OMBxNSUiMC4FkcNfk=
+            extra-trusted-public-keys = cache.iog.io:WRJe6Seo/cztEAe2f1vTQw26eX+7A37tnps9jdUsgJA= loony-tools:pr9m4BkM/5/eSTZlkQyRt57Jz7OMBxNSUiMC4FkcNfk=
             allow-import-from-derivation = true
 
       # Each matrix job runs on its own runner VM, so every job can boot a
@@ -168,4 +168,14 @@ jobs:
           # Belt and braces, scoped to this run's output directory so an
           # unrelated cardano-node is never touched.
           pkill -f 'cardano-node.*/tmp/demo-cluster' || true
+          # Nodes keep writing to db/ while they shut down, so wait for them to exit.
+          for _ in $(seq 30); do
+            pgrep -f '/tmp/demo-clust[e]r' >/dev/null || break
+            sleep 1
+          done
+          pkill -KILL -f '/tmp/demo-clust[e]r' || true
+          for _ in $(seq 5); do
+            pgrep -f '/tmp/demo-clust[e]r' >/dev/null || break
+            sleep 1
+          done
           rm -rf /tmp/demo-cluster

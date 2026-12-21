@@ -13,7 +13,8 @@ import           Cardano.Api (File (..))
 
 import           Cardano.Crypto.ProtocolMagic (RequiresNetworkMagic (..))
 import           Cardano.Network.ConsensusMode (ConsensusMode (..))
-import           Cardano.Network.Diffusion.Configuration (defaultNumberOfBigLedgerPeers)
+import           Cardano.Network.Diffusion.Configuration (defaultNodeTxSubmissionConfig,
+                   defaultNumberOfBigLedgerPeers)
 import           Cardano.Network.NodeToNode (AcceptedConnectionsLimit (..),
                    DiffusionMode (InitiatorAndResponderDiffusionMode))
 import           Cardano.Node.Configuration.LedgerDB
@@ -145,7 +146,7 @@ testPartialYamlConfig =
     , pncStartAsNonProducingNode = Last $ Just False
     , pncDiffusionMode = Last Nothing
     , pncExperimentalProtocolsEnabled = Last Nothing
-    , pncPerasEnabled = Last $ Just True
+    , pncPerasEnabled = mempty
     , pncMaxConcurrencyBulkSync = Last Nothing
     , pncMaxConcurrencyDeadline = Last Nothing
     , pncTraceForwardSocket = Last Nothing
@@ -161,6 +162,8 @@ testPartialYamlConfig =
     , pncMempoolTimeoutSoft = mempty
     , pncMempoolTimeoutHard = mempty
     , pncMempoolTimeoutCapacity = mempty
+    , pncPreparedForging = mempty
+    , pncLeiosAnnouncementAgeLimits = mempty
     , pncAcceptedConnectionsLimit = mempty
     , pncDeadlineTargetOfRootPeers = mempty
     , pncDeadlineTargetOfKnownPeers = mempty
@@ -186,6 +189,8 @@ testPartialYamlConfig =
     , pncRpcConfig = mempty
     , pncTxSubmissionLogicVersion = mempty
     , pncTxSubmissionInitDelay = mempty
+    , pncTxSubmissionMaxUnacknowledgedTxIds = mempty
+    , pncTxSubmissionMaxTxIdsToRequest = mempty
     }
 
 -- | Example partial configuration theoretically created
@@ -202,7 +207,7 @@ testPartialCliConfig =
     , pncDiffusionMode = mempty
     , pncExperimentalProtocolsEnabled = Last $ Just True
     , pncPerasEnabled = mempty
-    , pncProtocolFiles = Last . Just $ ProtocolFilepaths Nothing Nothing Nothing Nothing Nothing Nothing
+    , pncProtocolFiles = Last . Just $ ProtocolFilepaths Nothing Nothing Nothing Nothing Nothing Nothing Nothing
     , pncValidateDB = Last $ Just True
     , pncProtocolConfig = mempty
     , pncMaxConcurrencyBulkSync = mempty
@@ -215,6 +220,8 @@ testPartialCliConfig =
     , pncMempoolTimeoutSoft = mempty
     , pncMempoolTimeoutHard = mempty
     , pncMempoolTimeoutCapacity = mempty
+    , pncPreparedForging = mempty
+    , pncLeiosAnnouncementAgeLimits = mempty
     , pncAcceptedConnectionsLimit = mempty
     , pncDeadlineTargetOfRootPeers = mempty
     , pncDeadlineTargetOfKnownPeers = mempty
@@ -240,6 +247,8 @@ testPartialCliConfig =
     , pncRpcConfig = mempty
     , pncTxSubmissionLogicVersion = mempty
     , pncTxSubmissionInitDelay = mempty
+    , pncTxSubmissionMaxUnacknowledgedTxIds = mempty
+    , pncTxSubmissionMaxTxIdsToRequest = mempty
     }
 
 -- | Expected final NodeConfiguration
@@ -253,12 +262,12 @@ eExpectedConfig = do
     , ncConfigFile = ConfigYamlFilePath "configuration/cardano/mainnet-config.json"
     , ncTopologyFile = TopologyFile "configuration/cardano/mainnet-topology.json"
     , ncDatabaseFile = OnePathForAllDbs "mainnet/db/"
-    , ncProtocolFiles = ProtocolFilepaths Nothing Nothing Nothing Nothing Nothing Nothing
+    , ncProtocolFiles = ProtocolFilepaths Nothing Nothing Nothing Nothing Nothing Nothing Nothing
     , ncValidateDB = True
     , ncProtocolConfig = testNodeProtocolConfiguration
     , ncDiffusionMode = InitiatorAndResponderDiffusionMode
     , ncExperimentalProtocolsEnabled = True
-    , ncPerasEnabled = True
+    , ncPerasEnabled = False
     , ncEgressPollInterval = 0
     -- The block-fetch concurrency defaults, which the node now states rather
     -- than leaving to consensus; neither test layer sets them.
@@ -273,6 +282,8 @@ eExpectedConfig = do
     , ncMempoolTimeoutSoft = 1.0
     , ncMempoolTimeoutHard = 1.5
     , ncMempoolTimeoutCapacity = 5.0
+    , ncPreparedForging = True
+    , ncLeiosAnnouncementAgeLimits = Nothing
     , ncAcceptedConnectionsLimit =
         AcceptedConnectionsLimit
           { acceptedConnectionsHardLimit = 512
@@ -302,6 +313,7 @@ eExpectedConfig = do
     , ncRpcConfig
     , ncTxSubmissionLogicVersion = TxSubmissionLogicV1
     , ncTxSubmissionInitDelay = defaultTxSubmissionInitDelay
+    , ncTxSubmissionConfig = defaultNodeTxSubmissionConfig
     }
 
 -- | Test that the legacy flat LedgerDB snapshot config format (options directly

@@ -10,6 +10,7 @@
 {-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE MultiParamTypeClasses #-}
 {-# LANGUAGE NamedFieldPuns #-}
+{-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE RecordWildCards #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE StandaloneDeriving #-}
@@ -34,6 +35,7 @@ module Test.Consensus.Leios.TestBlock
   ( -- * Block
     Header (..)
   , LeiosTestBlock (..)
+  , headerOnly
   , maxLeiosTestChainLength
 
     -- * Building chains
@@ -48,8 +50,15 @@ module Test.Consensus.Leios.TestBlock
   , successorLeiosBlock
 
     -- * Ledger
+  , GenTx (..)
+  , TxId (..)
   , LedgerState (..)
+  , inapplicableEbTx
+  , invalidEbTx
+  , invalidEbTxError
   , LeiosTestBlockError (..)
+  , LeiosTestInvalidEb (..)
+  , LeiosTestTxRejected (..)
   , LeiosTestLedgerConfig (..)
   , leiosTestInitExtLedger
 
@@ -63,9 +72,16 @@ module Test.Consensus.Leios.TestBlock
   , singleNodeLeiosTestConfig
   ) where
 
-import Cardano.Binary (DecoderError, decodeMaybe, encodeMaybe, enforceSize, fromCBOR, toCBOR)
+import Cardano.Binary
+  ( DecoderError (DecoderErrorCustom)
+  , decodeMaybe
+  , encodeMaybe
+  , enforceSize
+  , fromCBOR
+  , toCBOR
+  )
 import qualified Cardano.Crypto.Hash as Hash
-import Cardano.Crypto.Leios (LeiosCert)
+import Cardano.Crypto.Leios (LeiosCert, LeiosSigningKey)
 import Cardano.Ledger.BaseTypes (BoundedRational (..), Milliseconds32 (..))
 import Cardano.Ledger.Binary
   ( DecCBOR (..)
@@ -75,6 +91,7 @@ import Cardano.Ledger.Binary
   , toPlainDecoder
   , toPlainEncoding
   )
+import Cardano.Ledger.Dijkstra (DijkstraEra)
 import Cardano.Ledger.Keys (KeyHash (..), KeyRole (BlockIssuer))
 import Codec.CBOR.Decoding (Decoder)
 import qualified Codec.CBOR.Decoding as CBOR.Dec
@@ -85,17 +102,20 @@ import Control.Monad (guard, replicateM, replicateM_, when)
 import Control.Monad.Except (Except, throwError)
 import qualified Data.Binary.Get as Get
 import qualified Data.Binary.Put as Put
+import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BL
 import qualified Data.ByteString.Short as SBS
 import Data.Foldable (for_)
+import qualified Data.IntMap.Strict as IntMap
+import Data.List (zip4)
 import Data.List.NonEmpty (NonEmpty (..))
 import qualified Data.List.NonEmpty as NE
 import qualified Data.Map.Strict as Map
 import Data.Maybe.Strict (StrictMaybe (..), maybeToStrictMaybe, strictMaybeToMaybe)
-import qualified Data.Measure as Measure
 import Data.String (fromString)
 import Data.Time.Clock (UTCTime (..))
 import Data.Time.Clock.System (systemEpochDay)
+import Data.Traversable (for)
 import Data.Void (Void)
 import Data.Word (Word64)
 import GHC.Generics (Generic)
@@ -131,8 +151,12 @@ import Ouroboros.Consensus.Leios.Types
   ( BytesSize
   , EndorserBlockHash
   , LeiosPoint (..)
+  , LeiosTx (..)
+  , SerialisedEndorserBlock (..)
   , decodeLeiosPoint
+  , deserialiseEndorserBlock
   , encodeLeiosPoint
+  , endorserBlockReferences
   )
 import Ouroboros.Consensus.Node.InitStorage (NodeInitStorage (..))
 import Ouroboros.Consensus.Node.NetworkProtocolVersion
@@ -175,12 +199,21 @@ import Test.Util.TestBlock (TestHash (..), Validity (..), unTestHash)
   Block
 -------------------------------------------------------------------------------}
 
--- | A block is just its header: nothing here fetches or applies a body.
-newtype LeiosTestBlock = LeiosTestBlock
-  { ltbHeader :: Header LeiosTestBlock
+-- | A block is its header, plus the transactions node-to-client ChainSync
+-- inlines into a CertRB. Nothing here fetches or applies a body, and every
+-- block a test builds has no transactions: only 'inlineEndorserBlockTxs' adds
+-- them.
+data LeiosTestBlock = LeiosTestBlock
+  { ltbHeader :: !(Header LeiosTestBlock)
+  , ltbTxs :: ![BS.ByteString]
+  -- ^ The bytes of each transaction, in order.
   }
   deriving stock (Eq, Show, Generic)
   deriving anyclass NoThunks
+
+-- | A block with this header and no transactions.
+headerOnly :: Header LeiosTestBlock -> LeiosTestBlock
+headerOnly hdr = LeiosTestBlock hdr []
 
 -- | The hash is a path through the tree of forks, exactly as
 -- 'Test.Util.TestBlock.TestHash': an identity assigned by the test rather than
@@ -271,7 +304,7 @@ instance Condense LeiosTestBlock where
       ]
 
 instance Condense (Header LeiosTestBlock) where
-  condense = condense . LeiosTestBlock
+  condense = condense . headerOnly
 
 {-------------------------------------------------------------------------------
   Building chains
@@ -300,7 +333,7 @@ forkLeiosBlock blk =
 
 mkLeiosTestBlock :: TestHash -> SlotNo -> LeiosTestBlock
 mkLeiosTestBlock hash slot =
-  LeiosTestBlock
+  headerOnly $
     LeiosTestHeader
       { lthHash = hash
       , lthSlot = slot
@@ -312,7 +345,7 @@ mkLeiosTestBlock hash slot =
       }
 
 onHeader :: (Header LeiosTestBlock -> Header LeiosTestBlock) -> LeiosTestBlock -> LeiosTestBlock
-onHeader f = LeiosTestBlock . f . ltbHeader
+onHeader f blk = blk{ltbHeader = f (ltbHeader blk)}
 
 -- | Announce the endorser block with this hash, claiming this size.
 setAnnouncement :: EndorserBlockHash -> BytesSize -> LeiosTestBlock -> LeiosTestBlock
@@ -375,15 +408,16 @@ data instance ConsensusConfig LeiosTestProtocol = LeiosTestProtocolConfig
 instance ConsensusProtocol LeiosTestProtocol where
   type ChainDepState LeiosTestProtocol = LeiosTestChainDepState
   type IsLeader LeiosTestProtocol = ()
-  type CanBeLeader LeiosTestProtocol = ()
+  type CanBeLeader LeiosTestProtocol = [LeiosSigningKey]
   type LedgerView LeiosTestProtocol = LeiosLedgerView
   type ValidationErr LeiosTestProtocol = LeiosTestInvalidHeader
   type ValidateView LeiosTestProtocol = Header LeiosTestBlock
 
   protocolSecurityParam = ltpcSecurityParam
 
-  -- Every node leads in every slot; the test itself decides what gets minted.
-  checkIsLeader _ _ _ _ = Just ()
+  -- A node with BLS keys only votes; one without leads in every slot. Either
+  -- way, the test itself decides what gets minted.
+  checkIsLeader _ keys _ _ = if null keys then Just () else Nothing
 
   tickChainDepState _ _ _ = TickedLeiosTestChainDepState
 
@@ -410,6 +444,7 @@ instance LeiosProtocol LeiosTestProtocol where
   getContainsLeiosCert _proxy hdr = case lthLeiosCert hdr of
     NoLeiosTestCert -> False
     HasLeiosTestCert{} -> True
+  getLeiosKeys _proxy = id
   validateLeiosAnnouncement _cfg hdr _slot _st = do
     checkValidity hdr
     pure $ case lthCounter hdr of
@@ -502,7 +537,7 @@ instance Serialise LeiosTestLedgerConfig where
           , unMilliseconds32 (llvVotePeriod llv)
           , unMilliseconds32 (llvDiffusionPeriod llv)
           )
-        , (llvMaxEbBodySize llv, llvMaxEbTxsSize llv)
+        , (llvMaxEbBodySize llv, llvMaxTxSize llv, llvMaxEbTxsSize llv)
         )
       <> toPlainEncoding leiosCodecVersion (encCBOR (llvCommittee llv))
    where
@@ -513,7 +548,7 @@ instance Serialise LeiosTestLedgerConfig where
       , forecastRange
       , quorum
       , (announcementPeriod, votePeriod, diffusionPeriod)
-      , (maxEbBodySize, maxEbTxsSize)
+      , (maxEbBodySize, maxSingleTxSize, maxEbTxsSize)
       ) <-
       decode
     committee <- toPlainDecoder Nothing leiosCodecVersion decCBOR
@@ -531,6 +566,7 @@ instance Serialise LeiosTestLedgerConfig where
               , llvVotePeriod = Milliseconds32 votePeriod
               , llvDiffusionPeriod = Milliseconds32 diffusionPeriod
               , llvMaxEbBodySize = maxEbBodySize
+              , llvMaxTxSize = maxSingleTxSize
               , llvMaxEbTxsSize = maxEbTxsSize
               }
         }
@@ -731,8 +767,9 @@ instance HasNestedContent f LeiosTestBlock
 -------------------------------------------------------------------------------}
 
 instance Serialise LeiosTestBlock where
-  encode (LeiosTestBlock hdr) = encode hdr
-  decode = LeiosTestBlock <$> decode
+  -- The header comes first, as 'getBinaryBlockInfo' expects.
+  encode (LeiosTestBlock hdr txs) = encode hdr <> encode txs
+  decode = LeiosTestBlock <$> decode <*> decode
 
 instance Serialise (Header LeiosTestBlock) where
   encode LeiosTestHeader{..} =
@@ -844,11 +881,12 @@ deriving via
 {-------------------------------------------------------------------------------
   Mempool
 
-  'RunNode' demands a mempool. This one rejects every transaction, so a forged
-  block holds none.
+  A transaction applies and changes nothing. Each takes a kibibyte, so that a
+  block holds 100 of them, and so does the endorser block it announces.
 -------------------------------------------------------------------------------}
 
-data instance GenTx LeiosTestBlock = LeiosTestGenTx
+-- | A transaction is just its 'TxId', so that tests can tell them apart.
+newtype instance GenTx LeiosTestBlock = LeiosTestGenTx Word64
   deriving stock (Eq, Show, Generic)
   deriving anyclass (Serialise, NoThunks)
 
@@ -868,20 +906,26 @@ newtype instance TxId (GenTx LeiosTestBlock) = LeiosTestTxId Word64
   deriving stock (Eq, Ord, Show, Generic)
   deriving newtype (Serialise, NoThunks)
 
+newtype instance LocalTxMonitorTx LeiosTestBlock = LeiosTestLocalTxMonitorTx (GenTx LeiosTestBlock)
+  deriving stock Show
+  deriving newtype Serialise
+
 instance ShowProxy (GenTx LeiosTestBlock)
+instance ShowProxy (LocalTxMonitorTx LeiosTestBlock)
 instance ShowProxy (TxId (GenTx LeiosTestBlock))
 instance ShowProxy LeiosTestTxRejected
 
 instance HasTxId (GenTx LeiosTestBlock) where
-  txId LeiosTestGenTx = LeiosTestTxId 0
+  txId (LeiosTestGenTx n) = LeiosTestTxId n
 
 instance ConvertRawTxId (GenTx LeiosTestBlock) where
   toRawTxIdHash = SBS.toShort . BL.toStrict . serialise
 
 instance LedgerSupportsMempool LeiosTestBlock where
-  applyTx _cfg _wti _slot _tx _st = throwError LeiosTestTxRejected
-  reapplyTx _cfg _slot _tx _st = throwError LeiosTestTxRejected
+  applyTx _cfg _wti _slot tx st = pure (convertMapKind st, ValidatedLeiosTestGenTx tx)
+  reapplyTx _cfg _slot _tx st = pure (convertMapKind st)
   txForgetValidated = forgetValidatedLeiosTestGenTx
+  validatedTxToLocalTxMonitorTx = LeiosTestLocalTxMonitorTx . forgetValidatedLeiosTestGenTx
   getTransactionKeySets _tx = emptyLedgerTables
   mkMempoolApplyTxError = nothingMkMempoolApplyTxError
   txLeiosMemoizedHashAndBytes = nothingTxLeiosMemoizedHashAndBytes
@@ -893,11 +937,12 @@ instance TxLimits LeiosTestBlock where
   txWireSize = const 0
   blockCapacityTxMeasure _cfg _st =
     TxMeasure (IgnoringOverflow (ByteSize32 (100 * 1024))) TrivialTxMeasurePhase2
-  txMeasurePhase1 _cfg _st _tx = pure $ IgnoringOverflow $ ByteSize32 0
+  txMeasurePhase1 _cfg _st _tx = pure $ IgnoringOverflow $ ByteSize32 1024
   txMeasurePhase2 _cfg _st _tx = pure TrivialTxMeasurePhase2
   type TxEbMeasure LeiosTestBlock = TxMeasure LeiosTestBlock
   txEbMeasure _ = id
-  ebCapacityTxMeasure _cfg _st = Measure.zero
+  ebCapacityTxMeasure _cfg _st =
+    TxMeasure (IgnoringOverflow (ByteSize32 (100 * 1024))) TrivialTxMeasurePhase2
   mempoolEbReservation _ = id
 
 {-------------------------------------------------------------------------------
@@ -947,7 +992,7 @@ instance BlockSupportsMetrics LeiosTestBlock where
   isSelfIssued = isSelfIssuedConstUnknown
 
 instance BlockSupportsLeios LeiosTestBlock where
-  blockLeiosCert (LeiosTestBlock hdr) = case lthLeiosCert hdr of
+  blockLeiosCert (LeiosTestBlock hdr _txs) = case lthLeiosCert hdr of
     NoLeiosTestCert -> Nothing
     HasLeiosTestCert cert -> Just cert
 
@@ -955,7 +1000,72 @@ instance BlockSupportsLeios LeiosTestBlock where
 
   -- The ledger has no transactions, so an endorser block applies nothing,
   -- whatever transactions it references.
-  applyEndorserBlock _cfg _readTables _serialised = pure . Right . convertMapKind
+  applyEndorserBlock _cfg _readTables _serialised st = pure $ Right (convertMapKind st, mempty)
+
+  -- A transaction applies, bar 'inapplicableEbTx', and changes nothing. An
+  -- endorser block holds up to 1000 bytes of them.
+  validateEndorserBlock _cfg _readTables lookupTxCache onTxValidated eb _st =
+    case decoded of
+      Left reason -> pure $ invalid initial reason
+      Right (txHashes, txs) -> do
+        before <- lookupTxCache minBound txHashes
+        go 0 initial (zip4 [0 ..] txHashes before txs)
+   where
+    MkSerialisedEndorserBlock{serialisedEndorsement, serialisedTransactions} = eb
+
+    decoded = do
+      references <-
+        either (Left . LeiosTestEbUndecodable) (Right . endorserBlockReferences) $
+          deserialiseEndorserBlock (Proxy @DijkstraEra) serialisedEndorsement
+      when (length references /= length serialisedTransactions) $ Left LeiosTestEbMissingTxs
+      txs <- for serialisedTransactions $ \(MkLeiosTx bytes) ->
+        if bytes == invalidEbTx then Left (LeiosTestEbUndecodable invalidEbTxError) else Right bytes
+      pure (map fst references, txs)
+
+    initial = MkValidationSummary minBound IntMap.empty 0
+
+    invalid summary reason = MkValidationResult (Just (InvalidEndorserBlock reason)) summary
+
+    go _ summary [] = pure (MkValidationResult Nothing summary)
+    go taken summary ((off, txHash, validatedBefore, tx) : rest)
+      | taken' > 1000 = pure (invalid summary LeiosTestEbOverCapacity)
+      | tx == inapplicableEbTx =
+          pure (invalid summary $ LeiosTestEbTxRejected LeiosTestTxRejected)
+      | validatedBefore =
+          next (Reapplied txHash) summary{summaryReapplied = summaryReapplied summary + 1}
+      | otherwise =
+          next (Applied txHash) summary{summaryApplied = IntMap.insert off txHash (summaryApplied summary)}
+     where
+      taken' = taken + BS.length tx
+
+      next info summary' =
+        onTxValidated info >>= \case
+          StopValidating -> pure (MkValidationResult (Just ValidationStopped) summary')
+          ContinueValidating -> go taken' summary' rest
+
+  -- The transactions are kept as bytes, so this never fails.
+  inlineEndorserBlockTxs serialised blk =
+    Right blk{ltbTxs = map leiosTxBytes (serialisedTransactions serialised)}
+
+-- | Why an endorser block of 'LeiosTestBlock' is not one to vote for.
+data LeiosTestInvalidEb
+  = LeiosTestEbUndecodable !DecoderError
+  | LeiosTestEbMissingTxs
+  | LeiosTestEbOverCapacity
+  | LeiosTestEbTxRejected !LeiosTestTxRejected
+  deriving (Eq, Show)
+
+-- | The bytes of the one endorsed transaction that does not decode.
+invalidEbTx :: BS.ByteString
+invalidEbTx = "invalid"
+
+-- | Why 'invalidEbTx' does not decode.
+invalidEbTxError :: DecoderError
+invalidEbTxError = DecoderErrorCustom "endorsed transaction" "invalid"
+
+-- | The bytes of the one endorsed transaction that does not apply.
+inapplicableEbTx :: BS.ByteString
+inapplicableEbTx = "inapplicable"
 
 instance BlockSupportsSanityCheck LeiosTestBlock where
   configAllSecurityParams = pure . configSecurityParam
@@ -989,6 +1099,7 @@ instance SerialiseNodeToNodeConstraints LeiosTestBlock where
 instance SerialiseNodeToClient LeiosTestBlock LeiosTestBlock
 instance SerialiseNodeToClient LeiosTestBlock (Serialised LeiosTestBlock)
 instance SerialiseNodeToClient LeiosTestBlock (GenTx LeiosTestBlock)
+instance SerialiseNodeToClient LeiosTestBlock (LocalTxMonitorTx LeiosTestBlock)
 instance SerialiseNodeToClient LeiosTestBlock (GenTxId LeiosTestBlock)
 instance SerialiseNodeToClient LeiosTestBlock SlotNo
 instance SerialiseNodeToClient LeiosTestBlock LeiosTestTxRejected

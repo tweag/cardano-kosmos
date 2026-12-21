@@ -288,7 +288,7 @@ validateAnnouncementHeader cfg extLedger ancHdr = do
 -- | The ledger's bounds on an endorser block, given the Leios part of its
 -- ledger view: an era without Leios admits none.
 ebBoundsOf :: Maybe LeiosLedgerView -> LeiosEbByteSizes SizeLimit
-ebBoundsOf = maybe (MkLeiosEbByteSizes 0 0) leiosEbByteSizeBounds
+ebBoundsOf = maybe (MkLeiosEbByteSizes 0 0 0) leiosEbByteSizeBounds
 
 -- | Validate a relayed announcement, after the peer's per-election counting
 -- checks have passed.
@@ -390,6 +390,13 @@ data ValidAnnouncement blk = MkValidAnnouncement
   -- ^ The ledger's bounds on the announced endorser block, as of the
   -- announcement's slot: what a receiving node holds an offer at its point to.
   }
+  deriving stock Generic
+
+deriving anyclass instance NoThunks (Header blk) => NoThunks (ValidAnnouncement blk)
+
+-- | The same announcement, whenever it arrived.
+instance HasHeader (Header blk) => Eq (ValidAnnouncement blk) where
+  a == b = announcingHeader a == announcingHeader b
 
 -- | How old an announcement may be, by the wall-clock onset of its slot.
 --

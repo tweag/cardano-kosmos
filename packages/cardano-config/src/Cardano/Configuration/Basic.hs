@@ -2,6 +2,7 @@
 module Cardano.Configuration.Basic
   ( -- * Codecs
     diffTimeCodec
+  , nonNegativeDiffTimeCodec
 
     -- * Strict optional fields
   , optionalFieldStrict
@@ -13,13 +14,15 @@ module Cardano.Configuration.Basic
   ) where
 
 import Autodocodec
-  ( HasCodec
+  ( Bounds (..)
+  , HasCodec
   , JSONCodec
   , JSONObjectCodec
   , dimapCodec
   , optionalField
   , optionalFieldWith
   , scientificCodec
+  , scientificWithBoundsCodec
   )
 import Cardano.Ledger.BaseTypes (StrictMaybe, maybeToStrictMaybe, strictMaybe, strictMaybeToMaybe)
 import Data.Functor.Identity (Identity (..))
@@ -54,3 +57,10 @@ optionalFieldWithStrict key c doc =
 -- number of seconds, matching the node.
 diffTimeCodec :: JSONCodec DiffTime
 diffTimeCodec = dimapCodec realToFrac realToFrac scientificCodec
+
+-- | Like 'diffTimeCodec', for a duration that cannot be negative. The schema
+-- states the bound as @minimum: 0@, and the parser rejects a negative one.
+nonNegativeDiffTimeCodec :: JSONCodec DiffTime
+nonNegativeDiffTimeCodec =
+  dimapCodec realToFrac realToFrac $
+    scientificWithBoundsCodec Bounds{boundsLower = Just 0, boundsUpper = Nothing}

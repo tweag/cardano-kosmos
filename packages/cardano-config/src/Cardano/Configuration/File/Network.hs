@@ -4,7 +4,12 @@ module Cardano.Configuration.File.Network
   , DiffusionMode (..)
   , PeerSharing (..)
   , ResponderCoreAffinityPolicy (..)
-  , TxSubmissionLogicVersion (..)
+  , TxSubmissionLogic (..)
+  , txSubmissionLogicParameters
+  , NodeTxSubmissionConfig (..)
+  , defaultNodeTxSubmissionConfig
+  , NumTxIdsToAck (..)
+  , NumTxIdsToReq (..)
   , AcceptedConnectionsLimit (..)
   , AcceptedConnectionsLimitConfig (..)
   , acceptedConnectionsLimitOf
@@ -39,17 +44,21 @@ import Cardano.Configuration.Common
   , grpcEndpointObjectCodec
   )
 import Cardano.Ledger.BaseTypes (StrictMaybe (..), strictMaybe, strictMaybeToMaybe)
+import Cardano.Network.Diffusion.Configuration (defaultNodeTxSubmissionConfig)
+import Cardano.Network.NodeToNode (NodeTxSubmissionConfig (..))
 import Data.Aeson (FromJSON, ToJSON)
 import Data.Functor.Identity (Identity (..))
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.Time.Clock (DiffTime)
-import Data.Word (Word32)
+import Data.Word (Word16, Word32)
 import GHC.Generics (Generic)
 import Ouroboros.Network.DiffusionMode (DiffusionMode (..))
 import Ouroboros.Network.PeerSelection.Governor.Types (PeerSelectionTargets (..))
 import Ouroboros.Network.PeerSelection.PeerSharing (PeerSharing (..))
+import Ouroboros.Network.Protocol.TxSubmission2.Type (NumTxIdsToAck (..), NumTxIdsToReq (..))
 import Ouroboros.Network.Server.RateLimiting (AcceptedConnectionsLimit (..))
-import Ouroboros.Network.TxSubmission.Inbound.V2.Types (TxSubmissionLogicVersion (..))
+import Ouroboros.Network.TxSubmission.Inbound.V2.Types (TxSubmissionLogicVersion)
+import qualified Ouroboros.Network.TxSubmission.Inbound.V2.Types as Upstream
 
 -- | Whether the node runs as an initiator only, or as both an initiator and a
 -- responder. Enumerated so the schema lists the valid values and typos are
@@ -84,10 +93,85 @@ data ResponderCoreAffinityPolicy
 instance HasCodec ResponderCoreAffinityPolicy where
   codec = shownBoundedEnumCodec
 
--- | Which tx-submission inbound logic the node runs. Enumerated so the schema
--- lists the valid values and typos are caught at parse time.
-txSubmissionLogicVersionCodec :: JSONCodec TxSubmissionLogicVersion
-txSubmissionLogicVersionCodec = shownBoundedEnumCodec
+-- | Which tx-submission inbound logic the node runs. Only the V2 logic reads
+-- a 'NodeTxSubmissionConfig' (the tx-submission window and how many txids the
+-- node requests from a peer at a time), so only 'TxSubmissionLogicV2' carries
+-- one: V1 runs with the fixed settings of @ouroboros-network@'s
+-- @defaultTxSubmissionConfigV1@.
+--
+-- Even with V2, @ouroboros-network@ applies these settings only to a peer that
+-- negotiates @NodeToNodeV_16@ or later. Older peers get the V1 settings.
+--
+-- This type, and 'txSubmissionLogicParameters', will eventually be
+-- upstreamed to @ouroboros-network@, and become re-exports here. Only the
+-- JSON codec stays in this package.
+data TxSubmissionLogic
+  = TxSubmissionLogicV1
+  | TxSubmissionLogicV2 NodeTxSubmissionConfig
+  deriving (Eq, Show, Generic)
+
+deriving via (Autodocodec TxSubmissionLogic) instance FromJSON TxSubmissionLogic
+
+deriving via (Autodocodec TxSubmissionLogic) instance ToJSON TxSubmissionLogic
+
+-- | The two arguments @cardano-diffusion@'s @mkDefaultMiniProtocolParameters@
+-- takes for a 'TxSubmissionLogic', so a consumer can build the node's
+-- mini-protocol parameters with
+-- @uncurry mkDefaultMiniProtocolParameters (txSubmissionLogicParameters logic)@.
+-- V1 ignores the 'NodeTxSubmissionConfig', so it gets
+-- 'defaultNodeTxSubmissionConfig'.
+--
+-- Like 'TxSubmissionLogic', this will eventually be upstreamed to
+-- @ouroboros-network@.
+txSubmissionLogicParameters ::
+  TxSubmissionLogic -> (TxSubmissionLogicVersion, NodeTxSubmissionConfig)
+txSubmissionLogicParameters = \case
+  TxSubmissionLogicV1 -> (Upstream.TxSubmissionLogicV1, defaultNodeTxSubmissionConfig)
+  TxSubmissionLogicV2 txSubmissionConfig -> (Upstream.TxSubmissionLogicV2, txSubmissionConfig)
+
+-- | The string @"V1"@, or @{ "V2": { "MaxTxIdsToRequest": …,
+-- "MaxUnacknowledgedTxIds": … } }@ with both keys optional, defaulting to
+-- 'defaultNodeTxSubmissionConfig'. Dispatching on shape (string vs object)
+-- mirrors the ledger DB @Backend@.
+instance HasCodec TxSubmissionLogic where
+  codec =
+    matchChoiceCodec
+      (literalTextValueCodec TxSubmissionLogicV1 "V1")
+      (dimapCodec TxSubmissionLogicV2 id v2Codec)
+      selector
+   where
+    selector TxSubmissionLogicV1 = Left TxSubmissionLogicV1
+    selector (TxSubmissionLogicV2 c) = Right c
+
+    v2Codec :: JSONCodec NodeTxSubmissionConfig
+    v2Codec =
+      object "TxSubmissionLogicV2" $
+        requiredFieldWith "V2" nodeTxSubmissionConfigCodec "The V2 inbound logic and its settings"
+
+    nodeTxSubmissionConfigCodec :: JSONCodec NodeTxSubmissionConfig
+    nodeTxSubmissionConfigCodec =
+      object "NodeTxSubmissionConfig" $
+        NodeTxSubmissionConfig
+          <$> optionalFieldWithDefaultWith
+            "MaxUnacknowledgedTxIds"
+            (dimapCodec NumTxIdsToAck getNumTxIdsToAck txIdCountCodec)
+            (maxNumUnacknowledgedTxIds defaultNodeTxSubmissionConfig)
+            "Tx-submission window: the most txids a peer may hold unacknowledged"
+            .= maxNumUnacknowledgedTxIds
+          <*> optionalFieldWithDefaultWith
+            "MaxTxIdsToRequest"
+            (dimapCodec NumTxIdsToReq getNumTxIdsToReq txIdCountCodec)
+            (maxNumTxIdsToRequest defaultNodeTxSubmissionConfig)
+            "The most txids the node requests from a peer at a time"
+            .= maxNumTxIdsToRequest
+
+-- | A number of txids. The node rejects 0, since a peer could then make no
+-- progress, so the schema states a minimum of 1 and the parser rejects 0.
+txIdCountCodec :: JSONCodec Word16
+txIdCountCodec =
+  bimapCodec (Right . fromInteger) toInteger $
+    integerWithBoundsCodec
+      Bounds{boundsLower = Just 1, boundsUpper = Just (toInteger (maxBound :: Word16))}
 
 -- | Limits on the number of accepted connections, one limit per field, so a
 -- configuration can set one and take the rest from the defaults.
@@ -173,7 +257,7 @@ data NetworkConfiguration f = NetworkConfiguration
   , peerSharing :: StrictMaybe PeerSharing
   , responderCoreAffinityPolicy :: f ResponderCoreAffinityPolicy
   , experimentalProtocolsEnabled :: f Bool
-  , txSubmissionLogicVersion :: f TxSubmissionLogicVersion
+  , txSubmissionLogic :: f TxSubmissionLogic
   , txSubmissionInitDelay :: f DiffTime
   }
   deriving Generic
@@ -260,11 +344,10 @@ instance HasCodec (NetworkConfiguration StrictMaybe) where
           .= responderCoreAffinityPolicy
         <*> optionalFieldStrict "ExperimentalProtocolsEnabled" "Enable experimental network protocols"
           .= experimentalProtocolsEnabled
-        <*> optionalFieldWithStrict
-          "TxSubmissionLogicVersion"
-          txSubmissionLogicVersionCodec
-          "Which tx-submission inbound logic to run"
-          .= txSubmissionLogicVersion
+        <*> optionalFieldStrict
+          "TxSubmissionLogic"
+          "Which tx-submission inbound logic to run, with the V2 logic's settings"
+          .= txSubmissionLogic
         <*> optionalFieldWithStrict
           "TxSubmissionInitDelay"
           diffTimeCodec
@@ -311,7 +394,7 @@ finalizeNetwork c = do
     requireField "MinBigLedgerPeersForTrustedState" (minBigLedgerPeersForTrustedState c)
   responderCore <- requireField "ResponderCoreAffinityPolicy" (responderCoreAffinityPolicy c)
   experimental <- requireField "ExperimentalProtocolsEnabled" (experimentalProtocolsEnabled c)
-  txLogic <- requireField "TxSubmissionLogicVersion" (txSubmissionLogicVersion c)
+  txLogic <- requireField "TxSubmissionLogic" (txSubmissionLogic c)
   txInitDelay <- requireField "TxSubmissionInitDelay" (txSubmissionInitDelay c)
   pure $
     NetworkConfiguration
@@ -341,7 +424,7 @@ finalizeNetwork c = do
       , peerSharing = peerSharing c
       , responderCoreAffinityPolicy = responderCore
       , experimentalProtocolsEnabled = experimental
-      , txSubmissionLogicVersion = txLogic
+      , txSubmissionLogic = txLogic
       , txSubmissionInitDelay = txInitDelay
       }
 

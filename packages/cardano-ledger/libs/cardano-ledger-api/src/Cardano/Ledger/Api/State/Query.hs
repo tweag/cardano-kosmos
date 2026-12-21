@@ -78,6 +78,7 @@ module Cardano.Ledger.Api.State.Query (
   -- * @GetStakePoolState@
   queryStakePoolState,
   QueryResultStakePoolState (..),
+  QueryResultBlsKeyState (..),
 
   -- * @GetPoolDistr2@
   querySetSnapshotStakePoolDistr,
@@ -101,11 +102,13 @@ module Cardano.Ledger.Api.State.Query (
   -- * @GetLeiosCommittee@
   queryLeiosCommittee,
   QueryResultLeiosCommittee (..),
+  QueryResultLeiosSeat (..),
 
   -- * For testing
   getNextEpochCommitteeMembers,
 ) where
 
+import Cardano.Crypto.Hash (Blake2b_224, hashFromByteStringM, hashSize)
 import Cardano.Ledger.Api.State.Query.Account as Account
 import Cardano.Ledger.Api.State.Query.Governance as Governance
 import Cardano.Ledger.BaseTypes (
@@ -154,19 +157,24 @@ import qualified Cardano.Ledger.Shelley.API.Wallet as Wallet
 import Cardano.Ledger.Shelley.LedgerState
 import Control.DeepSeq
 import Control.Monad (guard)
+import Control.Monad.Trans.Fail.String (errorFail)
 import Data.Aeson (ToJSON (..), object, pairs, (.=))
 import qualified Data.Aeson as Aeson
+import qualified Data.ByteString as BS
+import qualified Data.ByteString.Base16 as B16
 import Data.Foldable (fold, foldMap')
 import Data.Map (Map)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe, isJust)
+import Data.Proxy (Proxy (..))
 import Data.Sequence (Seq (..))
 import qualified Data.Sequence as Seq
 import Data.Sequence.Strict (StrictSeq (..))
 import Data.Set (Set)
 import qualified Data.Set as Set
+import qualified Data.Text.Encoding as Text
 import qualified Data.VMap as VMap
-import GHC.Generics
+import GHC.Generics (Generic)
 import Lens.Micro
 
 -- | Implementation for @GetFilteredDelegationsAndRewardAccounts@ query.
@@ -545,12 +553,9 @@ queryPoolParameters network nes poolKeys =
    in Map.mapWithKey (stakePoolStateToStakePoolParams network) $ Map.restrictKeys pools poolKeys
 
 -- | State of a registered stake pool, as reported by `queryStakePoolState`.
---
--- NOTE: `BlsKeyState` is assumed to be a stable type here, because its CBOR
--- and JSON encodings are part of the encodings of this stable type.
 data QueryResultStakePoolState era = QueryResultStakePoolState
   { qrspsVrf :: !(VRFVerKeyHash StakePoolVRF)
-  , qrspsBlsKey :: !(StrictMaybe BlsKeyState)
+  , qrspsBlsKeyState :: !(StrictMaybe QueryResultBlsKeyState)
   , qrspsPledge :: !Coin
   , qrspsCost :: !Coin
   , qrspsMargin :: !UnitInterval
@@ -572,7 +577,7 @@ instance EncCBOR (QueryResultStakePoolState era) where
     let QueryResultStakePoolState {..} = x
      in encodeListLen 14
           <> encCBOR qrspsVrf
-          <> encodeNullStrictMaybe encCBOR qrspsBlsKey
+          <> encodeNullStrictMaybe encCBOR qrspsBlsKeyState
           <> encCBOR qrspsPledge
           <> encCBOR qrspsCost
           <> encCBOR qrspsMargin
@@ -609,7 +614,7 @@ instance ToKeyValuePairs (QueryResultStakePoolState era) where
   toKeyValuePairs x@(QueryResultStakePoolState _ _ _ _ _ _ _ _ _ _ _ _ _ _) =
     let QueryResultStakePoolState {..} = x
      in [ "vrf" .= qrspsVrf
-        , "blsKey" .= qrspsBlsKey
+        , "blsKey" .= qrspsBlsKeyState
         , "pledge" .= qrspsPledge
         , "cost" .= qrspsCost
         , "margin" .= qrspsMargin
@@ -622,6 +627,34 @@ instance ToKeyValuePairs (QueryResultStakePoolState era) where
         , "delegators" .= qrspsDelegators
         , "retiring" .= qrspsRetiring
         , "futureStakePoolParams" .= qrspsFutureStakePoolParams
+        ]
+
+data QueryResultBlsKeyState = QueryResultBlsKeyState
+  { qrbksKey :: !(LeiosVerificationKey ProvenPossession)
+  , qrbksRegisteredIn :: !EpochNo
+  }
+  deriving (Eq, Show, Generic)
+  deriving (ToJSON) via KeyValuePairs QueryResultBlsKeyState
+
+instance EncCBOR QueryResultBlsKeyState where
+  encCBOR x@(QueryResultBlsKeyState _ _) =
+    let QueryResultBlsKeyState {..} = x
+     in encodeListLen 2
+          <> encCBOR qrbksKey
+          <> encCBOR qrbksRegisteredIn
+
+instance DecCBOR QueryResultBlsKeyState where
+  decCBOR =
+    decodeRecordNamed "QueryResultBlsKeyState" (const 2) $
+      QueryResultBlsKeyState
+        <$> decCBOR
+        <*> decCBOR
+
+instance ToKeyValuePairs QueryResultBlsKeyState where
+  toKeyValuePairs x@(QueryResultBlsKeyState _ _) =
+    let QueryResultBlsKeyState {..} = x
+     in [ "key" .= qrbksKey
+        , "registeredIn" .= qrbksRegisteredIn
         ]
 
 -- | Query the state of all registered stake pools, or only of the requested ones when
@@ -639,10 +672,15 @@ queryStakePoolState nes mPoolKeys includeDelegators =
   where
     pState = nes ^. nesEsL . esLStateL . lsCertStateL . certPStateL
     stakePools = psStakePools pState
+    mkQueryResultBlsKeyState BlsKeyState {..} =
+      QueryResultBlsKeyState
+        { qrbksKey = bksKey
+        , qrbksRegisteredIn = bksRegisteredIn
+        }
     toQueryResultStakePoolState poolId stakePoolState =
       QueryResultStakePoolState
         { qrspsVrf = spsVrf stakePoolState
-        , qrspsBlsKey = spsBlsKey stakePoolState
+        , qrspsBlsKeyState = spsBlsKey stakePoolState <&> mkQueryResultBlsKeyState
         , qrspsPledge = spsPledge stakePoolState
         , qrspsCost = spsCost stakePoolState
         , qrspsMargin = spsMargin stakePoolState
@@ -874,7 +912,7 @@ data QueryResultIndividualPoolStake = QueryResultIndividualPoolStake
   { qripsStake :: !Rational
   , qripsTotalStake :: !(CompactForm Coin)
   , qripsVrf :: !(VRFVerKeyHash StakePoolVRF)
-  , qripsBls :: !(StrictMaybe BlsKey)
+  , qripsBls :: !(StrictMaybe (LeiosVerificationKey ProvenPossession))
   }
   deriving (Eq, Show, Generic)
   deriving (ToJSON) via KeyValuePairs QueryResultIndividualPoolStake
@@ -986,10 +1024,54 @@ queryNonMyopicMemberRewards ::
 queryNonMyopicMemberRewards g st s =
   QueryResultNonMyopicMemberRewards $ Wallet.getNonMyopicMemberRewards g st s
 
+-- | A committee seat: a weight and an optional BLS key (e.g. when not yet
+-- registered).
+data QueryResultLeiosSeat = QueryResultLeiosSeat
+  { qrlsWeight :: !Rational
+  , qrlsVKey :: !(StrictMaybe (LeiosVerificationKey ProvenPossession))
+  , qrlsPoolId :: !(KeyHash StakePool)
+  }
+  deriving (Show, Eq, Generic)
+  deriving (ToJSON) via KeyValuePairs QueryResultLeiosSeat
+
+instance NFData QueryResultLeiosSeat
+
+instance EncCBOR QueryResultLeiosSeat where
+  encCBOR (QueryResultLeiosSeat weight vKey poolId) =
+    encodeListLen 3
+      <> encCBOR weight
+      <> encCBOR vKey
+      <> encCBOR poolId
+
+instance DecCBOR QueryResultLeiosSeat where
+  decCBOR =
+    decodeRecordNamed "QueryResultLeiosSeat" (const 3) $
+      QueryResultLeiosSeat <$> decCBOR <*> decCBOR <*> decCBOR
+
+instance ToKeyValuePairs QueryResultLeiosSeat where
+  toKeyValuePairs (QueryResultLeiosSeat weight vKey poolId) =
+    [ "poolId" .= poolId
+    , "vKey" .= (vkeyToHex <$> vKey)
+    , "weight" .= weight
+    ]
+    where
+      vkeyToHex = Text.decodeLatin1 . B16.encode . rawEncodeFixedSized
+
+toQueryResultLeiosSeat :: LeiosSeat -> QueryResultLeiosSeat
+toQueryResultLeiosSeat LeiosSeat {..} =
+  QueryResultLeiosSeat
+    { qrlsWeight = seatWeight
+    , qrlsVKey = seatVKey
+    , qrlsPoolId = fakePoolId 0
+    }
+  where
+    fakePoolId = errorFail . fmap KeyHash . hashFromByteStringM . BS.replicate size
+    size = fromIntegral @Word @Int . hashSize $ Proxy @Blake2b_224
+
 data QueryResultLeiosCommittee = QueryResultLeiosCommittee
-  { qrlcCurrentLeiosCommittee :: !LeiosCommittee
+  { qrlcCurrentLeiosCommittee :: ![QueryResultLeiosSeat]
   -- ^ Committee voting on Leios endorser blocks in the current epoch, from the "Set" snapshot.
-  , qrlcFutureLeiosCommittee :: !(StrictMaybe LeiosCommittee)
+  , qrlcFutureLeiosCommittee :: !(StrictMaybe [QueryResultLeiosSeat])
   -- ^ Committee from the "Mark" snapshot that will be used for Leios voting next epoch.
   -- It is marked as Maybe, because with full utilization of LedgerHD an answer for this field
   -- will not be available until somewhere in the middle of the epoch.
@@ -1001,8 +1083,8 @@ instance NFData QueryResultLeiosCommittee
 
 instance ToKeyValuePairs QueryResultLeiosCommittee where
   toKeyValuePairs (QueryResultLeiosCommittee current mFuture) =
-    [ "currentLeiosCommittee" .= leiosCommitteeToJSON current
-    , "futureLeiosCommittee" .= fmap leiosCommitteeToJSON mFuture
+    [ "currentLeiosCommittee" .= current
+    , "futureLeiosCommittee" .= mFuture
     ]
 
 instance EncCBOR QueryResultLeiosCommittee where
@@ -1019,8 +1101,11 @@ instance DecCBOR QueryResultLeiosCommittee where
 queryLeiosCommittee :: NewEpochState era -> QueryResultLeiosCommittee
 queryLeiosCommittee nes =
   QueryResultLeiosCommittee
-    { qrlcCurrentLeiosCommittee = snapShots ^. ssStakeSetL . ssLeiosCommitteeL
-    , qrlcFutureLeiosCommittee = SJust $ msLeiosCommittee (snapShots ^. ssStakeMarkL)
+    { qrlcCurrentLeiosCommittee = toQueryResultLeiosSeat <$> currentSeats
+    , qrlcFutureLeiosCommittee = SJust $ toQueryResultLeiosSeat <$> futureSeats
     }
   where
     snapShots = nes ^. nesEsL . esSnapshotsL
+    currentSeats = snapShots ^.. ssStakeSetL . ssLeiosCommitteeL . lcSeatsL
+    futureSeats = snapShots ^.. ssStakeMarkL . to msLeiosCommittee . lcSeatsL
+    lcSeatsL = to leiosCommitteeSeats . traversed

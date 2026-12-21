@@ -5,6 +5,6 @@
 ;
 [subrepo]
 	remote = git@github.com:IntersectMBO/ouroboros-consensus.git
-	branch = 301500d0df7e68f963cdbc5fb335d885532a2b90
-	commit = 301500d0df7e68f963cdbc5fb335d885532a2b90
-	tree = 58833132c66b914a095ea5e541efa9c8bd0f16ff
+	branch = 7b02fa85c6d4221dae984314ef9fd455a8cabee1
+	commit = 7b02fa85c6d4221dae984314ef9fd455a8cabee1
+	tree = 328b993046ced90e8bc9b2ba33e24797bf02b54b

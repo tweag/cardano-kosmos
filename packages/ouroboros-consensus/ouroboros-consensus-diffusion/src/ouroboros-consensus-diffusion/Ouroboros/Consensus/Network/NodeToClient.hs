@@ -60,6 +60,7 @@ import qualified Network.Mux as Mux
 import Network.TypedProtocol.Codec
 import qualified Network.TypedProtocol.Stateful.Codec as Stateful
 import Ouroboros.Consensus.Block
+import Ouroboros.Consensus.Config (configBlock, configCodec)
 import Ouroboros.Consensus.Ledger.Extended
 import Ouroboros.Consensus.Ledger.Query
 import Ouroboros.Consensus.Ledger.SupportsMempool
@@ -74,6 +75,11 @@ import Ouroboros.Consensus.Node.Serialisation
 import qualified Ouroboros.Consensus.Node.Tracers as Node
 import Ouroboros.Consensus.NodeKernel
 import qualified Ouroboros.Consensus.Storage.ChainDB.API as ChainDB
+import Ouroboros.Consensus.Storage.LeiosDB.API
+  ( LookupEndorserBlock
+  , lookupEndorserBlock
+  , withReader
+  )
 import Ouroboros.Consensus.Util (ShowProxy)
 import Ouroboros.Consensus.Util.IOLike
 import Ouroboros.Consensus.Util.Orphans ()
@@ -107,15 +113,18 @@ import Ouroboros.Network.Protocol.LocalTxSubmission.Type
 -- | Protocol handlers for node-to-client (local) communication
 data Handlers m peer blk = Handlers
   { hChainSyncServer ::
-      ChainDB.Follower m blk (ChainDB.WithPoint blk (Serialised blk)) ->
+      LookupEndorserBlock m ->
+      ChainDB.Follower m blk (ChainDB.WithPoint blk (Header blk, Serialised blk)) ->
       ChainSyncServer (Serialised blk) (Point blk) (Tip blk) m ()
+  -- ^ Takes the lookup for the endorser block a CertRB certifies. 'mkApps'
+  -- builds it from a LeiosDB reader opened for this connection.
   , hTxSubmissionServer ::
       LocalTxSubmissionServer (GenTx blk) (ApplyTxErr blk) m ()
   , hStateQueryServer ::
       ResourceRegistry m ->
       LocalStateQueryServer blk (Point blk) (Query blk) m ()
   , hTxMonitorServer ::
-      LocalTxMonitorServer (GenTxId blk) (GenTx blk) SlotNo m ()
+      LocalTxMonitorServer (GenTxId blk) (LocalTxMonitorTx blk) SlotNo m ()
   }
 
 mkHandlers ::
@@ -125,6 +134,8 @@ mkHandlers ::
   , LedgerSupportsProtocol blk
   , BlockSupportsLedgerQuery blk
   , ConfigSupportsNode blk
+  , BlockSupportsLeios blk
+  , SerialiseDiskConstraints blk
   ) =>
   NodeKernelArgs m addrNTN addrNTC blk ->
   NodeKernel m addrNTN addrNTC blk ->
@@ -135,6 +146,8 @@ mkHandlers NodeKernelArgs{cfg, tracers} NodeKernel{getChainDB, getMempool} =
         chainSyncBlocksServer
           (Node.chainSyncServerBlockTracer tracers)
           getChainDB
+          (configBlock cfg)
+          (configCodec cfg)
     , hTxSubmissionServer =
         localTxSubmissionServer
           (Node.localTxSubmissionServerTracer tracers)
@@ -157,7 +170,7 @@ data Codecs' blk serialisedBlk e m bCS bTX bSQ bTM = Codecs
   , cTxSubmissionCodec :: Codec (LocalTxSubmission (GenTx blk) (ApplyTxErr blk)) e m bTX
   , cStateQueryCodec ::
       Stateful.Codec (LocalStateQuery blk (Point blk) (Query blk)) e LocalStateQuery.State m bSQ
-  , cTxMonitorCodec :: Codec (LocalTxMonitor (GenTxId blk) (GenTx blk) SlotNo) e m bTM
+  , cTxMonitorCodec :: Codec (LocalTxMonitor (GenTxId blk) (LocalTxMonitorTx blk) SlotNo) e m bTM
   }
 
 type Codecs blk e m bCS bTX bSQ bTM =
@@ -317,7 +330,7 @@ identityCodecs ::
     (AnyMessage (ChainSync (Serialised blk) (Point blk) (Tip blk)))
     (AnyMessage (LocalTxSubmission (GenTx blk) (ApplyTxErr blk)))
     (Stateful.AnyMessage (LocalStateQuery blk (Point blk) (Query blk)) LocalStateQuery.State)
-    (AnyMessage (LocalTxMonitor (GenTxId blk) (GenTx blk) SlotNo))
+    (AnyMessage (LocalTxMonitor (GenTxId blk) (LocalTxMonitorTx blk) SlotNo))
 identityCodecs =
   Codecs
     { cChainSyncCodec = codecChainSyncId
@@ -346,7 +359,11 @@ data Tracers' peer blk e f = Tracers
             (Stateful.TraceSendRecv (LocalStateQuery blk (Point blk) (Query blk)) LocalStateQuery.State)
         )
   , tTxMonitorTracer ::
-      f (TraceLabelPeer peer (TraceSendRecv (LocalTxMonitor (GenTxId blk) (GenTx blk) SlotNo)))
+      f
+        ( TraceLabelPeer
+            peer
+            (TraceSendRecv (LocalTxMonitor (GenTxId blk) (LocalTxMonitorTx blk) SlotNo))
+        )
   }
 
 instance (forall a. Semigroup (f a)) => Semigroup (Tracers' peer blk e f) where
@@ -379,6 +396,7 @@ showTracers ::
   ( Monad m
   , Show peer
   , Show (GenTx blk)
+  , Show (LocalTxMonitorTx blk)
   , Show (GenTxId blk)
   , Show (ApplyTxErr blk)
   , forall fp. ShowQuery (BlockQuery blk fp)
@@ -423,6 +441,7 @@ mkApps ::
   , ShowProxy blk
   , ShowProxy (ApplyTxErr blk)
   , ShowProxy (GenTx blk)
+  , ShowProxy (LocalTxMonitorTx blk)
   , ShowProxy (GenTxId blk)
   , ShowProxy (BlockQuery blk)
   , forall fp. ShowQuery (BlockQuery blk fp)
@@ -441,16 +460,17 @@ mkApps kernel Tracers{..} Codecs{..} Handlers{..} =
     m ((), Maybe bCS)
   aChainSyncServer them channel = do
     labelThisThread "LocalChainSyncServer"
-    bracketWithPrivateRegistry
-      (chainSyncBlockServerFollower (getChainDB kernel))
-      ChainDB.followerClose
-      $ \flr ->
-        runPeer
-          (contramap (TraceLabelPeer them) tChainSyncTracer)
-          cChainSyncCodec
-          channel
-          $ chainSyncServerPeer
-          $ hChainSyncServer flr
+    withReader (getLeiosDB kernel) $ \ebReader ->
+      bracketWithPrivateRegistry
+        (chainSyncBlockServerFollower (getChainDB kernel))
+        ChainDB.followerClose
+        $ \flr ->
+          runPeer
+            (contramap (TraceLabelPeer them) tChainSyncTracer)
+            cChainSyncCodec
+            channel
+            $ chainSyncServerPeer
+            $ hChainSyncServer (lookupEndorserBlock ebReader) flr
 
   aTxSubmissionServer ::
     addrNTC ->

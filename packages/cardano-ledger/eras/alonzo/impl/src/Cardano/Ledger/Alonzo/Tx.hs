@@ -86,7 +86,12 @@ import Cardano.Ledger.Alonzo.PParams (
   getLanguageView,
   ppPricesL,
  )
-import Cardano.Ledger.Alonzo.Plutus.Context (CollectError, SupportedPlutusRunnable)
+import Cardano.Ledger.Alonzo.Plutus.Context (
+  CollectError,
+  EraPlutusContext (TxInfoResult),
+  LedgerTxInfo,
+  SupportedPlutusRunnable,
+ )
 import Cardano.Ledger.Alonzo.Scripts (
   AlonzoEraScript (..),
   CostModel,
@@ -254,6 +259,9 @@ instance EraTx AlonzoEra where
 
   allInputsTxBodyF = alonzoSpendableInputsTxBodyF
   {-# INLINEABLE allInputsTxBodyF #-}
+
+  allTxIdsTx = Set.singleton . txIdTx
+  {-# INLINE allTxIdsTx #-}
 
 alonzoTxEqRaw ::
   ( AlonzoEraTx era
@@ -451,7 +459,7 @@ instance Era era => SafeToHash (ScriptIntegrity era) where
   originalBytes (ScriptIntegrity m d l) =
     let dBytes = if null (d ^. unTxDatsL) then mempty else originalBytes d
         lBytes = serialize' (eraProtVerLow @era) (encodeLangViews l)
-     in originalBytes m <> dBytes <> lBytes
+     in mconcat [originalBytes m, dBytes, lBytes]
 
 instance
   Era era =>
@@ -641,6 +649,7 @@ data AlonzoStAnnTx l era where
     , asatPlutusRunnableCache :: Map.Map ScriptHash (SupportedPlutusRunnable era)
     , asatPlutusScriptsWithContext :: Either (NonEmpty (CollectError era)) [PlutusWithContext]
     , asatUTxO :: UTxO era
+    , asatLedgerTxInfo :: LedgerTxInfo TopTx era
     } ->
     AlonzoStAnnTx TopTx era
 
@@ -651,6 +660,7 @@ deriving instance
   , Eq (ScriptsProvided era)
   , Eq (CollectError era)
   , Eq (UTxO era)
+  , Eq (TxInfoResult era)
   ) =>
   Eq (AlonzoStAnnTx l era)
 
@@ -661,6 +671,7 @@ deriving instance
   , Show (ScriptsProvided era)
   , Show (CollectError era)
   , Show (UTxO era)
+  , Show (TxInfoResult era)
   ) =>
   Show (AlonzoStAnnTx l era)
 
@@ -679,7 +690,7 @@ instance
   ) =>
   NFData (AlonzoStAnnTx l era)
   where
-  rnf stAnnTx@(AlonzoStAnnTx _ _ _ _ _ _ _ _ _) =
+  rnf stAnnTx@(AlonzoStAnnTx _ _ _ _ _ _ _ _ _ _) =
     let AlonzoStAnnTx {..} = stAnnTx
      in asatTx `deepseq`
           asatRefScriptsSize `deepseq`
@@ -689,4 +700,5 @@ instance
                   asatPlutusRunnableCache `deepseq`
                     asatPlutusLanguagesUsed `deepseq`
                       asatUTxO `seq`
-                        rnf asatPlutusScriptsWithContext
+                        asatLedgerTxInfo `seq`
+                          rnf asatPlutusScriptsWithContext

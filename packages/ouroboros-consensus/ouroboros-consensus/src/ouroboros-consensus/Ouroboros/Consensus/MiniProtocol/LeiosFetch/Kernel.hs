@@ -75,7 +75,7 @@ import Ouroboros.Consensus.Leios.Protocol
   , LeiosProtocol (..)
   , leiosEbByteSizeBounds
   )
-import Ouroboros.Consensus.Leios.TxCache.API (evictOlderThan)
+import Ouroboros.Consensus.Leios.TxCache.API (LeiosTxCache (..))
 import Ouroboros.Consensus.Leios.Types
   ( ElectionId (..)
   , EndorserBlockHash
@@ -525,7 +525,7 @@ onForgedLeiosEb ::
 onForgedLeiosEb kernel anc = acquireForgedEb (lfkContext kernel) (ancElectionId anc)
 
 -- | Each time something might give a peer something new to do, decide what to
--- request from every peer, at most twice a second.
+-- request from every peer, at most every 20 ms.
 leiosFetchDecisionLoop ::
   forall m peer blk.
   (IOLike m, Ord peer, LedgerSupportsProtocol blk, HasHardForkHistory blk) =>
@@ -561,7 +561,7 @@ leiosFetchDecisionLoop cfg chainDB btime kernel = forever $ do
                 (max anchorSlot slot)
             )
       anchorSlot = withOrigin (SlotNo 0) id (getTipSlot (ledgerState immLedger))
-      forecastEbBounds slot = maybe (MkLeiosEbByteSizes 0 0) leiosEbByteSizeBounds <$> forecastLeiosView slot
+      forecastEbBounds slot = maybe (MkLeiosEbByteSizes 0 0 0) leiosEbByteSizeBounds <$> forecastLeiosView slot
       -- The current slot, and how many slots before it a point is still worth
       -- voting on, by the Leios periods of the ledger there, if the ledger
       -- reaches that far.
@@ -607,8 +607,10 @@ leiosFetchDecisionLoop cfg chainDB btime kernel = forever $ do
   MkLeiosFetchKernel{lfkContext, lfkPeers} = kernel
   MkLeiosFetchClientContext{lfcOutstanding, lfcReady} = lfkContext
 
+  -- An iteration took 2 ms at the 99th percentile on a 12 node devnet. Ten
+  -- times that is about a round trip within a continent.
   loopInterval :: DiffTime
-  loopInterval = 0.5
+  loopInterval = 0.02
 
 -- | Move each election's focus onto the endorser block a verified certificate
 -- certifies, as ChainSel verifies such certificates.
@@ -646,14 +648,14 @@ leiosFetchCertificateFocuser consumeValidClaims kernel = forever $ do
 -- The ChainDB prunes the LeiosDB only to the slot of the blocks it has copied
 -- to the ImmutableDB, after a delay, so pruning the LeiosTxCache as soon as the
 -- immutable tip advances usually comes first; see
--- 'Ouroboros.Consensus.Leios.TxCache.API.evictOlderThanFoldl''.
+-- 'Ouroboros.Consensus.Leios.TxCache.API.evictOlderThan'.
 pruneLeiosFetchToImmTip ::
   IOLike m =>
   LeiosFetchKernel m peer blk ->
   SlotNo ->
   m ()
 pruneLeiosFetchToImmTip kernel immTipSlot = do
-  evictOlderThan lfcTxCache immTipSlot
+  _ <- evictOlderThan lfcTxCache immTipSlot
   modifyMVar_ lfcOutstanding $ pure . pruneOutstandingToImmTip immTipSlot
   -- Offers are keyed by point and claims by election, which both order by
   -- slot first.

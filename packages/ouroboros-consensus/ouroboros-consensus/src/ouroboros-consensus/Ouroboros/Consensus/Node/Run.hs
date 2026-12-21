@@ -23,7 +23,6 @@ module Ouroboros.Consensus.Node.Run
   , RunNode
   ) where
 
-import Data.SOP (All, Top)
 import Data.Typeable (Typeable)
 import Ouroboros.Consensus.Block
 import Ouroboros.Consensus.Config.SupportsNode
@@ -88,6 +87,7 @@ class
   , SerialiseNodeToClient blk blk
   , SerialiseNodeToClient blk (Serialised blk)
   , SerialiseNodeToClient blk (GenTx blk)
+  , SerialiseNodeToClient blk (LocalTxMonitorTx blk)
   , SerialiseNodeToClient blk (GenTxId blk)
   , SerialiseNodeToClient blk SlotNo
   , SerialiseNodeToClient blk (ApplyTxErr blk)
@@ -98,8 +98,7 @@ class
   SerialiseNodeToClientConstraints blk
 
 class
-  ( All Top (HardForkIndices blk)
-  , LedgerSupportsProtocol blk
+  ( LedgerSupportsProtocol blk
   , InspectLedger blk
   , HasHardForkHistory blk
   , LedgerSupportsMempool blk
@@ -129,6 +128,7 @@ class
   , ShowProxy blk
   , ShowProxy (ApplyTxErr blk)
   , ShowProxy (GenTx blk)
+  , ShowProxy (LocalTxMonitorTx blk)
   , ShowProxy (Header blk)
   , ShowProxy (BlockQuery blk)
   , ShowProxy (TxId (GenTx blk))

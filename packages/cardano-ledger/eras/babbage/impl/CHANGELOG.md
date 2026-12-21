@@ -2,6 +2,8 @@
 
 ## 1.16.0.0
 
+* Add `Eq` and `Show` instances for `TxInfoResult BabbageEra`
+* Add `NFData` for `TransitionConfig BabbageEra`
 * Add `getTxOutsReferenceScripts`
 * Remove `feesOK`
 * Replace `TranslateEra BabbageEra (Tx TopTx)` with `TranslateEra BabbageEra MempoolTx`
@@ -11,6 +13,8 @@
 
 ### `testlib`
 
+* Add `ToExpr` instance for `TransitionConfig BabbageEra`
+* Add `EraSpec` instance for `BabbageEra` into new `Test.Cardano.Ledger.Babbage.Spec` module
 * Add `Arbitrary` instance for `MempoolTx BabbageEra`
 * Replace the `DecCBOR` instance for `Tx TopTx BabbageEra` with one for `MempoolTx BabbageEra`
 

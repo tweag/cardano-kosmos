@@ -30,6 +30,7 @@ module Ouroboros.Consensus.Ledger.SupportsMempool
   , Invalidated (..)
   , HasSizeForBlockBodyInclusion (..)
   , LedgerSupportsMempool (..)
+  , LocalTxMonitorTx
   , ReapplyTxsResult (..)
   , TxId
   , TxLimits (..)
@@ -84,6 +85,10 @@ import Ouroboros.Network.SizeInBytes as Network
 type GenTx :: Type -> Type
 data family GenTx blk
 
+-- | A mempool transaction as the LocalTxMonitor mini protocol serves it.
+type LocalTxMonitorTx :: Type -> Type
+data family LocalTxMonitorTx blk
+
 -- | Updating the ledger with a single transaction may result in a different
 -- error type as when updating it with a block
 type ApplyTxErr :: Type -> Type
@@ -130,6 +135,7 @@ class
   , NoThunks (Validated (GenTx blk))
   , Show (GenTx blk)
   , Show (Validated (GenTx blk))
+  , Show (LocalTxMonitorTx blk)
   , Show (ApplyTxErr blk)
   ) =>
   LedgerSupportsMempool blk
@@ -219,6 +225,10 @@ class
   -- | Discard the evidence that transaction has been previously validated
   txForgetValidated :: Validated (GenTx blk) -> GenTx blk
 
+  -- | Convert a validated transaction to the monitoring representation,
+  -- preserving its phase-2 validity flag in eras that have one.
+  validatedTxToLocalTxMonitorTx :: Validated (GenTx blk) -> LocalTxMonitorTx blk
+
   -- | Given a transaction, get the key-sets that we need to apply it to a
   -- ledger state. This is implemented in the Ledger. An example of non-obvious
   -- needed keys in Cardano are those of reference scripts for computing the
@@ -276,9 +286,6 @@ class
   -- WARNING The Mempool uses this method liberally, under the assumption that
   -- the returned values are memoized rather than a fresh copy, as @'GenTx blk'@
   -- does starting from the Dijkstra era.
-  --
-  -- TODO that assumption is false for the bytes half even in Dijkstra until PR
-  -- https://github.com/IntersectMBO/cardano-ledger/pull/6307 merges.
   --
   -- WARNING The hash returned here is /not/ the hash inside of 'GenTxId'. It is
   -- the @Leios.'Ouroboros.Consensus.Leios.Types.TxHash'@ instead (inlined here

@@ -16,6 +16,7 @@
 module Ouroboros.Consensus.MiniProtocol.LeiosFetch.Client.Replies
   ( LeiosFetchClientContext (..)
   , ExnLeiosFetchInvalidReply (..)
+  , ExnLeiosFetchRequestInvariantViolated (..)
   , JobMismatch (..)
   , awaitTerminate
   , nextLeiosFetchJob
@@ -28,6 +29,7 @@ module Ouroboros.Consensus.MiniProtocol.LeiosFetch.Client.Replies
 import Cardano.Ledger.Binary (DecoderError)
 import Cardano.Ledger.Dijkstra (DijkstraEra)
 import Control.Monad (void, when)
+import Control.Monad.Except (runExcept)
 import Control.Tracer (Tracer, traceWith)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
@@ -36,6 +38,7 @@ import Data.Foldable (fold, for_, toList)
 import qualified Data.IntMap.NonEmpty as NEIntMap
 import qualified Data.IntMap.Strict as IntMap
 import qualified Data.IntSet as IntSet
+import qualified Data.IntSet.NonEmpty as NEIntSet
 import qualified Data.Map.Strict as Map
 import Data.Maybe.Strict (StrictMaybe (..))
 import Data.Monoid (Sum (..))
@@ -57,10 +60,8 @@ import Ouroboros.Consensus.Leios.Acquisitions (LeiosAcquisition (..))
 import Ouroboros.Consensus.Leios.TxCache.API
   ( LandedTx (..)
   , LeiosTxCache (..)
-  , PackedEndorserBlock
   , TxState (..)
   , insertBody
-  , packEndorserBlock
   )
 import Ouroboros.Consensus.Leios.Types
   ( BytesSize
@@ -74,7 +75,6 @@ import Ouroboros.Consensus.Leios.Types
   , LeiosTx (..)
   , Serialised (..)
   , TxHash
-  , TxLocation
   , TxOffset
   , deserialiseEndorserBlock
   , encodeEndorserBlockSize
@@ -83,6 +83,7 @@ import Ouroboros.Consensus.Leios.Types
   , hashLeiosTx
   , hashSerialisedEndorserBlock
   , leiosEbByteSizes
+  , maxTxsPerEndorserBlock
   )
 import Ouroboros.Consensus.MiniProtocol.LeiosFetch.Client (SomeLeiosFetchJob (..))
 import Ouroboros.Consensus.MiniProtocol.LeiosFetch.Decision
@@ -112,7 +113,7 @@ import Ouroboros.Consensus.MiniProtocol.LeiosFetch.Trace
   , fetchArrivalGood
   , fetchArrivalInvalid
   )
-import Ouroboros.Consensus.MiniProtocol.LeiosFetch.Type (Message (..), offsetsToBitmap)
+import Ouroboros.Consensus.MiniProtocol.LeiosFetch.Type (Message (..), txsBitmapFromTxIndices)
 import Ouroboros.Consensus.Storage.LeiosDB.API
   ( LeiosDbWriter (..)
   , LocalFills
@@ -127,12 +128,15 @@ import Ouroboros.Consensus.Util.IOLike
   , atomically
   , evaluate
   , modifyMVar
+  , modifyMVarMasked
   , readTVar
   , retry
   , throwIO
+  , throwSTM
   , tryPutMVar
   , writeTVar
   )
+import Ouroboros.Consensus.Util.SparseBitmap (SparseBitmapError)
 import Ouroboros.Network.ControlMessage (ControlMessage (..), ControlMessageSTM)
 
 -- | What every LeiosFetch client of the node shares.
@@ -141,7 +145,7 @@ data LeiosFetchClientContext m peer = MkLeiosFetchClientContext
   , lfcOutstanding :: !(StrictMVar m (LeiosOutstanding peer))
   , lfcReady :: !(StrictMVar m ())
   -- ^ Filled by anything that might unblock a new fetch decision.
-  , lfcTxCache :: !(LeiosTxCache m () VersionWord16 PackedEndorserBlock)
+  , lfcTxCache :: !(LeiosTxCache m () VersionWord16)
   -- ^ Records each validated tx with the major protocol version it was
   -- validated under. The Mempool and LeiosVoting validate a tx only under the
   -- current major version, so a recorded validation still holds exactly when
@@ -149,6 +153,11 @@ data LeiosFetchClientContext m peer = MkLeiosFetchClientContext
   , lfcWriter :: !(LeiosDbWriter m)
   , lfcNotify :: !(LeiosAcquisition -> STM m ())
   -- ^ Emit an acquisition to the rest of the node.
+  --
+  -- Called with asynchronous exceptions masked while holding 'lfcOutstanding',
+  -- so this action must not block. If it ever uses a bounded queue, for
+  -- example, revisit these under-lock uses: blocking STM remains interruptible
+  -- even while masked.
   , lfcSystemTime :: !(SystemTime m)
   -- ^ For reporting how long after its point's slot began an endorser block,
   -- or its transactions, were acquired.
@@ -192,6 +201,15 @@ data ExnLeiosFetchInvalidReply
       !Word64
       -- | the most the ledger allows
       !Word64
+  | -- | The referenced transaction definitely fails its slot's maxTxSize
+    -- check: even allowing for serialization overhead, the bytes the ledger
+    -- checks must exceed maxTxSize. The exact check remains with the ledger.
+    ExnLeiosTxDefinitelyTooBig
+      !LeiosPoint
+      -- | the largest referenced transaction
+      !Word64
+      -- | the slot's maxTxSize multiplied by 1.01, rounded down
+      !Word64
   | -- | Not as many transactions arrived as were requested.
     ExnLeiosBlockTxsWrongCount
       !LeiosPoint
@@ -209,6 +227,18 @@ instance Exception ExnLeiosFetchInvalidReply
 -- | How a job's transactions differ from what it covers.
 data JobMismatch = JobBytesSizeMismatch | JobCommitmentMismatch
   deriving Show
+
+-- | A node-local invariant of its own outgoing request was violated: never
+-- expected, since a job's offsets are always non-empty and within the
+-- bitmap's width by construction.
+data ExnLeiosFetchRequestInvariantViolated
+  = -- | The request's jobs named no offsets at all.
+    ExnLeiosBlockTxsRequestEmpty !LeiosPoint
+  | -- | The request's offsets could not be named by a 'TxsBitmap'.
+    ExnLeiosBlockTxsRequestBitmap !LeiosPoint !SparseBitmapError
+  deriving Show
+
+instance Exception ExnLeiosFetchRequestInvariantViolated
 
 -----
 
@@ -235,22 +265,31 @@ nextLeiosFetchJob ::
 nextLeiosFetchJob ctx peer reqsVar =
   readTVar reqsVar >>= \case
     Seq.Empty -> retry
-    req Seq.:<| reqs -> toJob req <$ writeTVar reqsVar reqs
+    req Seq.:<| reqs -> do
+      job <- toJob req
+      job <$ writeTVar reqsVar reqs
  where
   -- Replies are processed right on the pipelined peer's collector thread:
   -- everything they touch is thread-safe.
   toJob = \case
     LeiosBlockRequest req ->
-      MkSomeLeiosFetchJob
-        (MsgLeiosBlockRequest (lbrPoint req))
-        (\(MsgLeiosBlock bytes) -> processLeiosBlock ctx peer req bytes)
+      pure $
+        MkSomeLeiosFetchJob
+          (MsgLeiosBlockRequest (lbrPoint req))
+          (\(MsgLeiosBlock bytes) -> processLeiosBlock ctx peer req bytes)
     LeiosBlockTxsRequest req@(MkLeiosBlockTxsRequest p jobs) ->
       -- The wire request is just the point and bitmap: the union of the
       -- covered jobs' offsets.
-      let bitmaps = offsetsToBitmap (foldMap (\(Jobs.MkLeiosJob offs _ _) -> offs) jobs)
-       in MkSomeLeiosFetchJob
-            (MsgLeiosBlockTxsRequest p bitmaps)
-            (\(MsgLeiosBlockTxs txs) -> processLeiosBlockTxs ctx peer req txs)
+      let mayOffsets = NEIntSet.nonEmptySet (foldMap (\(Jobs.MkLeiosJob offs _ _) -> offs) jobs)
+       in case mayOffsets of
+            Nothing -> throwSTM (ExnLeiosBlockTxsRequestEmpty p)
+            Just offsets -> case runExcept (txsBitmapFromTxIndices maxTxsPerEndorserBlock offsets) of
+              Left err -> throwSTM (ExnLeiosBlockTxsRequestBitmap p err)
+              Right txsBitmap ->
+                pure $
+                  MkSomeLeiosFetchJob
+                    (MsgLeiosBlockTxsRequest p txsBitmap)
+                    (\(MsgLeiosBlockTxs txs) -> processLeiosBlockTxs ctx peer req txs)
 
 -- | Take in an endorser block that arrived in reply to this request.
 --
@@ -258,8 +297,9 @@ nextLeiosFetchJob ctx peer reqsVar =
 -- asked for or they are not, and no announcement gets a say. Bytes that are
 -- the right block but not the size the peer offered still cost the peer its
 -- connection. Bytes larger than the ledger allows, referencing more
--- transaction bytes than it allows, or that do not decode, are never written,
--- so the node never offers them onward.
+-- transaction bytes than it allows, referencing a transaction that must fail
+-- its slot's maxTxSize check, or failing to decode, are never written, so the
+-- node never offers them onward.
 --
 -- The hash is checked before the bytes are decoded. They decode at Dijkstra's
 -- ledger version, the only era with endorser blocks.
@@ -304,7 +344,7 @@ processLeiosBlock ctx peer req bytes = do
           -- some recent point holds any of them, so that the body
           -- write copies those rather than us fetching them again.
           (summary, fills) <-
-            insertBodyAndFoldl' lfcTxCache point (packEndorserBlock eb) Map.empty snocLocated
+            insertBody lfcTxCache point eb
           pure (cleaned, BodyToWrite eb fills summary)
   void $ tryPutMVar lfcReady ()
   case disposition of
@@ -344,6 +384,9 @@ processLeiosBlock ctx peer req bytes = do
         Right eb
           | lebTxsSize sizes > lebTxsSize limits ->
               Left $ ExnLeiosClosureTooBig point (lebTxsSize sizes) (lebTxsSize limits)
+          | lebMaxSizeOfReferencedTx sizes > lebMaxSizeOfReferencedTx limits ->
+              Left $
+                ExnLeiosTxDefinitelyTooBig point (lebMaxSizeOfReferencedTx sizes) (lebMaxSizeOfReferencedTx limits)
           | otherwise -> Right eb
          where
           sizes = leiosEbByteSizes eb
@@ -381,7 +424,10 @@ settleBody ::
   Set TxOffset ->
   m ()
 settleBody ctx peer point eb heldOffs = do
-  traces <- modifyMVar lfcOutstanding $ \outstanding ->
+  -- Mask notification and state installation together: cancellation must not
+  -- restore the old state after an acquisition was emitted, or a later reply
+  -- could emit the acquisition again.
+  traces <- modifyMVarMasked lfcOutstanding $ \outstanding ->
     case Map.lookup point (ebState outstanding) of
       Nothing -> pure (outstanding, \_now -> [arrived fetchArrivalEvicted])
       Just (MkEbState _onset BodyAcquired{}) -> pure (outstanding, \_now -> [arrived fetchArrivalExtra])
@@ -529,7 +575,7 @@ acquireForgedEb ::
   ForgedEndorserBlock ->
   m ()
 acquireForgedEb ctx elId forged = do
-  _ <- insertBody lfcTxCache point (packEndorserBlock eb)
+  _ <- insertBody lfcTxCache point eb
   written <-
     writeEbBody lfcWriter point eb mempty (Map.fromList (zip [0 ..] (toList (forgedEbTxs forged))))
   _ <- await written
@@ -542,7 +588,8 @@ acquireForgedEb ctx elId forged = do
       [ MkLandedTx off txHash size (TxValidated (forgedEbTxsProtVer forged))
       | (off, (txHash, size)) <- zip [0 ..] refs
       ]
-  (onset, acquired) <- modifyMVar lfcOutstanding $ \outstanding -> do
+  -- Mask notification and state installation together, as in 'settleBody'.
+  (onset, acquired) <- modifyMVarMasked lfcOutstanding $ \outstanding -> do
     let (outstanding', acquired) = holdForgedEb elId ebHash (encodeEndorserBlockSize eb) outstanding
     atomically $ mapM_ lfcNotify acquired
     pure
@@ -568,18 +615,6 @@ acquireForgedEb ctx elId forged = do
   ebHash = endorserBlockHash eb
   point = MkLeiosPoint (electionSlot elId) ebHash
   refs = endorserBlockReferences eb
-
--- | Add a tx's location, if it has one, as a fill of its offset.
-snocLocated ::
-  LocalFills ->
-  TxOffset ->
-  TxHash ->
-  BytesSize ->
-  Maybe TxLocation ->
-  LocalFills
-snocLocated acc off _txh _sz = \case
-  Just loc -> Map.insert off loc acc
-  Nothing -> acc
 
 -- | Take in transactions that arrived in reply to this request.
 processLeiosBlockTxs ::
@@ -682,7 +717,8 @@ settleTxs ::
   FetchArrivalBytes ->
   m ()
 settleTxs ctx peer req@(MkLeiosBlockTxsRequest point _jobs) arrival = do
-  traces <- modifyMVar lfcOutstanding $ \outstanding -> do
+  -- Mask notification and state installation together, as in 'settleBody'.
+  traces <- modifyMVarMasked lfcOutstanding $ \outstanding -> do
     let outstanding' = completeTxRequest peer req outstanding
     case (Map.lookup point (ebState outstanding), Map.lookup point (ebState outstanding')) of
       -- This reply's write completed the closure.

@@ -1,5 +1,82 @@
 # Changelog for cardano-cli
 
+## 11.9.0.0 -- 2026-12-20
+
+- Add `query leios-committee`, printing the Leios voting committees of the current and the next epoch.
+  `query pool-state` now reports each pool's state from the ledger's stake pool state query, including the epoch its voting key was registered in, its future parameters and retirement epoch.
+  (feature, breaking)
+  [PR 1525](https://github.com/intersectmbo/cardano-cli/pull/1525)
+
+- `cardano-cli dijkstra stake-pool bls-registration-certificate offline` can now take the pool parameters from the output of `query pool-state` instead of a registration certificate. Pass `--pool-state-file` and `--stake-pool-id`, then choose `--current-params` to keep the pool's current parameters or `--pending-params` to keep the parameters of its pending update. With `--current-params` you must also give `--mainnet` or `--testnet-magic`, because the pool-state output does not say which network the pool's reward account belongs to.
+  
+  The new `cardano-cli dijkstra stake-pool bls-registration-certificate online` command reads the pool parameters from a running node, so you do not need to run `query pool-state` first. It takes the usual node connection options, `--stake-pool-id`, and either `--current-params` or `--pending-params`. The network comes from the node connection, so no extra network option is needed.
+  
+  When the parameters come from `query pool-state` output or from a node, the command warns if the new certificate replaces a pending update of the pool, or if it cancels a retirement that is scheduled for the pool.
+  (feature)
+  [PR 1525](https://github.com/intersectmbo/cardano-cli/pull/1525)
+
+- Support signed sub-transactions in Dijkstra transaction build, querying their inputs and certificates and balancing the enclosing transaction without changing their signatures.
+  (feature)
+  [PR 1525](https://github.com/intersectmbo/cardano-cli/pull/1525)
+
+- Build against cardano-api 11.13, cardano-config 4.0.0.0, ouroboros-network 3.0.0.0 and cardano-diffusion 2.0.0.0.
+  (compatible)
+  [PR 1525](https://github.com/intersectmbo/cardano-cli/pull/1525)
+
+- In `cardano-cli dijkstra governance action create-protocol-parameters-update`, replace `--ref-inputs-cost-per-multi-asset-policy` with `--ref-inputs-cost-per-multi-asset-byte`. Specify the cost in lovelace per byte of multi-asset data in reference inputs.
+  (breaking)
+  [PR 1525](https://github.com/intersectmbo/cardano-cli/pull/1525)
+
+## 11.8.0.0 -- 2026-12-17
+
+- `transaction build` no longer repeats the era and balancing queries, so balancing, the current treasury value and the `--calculate-plutus-script-cost` output use the same ledger state. `runTxBuild` is now exported and takes the queried state instead of a socket path and network ID.
+  (bugfix, optimisation, compatible)
+  [PR 1521](https://github.com/intersectmbo/cardano-cli/pull/1521)
+
+- Signing keys from `node key-gen-KES`, `node key-gen-VRF` and `node key-gen-BLS` can be written into the output file itself, instead of replacing the file, by giving it with `--signing-key-file-in-place` instead of `--signing-key-file` (in library code, wrap the `skeyFile` field of `NodeKeyGenKESCmdArgs`, `NodeKeyGenVRFCmdArgs` and `NodeKeyGenBLSCmdArgs` in `SigningKeyToFile`).
+  (breaking, feature)
+  [PR 1516](https://github.com/intersectmbo/cardano-cli/pull/1516)
+
+- Signing keys in bech32 from `node key-gen-KES` and `node key-gen-VRF` given with `--signing-key-file` replace the file with a new one readable only by its owner, like those in text envelope format, instead of being written into the existing file.
+  (bugfix)
+  [PR 1516](https://github.com/intersectmbo/cardano-cli/pull/1516)
+
+- File, directory and output failures now include the command and caller’s stack. Output failures return an error, while closed stdout pipes remain quiet.
+  (feature, bugfix)
+  [PR 1515](https://github.com/intersectmbo/cardano-cli/pull/1515)
+
+- Signing keys from `node key-gen-KES`, `node key-gen-VRF` and `node key-gen-BLS` can be written to `/dev/stdout`, and output files given as `-` are written to standard output.
+  (bugfix, feature)
+  [PR 1514](https://github.com/intersectmbo/cardano-cli/pull/1514)
+
+- The estimated fee from `transaction build` is printed to standard error instead of standard output, so that an output file given as `-` is the only thing on standard output; read the fee from standard error.
+  (breaking)
+  [PR 1514](https://github.com/intersectmbo/cardano-cli/pull/1514)
+
+- `transaction view` prints `auxiliary scripts` as a list with one entry for each script, in the format of the `script data` of a witness set script, instead of one string of Haskell `show` text. Update scripts that read it.
+  (breaking)
+  [PR 1509](https://github.com/intersectmbo/cardano-cli/pull/1509)
+
+- `governance action view` fails when it cannot write its output, instead of ignoring the error. The `friendly*` functions in `Cardano.CLI.Compatible.Json.Friendly` throw on a write error instead of returning `Either`.
+  (breaking, bugfix)
+  [PR 1509](https://github.com/intersectmbo/cardano-cli/pull/1509)
+
+- `transaction view` prints native scripts, in `scripts` and `auxiliary scripts`, as JSON in the format of script files instead of text. This fixes a crash on Dijkstra native scripts that have a guard, and sub-scripts are printed in their order instead of reversed. Update scripts that read them.
+  (breaking, bugfix)
+  [PR 1509](https://github.com/intersectmbo/cardano-cli/pull/1509)
+
+- Accept BLS signing keys, in text envelope and bech32 form, in `key verification-key`.
+  (bugfix)
+  [PR 1502](https://github.com/intersectmbo/cardano-cli/pull/1502)
+
+- `transaction view` also reads signed and unsigned sub-transaction files, with `--tx-file` or `--tx-body-file`.
+  (feature)
+  [PR 1496](https://github.com/intersectmbo/cardano-cli/pull/1496)
+
+- Show guards and required top-level guards in `transaction view`.
+  (feature)
+  [PR 1494](https://github.com/intersectmbo/cardano-cli/pull/1494)
+
 ## 11.7.0.0 -- 2026-11-05
 
 - Bump cardano-api to 11.12.0 and add Dijkstra protocol parameter options to governance action create-protocol-parameters-update for the minimum pool margin, maximum pledge leverage, Peras parameters, and reference-input costs. --no-max-pledge-leverage and --no-peras-bootstrap-round propose setting those optional parameters to no value.

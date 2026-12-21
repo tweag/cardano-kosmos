@@ -269,6 +269,7 @@ data ThreadNetworkArgs m blk = ThreadNetworkArgs
   , tnaVersion :: NodeToNodeVersion
   , tnaBlockVersion :: BlockNodeToNodeVersion blk
   , tnaTxLogicVersion :: TxSubmissionLogicVersion
+  , tnaPreparationLeadSlots :: PreparationLeadSlots
   }
 
 {-------------------------------------------------------------------------------
@@ -358,6 +359,7 @@ runThreadNetwork
     , tnaVersion = version
     , tnaBlockVersion = blockVersion
     , tnaTxLogicVersion = txLogicVersion
+    , tnaPreparationLeadSlots = preparationLeadSlots
     } = withRegistry $ \sharedRegistry -> do
     mbRekeyM <- sequence mbMkRekeyM
 
@@ -821,16 +823,16 @@ runThreadNetwork
             (ChainDB.AddBlockValidation (ChainDB.InvalidBlock e p)) ->
               traceWith invalidTracer (p, e)
           ChainDB.TraceAddBlockEvent
-            (ChainDB.AddedBlockToVolatileDB p bno IsNotEBB FallingEdge) ->
+            (ChainDB.AddedBlockToVolatileDB p bno IsNotEBB _ FallingEdge) ->
               traceWith addTracer (p, bno)
           ChainDB.TraceAddBlockEvent
-            (ChainDB.AddedToCurrentChain events p _old new _) ->
+            (ChainDB.AddedToCurrentChain events p _old new _ _) ->
               let (warnings, updates) = partitionLedgerEvents events
                in assertWithMsg (noWarnings warnings) $ do
                     mapM_ (traceWith updatesTracer) updates
                     traceWith selTracer (ChainDB.newTipPoint p, prj new)
           ChainDB.TraceAddBlockEvent
-            (ChainDB.SwitchedToAFork events p _old new _) ->
+            (ChainDB.SwitchedToAFork events p _old new _ _) ->
               let (warnings, updates) = partitionLedgerEvents events
                in assertWithMsg (noWarnings warnings) $ do
                     mapM_ (traceWith updatesTracer) updates
@@ -987,7 +989,8 @@ runThreadNetwork
       -- have been added.
       --
       -- Key facts: The thread that adds the crucial transactions updates this
-      -- variable, and the forge tracer for 'TraceNodeIsLeader' blocks on it.
+      -- variable, and the forge tracer for 'TraceStartForgePrepared' and
+      -- 'TraceStartForgeUnprepared' blocks on it.
       (unblockForge, blockOnCrucial) <- do
         var <- uncheckedNewTVarM 0
         pure
@@ -1003,7 +1006,7 @@ runThreadNetwork
         instrumentationTracers =
           nullTracers
             { chainSyncClientTracer = mkTracer $ \case
-                TraceLabelPeer _ (CSClient.TraceDownloadedHeader hdr) ->
+                TraceLabelPeer _ (CSClient.TraceDownloadedHeader hdr _) ->
                   case blockPoint hdr of
                     GenesisPoint -> pure ()
                     BlockPoint s h ->
@@ -1015,8 +1018,11 @@ runThreadNetwork
                 _ -> pure ()
             , forgeTracer = mkTracer $ \(TraceLabelCreds _ ev) -> do
                 traceWith (nodeEventsForges nodeInfoEvents) ev
+                -- At the slot, right before forging: on the prepared block, or
+                -- without preparation, before reading the mempool.
                 case ev of
-                  TraceNodeIsLeader s -> atomically $ blockOnCrucial s
+                  TraceStartForgePrepared s -> atomically $ blockOnCrucial s
+                  TraceStartForgeUnprepared s -> atomically $ blockOnCrucial s
                   _ -> pure ()
             }
 
@@ -1065,7 +1071,8 @@ runThreadNetwork
           (kaRng, rng') = splitGen rng
           (gsmRng, rng'') = splitGen rng'
           (psRng, rng''') = splitGen rng''
-          (lfRng, chainSyncRng) = splitGen rng'''
+          (lfRng, rng'''') = splitGen rng'''
+          (ttRng, chainSyncRng) = splitGen rng''''
       publicPeerSelectionStateVar <- makePublicPeerSelectionStateVar
       -- Only recorded: the ChainDB is not given it, so it always delays
       -- snapshots, as by default.
@@ -1090,11 +1097,13 @@ runThreadNetwork
               , blockFetchSize = estimateBlockSize
               , mempoolCapacityOverride = NoMempoolCapacityBytesOverride
               , mempoolTimeoutConfig = Nothing
+              , preparedForgingLeadSlots = preparationLeadSlots
               , keepAliveRng = kaRng
               , peerSharingRng = psRng
               , leiosAcquisitions
               , nextNewLeiosValidClaims = consumeNewLeiosValidClaims newLeiosValidClaims
               , leiosFetchRng = lfRng
+              , txTierRng = ttRng
               , leiosTxCacheSalt = (0, 1) -- Deterministic simulation fixture.
               , leiosAnnouncementAgeLimits = defaultLeiosAnnouncementAgeLimits
               , miniProtocolParameters =
@@ -1500,6 +1509,20 @@ directedEdgeInner
                       neverReturns
                       NTN.aKeepAliveClient
                       NTN.aKeepAliveServer
+                      (\_ -> pure ())
+                  , miniProtocol
+                      "LeiosNotify"
+                      neverReturns
+                      neverReturns
+                      NTN.aLeiosNotifyClient
+                      NTN.aLeiosNotifyServer
+                      (\_ -> pure ())
+                  , miniProtocol
+                      "LeiosFetch"
+                      neverReturns
+                      neverReturns
+                      NTN.aLeiosFetchClient
+                      NTN.aLeiosFetchServer
                       (\_ -> pure ())
                   ]
    where

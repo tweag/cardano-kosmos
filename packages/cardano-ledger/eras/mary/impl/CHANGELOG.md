@@ -2,12 +2,20 @@
 
 ## 1.12.0.0
 
+* Hide `AssetName` constructor in favor of new smart constructor `mkAssetName`
+* Hide `assetNameBytes` field setter/accessor in favor of new `assetNameToByteArray`
+* Add `assetNameToByteString`
+* Switch the representation of `AssetName` and of `CompactValueMultiAsset` from `ShortByteString` to `ByteArray`.
+* Add `NFData` for `TransitionConfig MaryEra`
 * Replace `TranslateEra MaryEra (Tx TopTx)` with `TranslateEra MaryEra MempoolTx`
 * Move `EncCBOR`, `ToCBOR` and annotator `DecCBOR` instances from `Tx l MaryEra` to `MempoolTx MaryEra`
 * Generalize the `wireSizeTxF` re-export and remove the `binaryUpgradeTx` re-export from `Cardano.Ledger.Mary.Core`
 
 ### `testlib`
 
+* Add `IsString` instance for `AssetName` to `Test.Cardano.Ledger.Mary.Arbitrary`
+* Add `ToExpr` instance for `TransitionConfig MaryEra`
+* Add `EraSpec` instance for `MaryEra` into new `Test.Cardano.Ledger.Mary.Spec` module
 * Add `Arbitrary` instance for `MempoolTx MaryEra`
 * Replace the `DecCBOR` instance for `Tx TopTx MaryEra` with one for `MempoolTx MaryEra`
 * Move `mkTokenMintingTx` to `cardano-ledger-alonzo:testlib`

@@ -60,6 +60,10 @@ A key that sits next to `Configuration` rather than inside it moves inside. If
 the same key sits in both places, the one inside `Configuration` wins, and
 `migrate` raises an `EnvelopeKeyCollision` warning.
 
+A key that sits on its own, rather than in the section it belongs to, moves into
+that section. If the section already holds the same key, the one inside the
+section wins, and `migrate` raises a `SectionKeyCollision` warning.
+
 ## Renamed keys
 
 `migrate` rewrites these names. The parser rejects the old ones.
@@ -81,6 +85,8 @@ the same key sits in both places, the one inside `Configuration` wins, and
 | `TargetNumberOfEstablishedBigLedgerPeers` | `DeadlineTargetNumberOfEstablishedBigLedgerPeers` |
 | `TargetNumberOfActiveBigLedgerPeers` | `DeadlineTargetNumberOfActiveBigLedgerPeers` |
 | `MempoolCapacityBytesOverride` | `CapacityBytesOverride` |
+| `LeiosAnnouncementAgeLimits` | `AnnouncementAgeLimits` (under `Leios`) |
+| `TxSubmissionLogicVersion` | `TxSubmissionLogic`, with its value rewritten (see [The tx-submission logic](#the-tx-submission-logic)) |
 
 The sections lose their `Config` suffix. They are renamed only directly under
 `Configuration`, where sections live:
@@ -140,7 +146,7 @@ Older files wrote many keys flat, at the top level. `migrate` moves each one
 under the section that owns it. For example `ConsensusMode` moves under
 `Consensus`, and `LedgerDB` moves under `Storage`.
 
-Three groups change shape as well as place.
+Four groups change shape as well as place.
 
 ### Snapshot options
 
@@ -175,6 +181,45 @@ becomes the tagged form:
 ```
 
 `Backend: "V2InMemory"` stays as it is.
+
+### The tx-submission logic
+
+`TxSubmissionLogicVersion` becomes `TxSubmissionLogic`, under `Network`, and
+its value is rewritten to the tagged form:
+
+| Old value | Current value |
+|-----------|---------------|
+| `"TxSubmissionLogicV1"` | `"V1"` |
+| `"TxSubmissionLogicV2"` | `{ "V2": {} }` |
+
+`{ "V2": {} }` is the V2 logic with its default settings, ten of each of
+`MaxUnacknowledgedTxIds` and `MaxTxIdsToRequest`. Any other value is kept as
+written, and the parser rejects it.
+
+The node reads the V2 settings from two flat keys, which move into the V2
+object under shorter names:
+
+| Old name | Current name |
+|----------|--------------|
+| `TxSubmissionMaxUnacknowledgedTxIds` | `MaxUnacknowledgedTxIds` |
+| `TxSubmissionMaxTxIdsToRequest` | `MaxTxIdsToRequest` |
+
+```json
+"TxSubmissionLogicVersion": "TxSubmissionLogicV2",
+"TxSubmissionMaxUnacknowledgedTxIds": 30,
+"TxSubmissionMaxTxIdsToRequest": 20
+```
+
+becomes
+
+```json
+"TxSubmissionLogic": { "V2": { "MaxUnacknowledgedTxIds": 30, "MaxTxIdsToRequest": 20 } }
+```
+
+If the V2 object already states a setting, it wins, and `migrate` raises a
+`RenamedKeyCollision` warning. With the V1 logic, or with no
+`TxSubmissionLogicVersion` (V1 is the default), the two keys are dropped: the
+node ignores them under V1, so dropping them changes nothing.
 
 ### Tracing
 

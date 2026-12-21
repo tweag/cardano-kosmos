@@ -16,9 +16,12 @@ import Test.Cardano.Ledger.Common
 import qualified Test.Cardano.Ledger.Conway.Imp as ConwayImp
 import qualified Test.Cardano.Ledger.Dijkstra.Imp.BbodySpec as BBODY
 import qualified Test.Cardano.Ledger.Dijkstra.Imp.CertSpec as CERT
+import qualified Test.Cardano.Ledger.Dijkstra.Imp.EbBuilderSpec as EbBuilder
 import qualified Test.Cardano.Ledger.Dijkstra.Imp.EbSpec as EB
 import qualified Test.Cardano.Ledger.Dijkstra.Imp.EntitiesSpec as ENTITIES
+import qualified Test.Cardano.Ledger.Dijkstra.Imp.EpochSpec as EPOCH
 import qualified Test.Cardano.Ledger.Dijkstra.Imp.LedgerSpec as LEDGER
+import qualified Test.Cardano.Ledger.Dijkstra.Imp.LedgersSpec as LEDGERS
 import qualified Test.Cardano.Ledger.Dijkstra.Imp.LeiosCertSpec as LEIOSCERT
 import qualified Test.Cardano.Ledger.Dijkstra.Imp.MempoolSpec as MEMPOOL
 import qualified Test.Cardano.Ledger.Dijkstra.Imp.PoolSpec as POOL
@@ -39,7 +42,6 @@ spec ::
   ( DijkstraEraImp era
   , Event (EraRule "EPOCH" era) ~ Conway.ConwayEpochEvent era
   , Event (EraRule "NEWEPOCH" era) ~ Conway.ConwayNewEpochEvent era
-  , Event (EraRule "HARDFORK" era) ~ Conway.ConwayHardForkEvent era
   , Event (EraRule "RUPD" era) ~ Shelley.RupdEvent
   , HashAnnotated (Tx TopTx era) EraIndependentTx
   ) =>
@@ -51,10 +53,12 @@ spec era = do
     BBODY.spec
     LEIOSCERT.spec
     LEDGER.spec
+    LEDGERS.spec
     MEMPOOL.spec
     SUBLEDGER.spec
     CERT.spec
     ENTITIES.spec
+    EPOCH.spec
     SUBGOV.spec
     POOL.spec
     SNAP.spec
@@ -67,6 +71,7 @@ spec era = do
     SUBPOOL.spec
     SUBGOVCERT.spec
     EB.spec
+    EbBuilder.spec
 
 dijkstraOnlySpec :: Spec
 dijkstraOnlySpec =

@@ -11,21 +11,27 @@ module Cardano.Configuration.Genesis.Byron
 
 import Cardano.Chain.Genesis
   ( Config
+  , ConfigurationError (..)
+  , GenesisDataError (..)
   , GenesisHash (unGenesisHash)
   , configGenesisData
   , mkConfigFromFile
   , readGenesisData
   )
-import Cardano.Crypto.Hash (Blake2b_256, Hash, hashFromBytes, hashToBytes)
+import Cardano.Crypto.Hash (Blake2b_256, Hash, hashFromBytes, hashToBytes, hashToStringAsHex)
 import qualified Cardano.Crypto.Hashing as Byron
 import Cardano.Crypto.ProtocolMagic (RequiresNetworkMagic)
 import qualified Cardano.Crypto.Raw as Byron
+import Control.Exception (displayException)
 import Control.Monad.Trans.Except (runExceptT)
 import Data.Aeson (Value, object, (.=))
 import qualified Data.Aeson as Aeson
 import Data.Bifunctor (first)
 import Data.ByteString (ByteString)
 import Data.Functor.Identity (runIdentity)
+import qualified Data.Text as T
+import Formatting (build, formatToString)
+import GHC.IO.Exception (IOException (ioe_filename, ioe_handle))
 import qualified Text.JSON.Canonical as Canonical
 
 -- | The parsed Byron genesis (data, hash, network-magic requirement and UTxO
@@ -48,7 +54,18 @@ readByronGenesisConfig ::
 readByronGenesisConfig rnm expected fp = do
   let expectedRaw :: Byron.Hash Byron.Raw
       expectedRaw = Byron.unsafeAbstractHashFromBytes (hashToBytes expected)
-  first show <$> runExceptT (mkConfigFromFile rnm fp expectedRaw)
+  first message <$> runExceptT (mkConfigFromFile rnm fp expectedRaw)
+ where
+  -- The error in words. The caller names the file, so the message does not
+  -- repeat it. A Byron hash shows as hex.
+  message = \case
+    GenesisHashMismatch actual _ ->
+      "the file's hash is "
+        <> show (unGenesisHash actual)
+        <> ", but the configuration gives "
+        <> hashToStringAsHex expected
+    ConfigurationGenesisDataError err -> renderGenesisDataError err
+    GenesisHashDecodeError err -> "could not decode the genesis hash: " <> T.unpack err
 
 -- | The hash a configuration pins a Byron genesis file to: the @Blake2b_256@
 -- hash of its canonical-JSON rendering, as 'readByronGenesisConfig' checks it.
@@ -56,11 +73,21 @@ byronGenesisFileHash :: FilePath -> IO (Either String (Hash Blake2b_256 ByteStri
 byronGenesisFileHash fp = do
   result <- runExceptT (readGenesisData fp)
   pure $ case result of
-    Left err -> Left (show err)
+    Left err -> Left (renderGenesisDataError err)
     Right (_, genesisHash) ->
       case hashFromBytes (Byron.abstractHashToBytes (unGenesisHash genesisHash)) of
         Just h -> Right h
         Nothing -> Left "the Byron genesis hash is not a Blake2b_256 hash"
+
+-- | A Byron genesis file that cannot be read or decoded, in the words the other
+-- eras use: the system's message without the file (the caller gives it) for a
+-- file that cannot be read, and @could not decode the file: \<message\>@, on one
+-- line, for a file that does not decode.
+renderGenesisDataError :: GenesisDataError -> String
+renderGenesisDataError = \case
+  GenesisDataIOError e -> displayException e{ioe_filename = Nothing, ioe_handle = Nothing}
+  GenesisDataParseError e -> "could not decode the file: " <> unwords (lines (T.unpack e))
+  GenesisDataSchemaError e -> "could not decode the file: " <> formatToString build e
 
 -- | Render a parsed Byron genesis as an (aeson) JSON 'Value'. Byron genesis is
 -- /canonical/ JSON (not the @aeson@ JSON of the later eras), so we re-encode the

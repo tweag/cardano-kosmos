@@ -100,7 +100,13 @@ import Cardano.Ledger.Credential
 import Cardano.Ledger.HKD
 import Cardano.Ledger.Hashes (GenDelegPair (..), GenDelegs (..))
 import Cardano.Ledger.Keys (BootstrapWitness, WitVKey, coerceKeyRole)
-import Cardano.Ledger.Mary.Value (AssetName (..), MaryValue (..), MultiAsset (..), PolicyID (..))
+import Cardano.Ledger.Mary.Value (
+  AssetName,
+  MaryValue (..),
+  MultiAsset (..),
+  PolicyID (..),
+  assetNameToByteArray,
+ )
 import Cardano.Ledger.MemoBytes
 import Cardano.Ledger.Plutus.Data
 import Cardano.Ledger.Plutus.Language
@@ -162,6 +168,7 @@ import Test.Cardano.Ledger.Constrained.Conway.Instances.Basic
 import Test.Cardano.Ledger.Constrained.Conway.Instances.PParams ()
 import Test.Cardano.Ledger.Conway.Arbitrary ()
 import Test.Cardano.Ledger.Core.Utils
+import Test.Cardano.Ledger.Mary.Arbitrary (mkAssetNamePartial)
 import Test.Cardano.Ledger.Shelley.Utils
 import Test.Cardano.Ledger.TreeDiff (ToExpr)
 import Test.Cardano.Slotting.Numeric ()
@@ -714,6 +721,17 @@ instance Era era => HasSimpleRep (PoolCert era)
 
 instance Era era => HasSpec (PoolCert era)
 
+instance Typeable pp => HasSpec (LeiosVerificationKey pp) where
+  type TypeSpec (LeiosVerificationKey pp) = ()
+  emptySpec = ()
+  combineSpec _ _ = TrueSpec
+  genFromTypeSpec _ = pureGen arbitrary
+  cardinalTypeSpec _ = TrueSpec
+  shrinkWithTypeSpec _ _ = []
+  fixupWithTypeSpec _ _ = Nothing
+  conformsTo _ _ = True
+  toPreds _ _ = assert True
+
 instance HasSpec BlsKey where
   type TypeSpec BlsKey = ()
   emptySpec = ()
@@ -941,9 +959,9 @@ instance HasSpec MultiAsset where
       }
 
 instance HasSimpleRep AssetName where
-  type SimpleRep AssetName = ShortByteString
-  toSimpleRep (AssetName sbs) = sbs
-  fromSimpleRep sbs = AssetName sbs
+  type SimpleRep AssetName = ByteArray
+  toSimpleRep = assetNameToByteArray
+  fromSimpleRep = mkAssetNamePartial
 
 instance HasSpec AssetName
 

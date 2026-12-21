@@ -42,7 +42,7 @@ module Cardano.Benchmarking.Profile.Primitives (
   , pparamsEpoch
   -- Overlays to use.
   , v8Preview, v9Preview, v11Preview, v12Preview
-  , leios6912k
+  , leios6912k, noEB
   -- Budget overlays:
   -- -- Block:
   -- -- -- Steps:
@@ -184,7 +184,7 @@ empty = Types.Profile {
   , Types.node = Types.Node {
       Types.utxo_lsmt = False
     , Types.ssd_directory = Nothing
-    , Types.verbatim = Types.NodeVerbatim (Just True)   -- EnableP2P = true enforced; Node 10.6 won't support non-p2p topologies.
+    , Types.verbatim = mempty
     , Types.trace_forwarding = False
     -- There's only this one tracing backend left. We keep this field for the workbench
     -- to be backwards-compatible for the time being.
@@ -439,6 +439,11 @@ v12Preview = helper_addOverlayOrDie "v12-preview"
 -- 'v12Preview'.
 leios6912k :: HasCallStack => Types.Profile -> Types.Profile
 leios6912k = helper_addOverlayOrDie "leios-6912k"
+
+-- No endorser blocks: no committee and no endorser-block capacity, so the
+-- mempool holds twice a block, as in Conway. Goes on top of 'v12Preview'.
+noEB :: HasCallStack => Types.Profile -> Types.Profile
+noEB = helper_addOverlayOrDie "no-eb"
 
 -- Budget:
 

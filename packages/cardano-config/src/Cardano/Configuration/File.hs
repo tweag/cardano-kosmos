@@ -38,6 +38,8 @@ module Cardano.Configuration.File
   , TestingConfiguration (..)
   , MempoolConfiguration (..)
   , PerasConfiguration (..)
+  , LeiosConfiguration (..)
+  , LeiosAnnouncementAgeLimits (..)
   , TracingConfiguration (..)
   , TracingConfigSource (..)
   , TraceConfig
@@ -57,6 +59,7 @@ module Cardano.Configuration.File
 
 import Cardano.Configuration.File.Consensus
 import Cardano.Configuration.File.Error (ConfigurationParsingError (..))
+import Cardano.Configuration.File.Leios
 import Cardano.Configuration.File.Lint
   ( ConfigWarning (..)
   , configWarnings
@@ -87,9 +90,10 @@ import Cardano.Configuration.File.Tracing
   , resolveTracingConfiguration
   )
 import Cardano.Configuration.Genesis
-  ( GenesisReadError
+  ( GenesisReadError (..)
   , genesisErrorFile
   , readGenesisFile
+  , renderGenesisReadError
   , resolveExperimentalGenesis
   )
 import Cardano.Configuration.Genesis.Byron (ByronGenesisConfig, readByronGenesisConfig)
@@ -152,6 +156,7 @@ data NodeConfigurationFromFile = NodeConfigurationFromFile
   , testingConfiguration :: TestingConfiguration StrictMaybe
   , mempoolConfiguration :: MempoolConfiguration StrictMaybe
   , perasConfiguration :: PerasConfiguration StrictMaybe
+  , leiosConfiguration :: LeiosConfiguration
   -- ^ Each component as the configuration file wrote it, with no defaults
   -- filled in. A field the file leaves unset is @SNothing@ here.
   --
@@ -318,6 +323,7 @@ parseConfigurationBody root minNodeVer configValue = do
   mempool <- parseSection @(MempoolConfiguration StrictMaybe) configValue "Mempool"
   testing <- parseSection @(TestingConfiguration StrictMaybe) configValue "Testing"
   peras <- parseSection @(PerasConfiguration StrictMaybe) configValue "Peras"
+  leios <- parseSection @LeiosConfiguration configValue "Leios"
   -- The @HermodTracing@ value is captured (as a file path or an inline object)
   -- and then handed to trace-dispatcher's own parser, which resolves it to a
   -- 'TraceConfig' — reading the referenced file, or the inline object directly.
@@ -374,6 +380,7 @@ parseConfigurationBody root minNodeVer configValue = do
       , testingConfiguration = testing
       , mempoolConfiguration = mempool
       , perasConfiguration = peras
+      , leiosConfiguration = leios
       , userConfiguration = configValue
       , tracingConfiguration = traceConfig
       , byronGenesisConfig = byronGenesisData
@@ -469,4 +476,4 @@ genesisReadErrorAt section fileKey err =
     (maybeToStrictMaybe (genesisErrorFile err))
     (SJust section)
     [Key (K.fromString fileKey)]
-    (show err)
+    (renderGenesisReadError err)

@@ -1,5 +1,138 @@
 # Revision history for cardano-config
 
+## 4.0.0.1 -- 2026-12-19
+
+Build against the latest `cardano-ledger-dijkstra 0.6` so the `cardano-config`
+exe can load the full Dijkstra era genesis file.
+
+## 4.0.0.0 -- 2026-12-17
+
+The configuration format moves to version 4, so the package version is
+`4.0.0.0`. A `cardano-config-4.x.x.x` reads every format version up to and
+including 4, and writes 4. The schema is published under the new `v4` tag, which
+is cut with this release.
+
+Version 4 replaces `Network.TxSubmissionLogicVersion` with
+`Network.TxSubmissionLogic`, described below. You do not have to migrate on
+disk: the parser migrates a version 3 document in memory before it reads it,
+and reports `OutdatedFormatVersion`.
+
+### The tx-submission logic carries the V2 settings
+
+The `Network` section's `TxSubmissionLogicVersion` is replaced by
+`TxSubmissionLogic`, which is either `"V1"` or `{ "V2": { … } }`. The V2 object
+takes `MaxUnacknowledgedTxIds`, the tx-submission window, and
+`MaxTxIdsToRequest`, the most txids the node requests from a peer at a time.
+Both default to 10 and must be at least 1. Only the V2 logic reads them, so
+only V2 takes them: V1 runs with `ouroboros-network`'s fixed settings. The
+default is still `"V1"`.
+
+```json
+"TxSubmissionLogic": "V1"
+"TxSubmissionLogic": { "V2": { "MaxTxIdsToRequest": 10, "MaxUnacknowledgedTxIds": 10 } }
+```
+
+`migrate` rewrites `TxSubmissionLogicVersion: "TxSubmissionLogicV1"` to
+`TxSubmissionLogic: "V1"`, and `"TxSubmissionLogicV2"` to `{ "V2": {} }`, the
+V2 logic with its default settings. The node's flat
+`TxSubmissionMaxUnacknowledgedTxIds` and `TxSubmissionMaxTxIdsToRequest` move
+into the V2 object as `MaxUnacknowledgedTxIds` and `MaxTxIdsToRequest`. Under
+V1, stated or by default, `migrate` drops them, since the node ignores them
+there. A configuration with the old keys still loads, since the parser
+migrates it in memory with a `MigratedToCurrentFormat` warning; run `migrate`
+to update the file.
+
+In the Haskell API, the `txSubmissionLogicVersion` field of
+`NetworkConfiguration` is replaced by `txSubmissionLogic`, of the new type
+`TxSubmissionLogic`, whose `TxSubmissionLogicV2` constructor holds
+`cardano-diffusion`'s `NodeTxSubmissionConfig`, re-exported with
+`defaultNodeTxSubmissionConfig`. The package now depends on
+`cardano-diffusion`. `txSubmissionLogicParameters` gives the
+`TxSubmissionLogicVersion` and `NodeTxSubmissionConfig` that
+`mkDefaultMiniProtocolParameters` takes, so a consumer builds the node's
+mini-protocol parameters with
+`uncurry mkDefaultMiniProtocolParameters (txSubmissionLogicParameters logic)`.
+`TxSubmissionLogicVersion` is no longer re-exported, since its constructors
+share their names with `TxSubmissionLogic`'s: import it from
+`ouroboros-network`.
+
+## 3.0.0.1 -- 16-12-2026
+
+`migrate` nests a top-level `LeiosAnnouncementAgeLimits`, the name the node's
+own parser reads, under `Leios` as `AnnouncementAgeLimits`.
+
+## 3.0.0.0 -- 15-12-2026
+
+The configuration format moves to version 3, so the package version is
+`3.0.0.0`. A `cardano-config-3.x.x.x` reads every format version up to and
+including 3, and writes 3. The schema is published under the new `v3` tag, which
+is cut with this release.
+
+Version 3 changes no key's name or place, so migrating a version 2 document
+only stamps the new `Version` and `$schema`. You do not have to migrate on
+disk: the parser migrates a version 2 document in memory before it reads it,
+and reports `OutdatedFormatVersion`.
+
+A new format version is needed because the changes below change what the
+schema validates, and the `v2` schema cannot change under its tag.
+
+### Genesis hash mismatches in words
+
+A genesis file whose hash differs from the one the configuration gives used to
+be reported with the Haskell `show` of the error. The error message now gives
+both hashes in words: `the file's hash is <hash>, but the configuration gives
+<hash>`. This covers the Byron genesis too. The file is in `errFile`, as
+before, so the message does not repeat it.
+
+### Genesis read and decode errors in words
+
+A genesis file that cannot be read or decoded used to be reported with the
+Haskell `show` of the error. The error message is now the system's message for
+a file that cannot be read, such as `withBinaryFile: does not exist (No such
+file or directory)`, and `could not decode the file: <message>`, with the
+decoder's message on one line, for a file that does not decode. The file is in
+`errFile`, as before, so the message does not repeat it. This covers the Byron
+genesis too. `refreshGenesisHashes` reports a file it cannot read in the same
+words.
+
+### A flat key no longer overrides its section
+
+`migrate` used to merge a flat key into the section it belongs to, so a flat
+`ConsensusMode` beside `Consensus.ConsensusMode`, either at the top level or
+directly inside `Configuration`, overrode the section's value without a word.
+A configuration edited by hand while moving to the envelope could fall back from
+Genesis to Praos this way. The value inside the section now wins, the flat one
+is dropped, and the new `SectionKeyCollision` warning names the section and the
+key. `ConfigWarning` gains that constructor, so code that matches on every
+constructor has to handle it.
+
+### Leios
+
+A new `Leios` section holds the Leios options. It has no defaults: an option it
+leaves out takes the consensus default. It is held in the new
+`leiosConfiguration` field, of type `LeiosConfiguration`, of both
+`NodeConfigurationFromFile` and `NodeConfiguration`.
+
+It takes `AnnouncementAgeLimits`, an object of two limits, in seconds: `Send`,
+the age past which the node neither relays an announcement nor offers at its
+point, and `Receive`, the age past which it disconnects an upstream peer that
+relays one. Both are required once the object is stated. `Send` cannot be
+negative and `Receive` must exceed it. Left out, the consensus defaults apply
+(300 and 600 seconds); a network whose immutable tip is only minutes old, such
+as a test network, needs smaller ones.
+
+### Consensus
+
+The `Consensus` section now takes `PreparedForging`, whether the node starts
+preparing a block one slot before a slot it leads. It defaults to `true`. It is
+held in the new `preparedForging` field of `ConsensusConfiguration`.
+
+`migrate` nests a top-level `PreparedForging` under `Consensus`.
+
+`ConsensusConfiguration` is now a record of two fields rather than a newtype,
+so code that builds it with the positional constructor has to change.
+`getConsensusConfiguration` still reads the consensus mode.
+
 ## 2.2.3.0 -- 26-10-2026
 
 ### `migrate` keeps the input format

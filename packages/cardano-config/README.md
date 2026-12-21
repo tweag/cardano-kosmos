@@ -21,8 +21,8 @@ envelope, which holds four keys and nothing else:
 
 ```json
 {
-  "$schema": "https://raw.githubusercontent.com/IntersectMBO/cardano-config/v2/schemas/config.schema.json",
-  "Version": 2,
+  "$schema": "https://raw.githubusercontent.com/IntersectMBO/cardano-config/v4/schemas/config.schema.json",
+  "Version": 4,
   "MinNodeVersion": "11.2",
   "Configuration": {
     "Protocol": {
@@ -133,11 +133,11 @@ including `X`, and writes `X`. It reads an older document by migrating it to
 `X` first, in memory. The other three components of the package version carry
 changes to the Haskell code alone.
 
-Each format version has its own git tag, `v1`, `v2` and so on. The tag makes
-the published schema address immutable:
+Each format version has its own git tag, `v1`, `v2`, `v3`, `v4` and so on. The
+tag makes the published schema address immutable:
 
 ```
-https://raw.githubusercontent.com/IntersectMBO/cardano-config/v2/schemas/config.schema.json
+https://raw.githubusercontent.com/IntersectMBO/cardano-config/v4/schemas/config.schema.json
 ```
 
 Immutable covers the constraints. What a document must satisfy to be valid
@@ -189,6 +189,7 @@ errors. `renderConfigWarning` gives you the one-line text that the
 | `MigratedToCurrentFormat` | The document is at the current version, but `migrate` still changed it. It was outside the envelope, or used an old key name, or carried an obsolete key. |
 | `RenamedKeyCollision old new` | Both the old and the current name of a key are present at the same level. The current name wins. The other value is dropped. |
 | `EnvelopeKeyCollision key` | A key sits both beside `Configuration` and inside it. The one inside wins. |
+| `SectionKeyCollision section key` | A key sits both on its own and inside the section it belongs to. The one inside the section wins. |
 | `UnrecognisedKeys keys` | Keys at the `Configuration` level that no parser claims. They are ignored. |
 
 `resolveConfiguration` adds one:

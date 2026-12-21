@@ -11,8 +11,8 @@ repository cardano-haskell-packages
 
 -- The index-states
 index-state:
-  , hackage.haskell.org 2026-09-30T08:47:51Z
-  , cardano-haskell-packages 2026-10-22T14:04:40Z
+  , hackage.haskell.org 2026-12-16T02:57:40Z
+  , cardano-haskell-packages 2026-12-19T15:49:40Z
 
 packages:
   .
@@ -41,3 +41,4 @@ if impl(ghc >=9.14)
     , dictionary-sharing:containers
     , dependent-map:containers
     , safe-wild-cards:template-haskell
+    , tdigest:base

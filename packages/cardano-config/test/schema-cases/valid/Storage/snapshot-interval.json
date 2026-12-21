@@ -1,6 +1,6 @@
 {
-    "$schema": "https://raw.githubusercontent.com/IntersectMBO/cardano-config/v2/schemas/config.schema.json",
-    "Version": 2,
+    "$schema": "https://raw.githubusercontent.com/IntersectMBO/cardano-config/v4/schemas/config.schema.json",
+    "Version": 4,
     "Configuration": {
         "Storage": {
             "LedgerDB": {

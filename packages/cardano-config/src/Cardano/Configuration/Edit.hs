@@ -26,7 +26,7 @@ import Cardano.Configuration.File (migrateConfiguration)
 import Cardano.Configuration.File.Error (ConfigurationParsingError (..))
 import Cardano.Configuration.File.Lint (ConfigWarning, configWarnings)
 import Cardano.Configuration.File.Merge (decodeValueFile, splitEnvelope)
-import Cardano.Configuration.Genesis (genesisFileHash)
+import Cardano.Configuration.Genesis (genesisFileHash, renderGenesisReadError)
 import Cardano.Configuration.Genesis.Byron (byronGenesisFileHash)
 import Cardano.Crypto.Hash (hashToTextAsHex)
 import Cardano.Ledger.BaseTypes (StrictMaybe (..))
@@ -132,7 +132,7 @@ refreshGenesisHash root configuration (section, fileKey, hashKey, hashing) =
           let path = root </> T.unpack file
           result <- case hashing of
             CanonicalJsonHash -> byronGenesisFileHash path
-            RawBytesHash -> first show <$> genesisFileHash path
+            RawBytesHash -> first renderGenesisReadError <$> genesisFileHash path
           case result of
             Left err ->
               throwIO $

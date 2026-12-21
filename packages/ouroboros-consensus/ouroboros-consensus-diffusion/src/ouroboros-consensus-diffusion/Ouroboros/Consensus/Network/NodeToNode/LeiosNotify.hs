@@ -18,7 +18,6 @@ module Ouroboros.Consensus.Network.NodeToNode.LeiosNotify
 import Cardano.Network.NodeToNode (addSafetyMargin)
 import Cardano.Network.PeerSelection (PeerTrustable)
 import Control.Monad.Except (Except, runExcept, runExceptT)
-import Control.Tracer (Tracer, traceWith)
 import Data.Foldable (for_)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.Map.Strict (Map)
@@ -33,6 +32,7 @@ import Ouroboros.Consensus.Leios.AnnounceState (AnnounceState, pruneAnnounceStat
 import Ouroboros.Consensus.Leios.NotifyLog
   ( Notification (..)
   , NotifyLog
+  , flushVotesNotifyLog
   , nextNotifyLog
   , notifyLogStart
   )
@@ -58,7 +58,6 @@ import Ouroboros.Consensus.MiniProtocol.LeiosNotify.Client.Announcements.Validat
   )
 import Ouroboros.Consensus.MiniProtocol.LeiosNotify.Client.State
 import Ouroboros.Consensus.MiniProtocol.LeiosNotify.Server
-import Ouroboros.Consensus.MiniProtocol.LeiosNotify.Trace (TraceLeiosNotifyClientEvent (..))
 import Ouroboros.Consensus.MiniProtocol.LeiosNotify.Type
 import Ouroboros.Consensus.Network.LeiosNotify
   ( leiosNotifyMiniProtocolNum
@@ -74,6 +73,7 @@ import Ouroboros.Network.Mux
   , MiniProtocolWithExpandedCtx
   , RunMiniProtocolWithExpandedCtx
   , StartOnDemandOrEagerly (..)
+  , symmetricLimits
   )
 
 -- | The node's LeiosNotify client. It checks each reply against the peer's
@@ -85,7 +85,6 @@ leiosNotifyClient ::
   , ConvertRawHash blk
   , HasHardForkHistory blk
   ) =>
-  Tracer m TraceLeiosNotifyClientEvent ->
   TopLevelConfig blk ->
   ChainDB m blk ->
   AnnounceState m blk ->
@@ -103,7 +102,6 @@ leiosNotifyClient ::
   StrictTVar m (LeiosNotifyPeerState blk) ->
   LeiosNotifyClientPeerPipelined LeiosPoint (Header blk) LeiosVote m ()
 leiosNotifyClient
-  tracer
   cfg
   chainDB
   announceState
@@ -141,11 +139,14 @@ leiosNotifyClient
                       st
                       hdr
                   )
-            -- The pruner may have run meanwhile; keep its work, so that every entry
-            -- is still at or after 'lnpsPruneSlot'.
+            -- This client's replies are handled sequentially. Only the pruners
+            -- can change its peer state during validation, so reapplying their
+            -- latest cutoffs preserves those concurrent changes.
             atomically $ do
-              pruneSlot <- lnpsPruneSlot <$> readTVar stateVar
-              writeTVar stateVar $! pruneLeiosNotifyPeerState pruneSlot st'
+              latest <- readTVar stateVar
+              writeTVar stateVar $!
+                pruneLeiosNotifyPeerVotes (lnpsVotesPrunedAt latest) $
+                  pruneLeiosNotifyPeerState (lnpsPruneSlot latest) st'
           MsgLeiosBlockOffer point claimed -> do
             atomically $ do
               immLedger <- ChainDB.getImmutableLedger chainDB
@@ -161,12 +162,10 @@ leiosNotifyClient
               checkAndUpdate $ checkLeiosVotes cfg maxClockSkew immLedger now votes
             for_ accepted $ \vote@MkAcceptedVote{acceptedVote, voteElectionSlot} ->
               addVote voteState systemTime vote >>= \case
-                Added ->
-                  traceWith tracer $ TraceLeiosNotifyClientVoteAdded acceptedVote
+                Added{} -> pure ()
                 VoteInvalid reason ->
                   throwIO $ ExnLeiosInvalidVote acceptedVote voteElectionSlot reason
-                ArrivedTooLate ->
-                  traceWith tracer $ TraceLeiosNotifyClientVoteArrivedTooLate acceptedVote
+                ArrivedTooLate -> pure ()
                 AlreadyKnown -> pure ()
                 NotAnnounced -> pure ()
           MsgCanceled -> pure ()
@@ -210,17 +209,20 @@ leiosNotifyServer notifyLog = do
         pure NotExcessiveRequests
 
   serveNext requests cursorVar = do
-    -- TODO: flush the log ahead cursor instead
     (n, cursor) <- nextNotifyLog notifyLog =<< readTVar cursorVar
-    writeTVar cursorVar cursor
+    (msg, cursor') <- case n of
+      NotifyAnnouncement anc ->
+        pure (MsgLeiosBlockAnnouncement (ancHeader anc), cursor)
+      NotifyVote v -> do
+        (votes, cursor') <- flushVotesNotifyLog notifyLog (maxLeiosVotesPerMessage - 1) cursor
+        pure (MsgLeiosVotes $ v :| votes, cursor')
+      NotifyBlockOffer point size ->
+        pure (MsgLeiosBlockOffer point size, cursor)
+      NotifyBlockTxsOffer point ->
+        pure (MsgLeiosBlockTxsOffer point, cursor)
+    writeTVar cursorVar cursor'
     modifyTVar requests (subtract 1)
-    pure $ case n of
-      NotifyAnnouncement anc -> MsgLeiosBlockAnnouncement (ancHeader anc)
-      -- One vote per message: the client pipelines its requests, so several
-      -- messages cost about what several votes in one would.
-      NotifyVote v -> MsgLeiosVotes (v :| [])
-      NotifyBlockOffer point size -> MsgLeiosBlockOffer point size
-      NotifyBlockTxsOffer point -> MsgLeiosBlockTxsOffer point
+    pure msg
 
 -- | Run the given action with a fresh LeiosNotify client state, registered
 -- under the peer for as long as the action runs.
@@ -239,20 +241,28 @@ withLeiosNotifyClientState statesVar peer =
     )
     (\_stateVar -> atomically $ modifyTVar statesVar (Map.delete peer))
 
--- | Prune every LeiosNotify client's state, the node's 'AnnounceState', and the
--- certificates of its 'VoteState', to the immutable tip's slot.
+-- | Prune every LeiosNotify client's announcements, offers and vote dedup
+-- records, the node's 'AnnounceState', and the certificates of its 'VoteState',
+-- to the immutable tip's slot. Vote dedup records will normally have been
+-- pruned earlier by 'pruneLeiosNotifyPeerVotes' at their receive deadlines.
+--
+-- Each peer is pruned in its own transaction, so activity on one peer cannot
+-- invalidate the work of pruning the others. Global announcements and
+-- certificates are pruned together, keeping their cutoffs in sync.
 pruneLeiosNotifyToImmTip ::
   (IOLike m, ConvertRawHash blk, GetHeader blk) =>
   AnnounceState m blk ->
   VoteState m blk ->
   StrictTVar m (Map peer (StrictTVar m (LeiosNotifyPeerState blk))) ->
   SlotNo ->
-  STM m ()
+  m ()
 pruneLeiosNotifyToImmTip announceState voteState statesVar immTipSlot = do
-  states <- readTVar statesVar
-  mapM_ (\stateVar -> modifyTVar stateVar (pruneLeiosNotifyPeerState immTipSlot)) states
-  pruneAnnounceState announceState immTipSlot
-  pruneCertificates voteState immTipSlot
+  states <- atomically $ readTVar statesVar
+  for_ states $ \stateVar ->
+    atomically $ modifyTVar stateVar (pruneLeiosNotifyPeerState immTipSlot)
+  atomically $ do
+    pruneAnnounceState announceState immTipSlot
+    pruneCertificates voteState immTipSlot
 
 -- | LeiosNotify as a node-to-node mini-protocol.
 leiosNotifyMiniProtocol ::
@@ -262,7 +272,7 @@ leiosNotifyMiniProtocol run =
   MiniProtocol
     { miniProtocolNum = leiosNotifyMiniProtocolNum
     , miniProtocolStart = StartOnDemand
-    , miniProtocolLimits = leiosNotifyProtocolLimits
+    , miniProtocolLimits = symmetricLimits leiosNotifyProtocolLimits
     , miniProtocolRun = run
     }
 

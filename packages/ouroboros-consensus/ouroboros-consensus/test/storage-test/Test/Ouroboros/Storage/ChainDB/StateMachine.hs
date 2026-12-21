@@ -109,7 +109,6 @@ import Data.Typeable
 import Data.Void (Void)
 import Data.Word (Word16, Word64)
 import GHC.Generics (Generic)
-import Generics.SOP (All, Top)
 import qualified Generics.SOP as SOP
 import NoThunks.Class (AllowThunk (..))
 import Ouroboros.Consensus.Block
@@ -381,8 +380,7 @@ type AllComponents blk =
   )
 
 type TestConstraints blk =
-  ( All Top (HardForkIndices blk)
-  , ConsensusProtocol (BlockProtocol blk)
+  ( ConsensusProtocol (BlockProtocol blk)
   , LedgerSupportsProtocol blk
   , BlockSupportsDiffusionPipelining blk
   , BlockSupportsLeios blk
@@ -453,7 +451,9 @@ open ::
   ChainDbArgs Identity m blk -> m (ChainDBState m blk)
 open args = do
   (chainDB, internal) <- openDBInternal args False
-  addBlockAsync <- async (intAddBlockRunner internal)
+  addBlockAsync <- async $ do
+    labelThisThread "ChainDB.addBlockRunner"
+    intAddBlockRunner internal
   link addBlockAsync
   return ChainDBState{chainDB, internal, addBlockAsync}
 

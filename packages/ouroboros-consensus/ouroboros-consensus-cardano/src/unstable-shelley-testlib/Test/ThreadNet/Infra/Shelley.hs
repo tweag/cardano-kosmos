@@ -32,11 +32,13 @@ module Test.ThreadNet.Infra.Shelley
   , mkSetDecentralizationParamTxs
   , mkVerKey
   , networkId
+  , signTx
   , tpraosSlotLength
   ) where
 
 import Cardano.Crypto.DSIGN
-  ( DSIGNAlgorithm (..)
+  ( DSIGNAggregatable (..)
+  , DSIGNAlgorithm (..)
   , SignKeyDSIGN
   , seedSizeDSIGN
   )
@@ -48,6 +50,7 @@ import Cardano.Crypto.KES
   , unsoundPureDeriveVerKeyKES
   , unsoundPureGenKeyKES
   )
+import Cardano.Crypto.Leios (LeiosDSIGN, LeiosSigningKey, deriveLeiosVerificationKey)
 import Cardano.Crypto.Seed (mkSeedFromBytes)
 import qualified Cardano.Crypto.Seed as Cardano.Crypto
 import Cardano.Crypto.VRF
@@ -67,6 +70,7 @@ import Cardano.Ledger.Hashes
 import qualified Cardano.Ledger.Keys as LK
 import qualified Cardano.Ledger.Mary.Core as SL
 import qualified Cardano.Ledger.Shelley.API as SL
+import Cardano.Ledger.State (BlsKey (..))
 import qualified Cardano.Ledger.Val as SL
 import Cardano.Protocol.Crypto (Crypto, KES, VRF, hashVerKeyVRF)
 import Cardano.Protocol.TPraos.OCert
@@ -123,6 +127,7 @@ import Quiet (Quiet (..))
 import System.FS.API (SomeHasFS)
 import qualified Test.Cardano.Ledger.Core.KeyPair as TL
   ( KeyPair (..)
+  , mkWitnessVKey
   , mkWitnessesVKey
   )
 import qualified Test.Cardano.Ledger.Shelley.Generator.Core as Gen
@@ -175,6 +180,8 @@ data CoreNode c = CoreNode
   , cnVRF :: !(SignKeyVRF (VRF c))
   , cnKES :: !(UnsoundPureSignKeyKES (KES c))
   , cnOCert :: !(SL.OCert c)
+  , cnBLS :: !LeiosSigningKey
+  -- ^ The BLS key to vote in Leios with.
   }
 
 data CoreNodeKeyInfo c = CoreNodeKeyInfo
@@ -217,6 +224,7 @@ genCoreNode startKESPeriod = do
   stkKey <- genKeyDSIGN <$> genSeed (seedSizeDSIGN (Proxy @LK.DSIGN))
   vrfKey <- genKeyVRF <$> genSeed (seedSizeVRF (Proxy @(VRF c)))
   kesKey <- unsoundPureGenKeyKES <$> genSeed (seedSizeKES (Proxy @(KES c)))
+  blsKey <- genKeyDSIGN <$> genSeed (seedSizeDSIGN (Proxy @LeiosDSIGN))
   let kesPub = unsoundPureDeriveVerKeyKES kesKey
       sigma =
         LK.signedDSIGN
@@ -237,6 +245,7 @@ genCoreNode startKESPeriod = do
       , cnVRF = vrfKey
       , cnKES = kesKey
       , cnOCert = ocert
+      , cnBLS = blsKey
       }
  where
   certificateIssueNumber = 0
@@ -248,7 +257,7 @@ genCoreNode startKESPeriod = do
   genSeed = fmap mkSeedFromBytes . genBytes
 
 mkLeaderCredentials :: CoreNode c -> ShelleyLeaderCredentials c
-mkLeaderCredentials CoreNode{cnDelegateKey, cnVRF, cnKES, cnOCert} =
+mkLeaderCredentials CoreNode{cnDelegateKey, cnVRF, cnKES, cnOCert, cnBLS} =
   ShelleyLeaderCredentials
     { shelleyLeaderCredentialsCanBeLeader =
         PraosCanBeLeader
@@ -256,6 +265,7 @@ mkLeaderCredentials CoreNode{cnDelegateKey, cnVRF, cnKES, cnOCert} =
           , praosCanBeLeaderColdVerKey = SL.VKey $ deriveVerKeyDSIGN cnDelegateKey
           , praosCanBeLeaderSignKeyVRF = cnVRF
           }
+    , shelleyLeaderCredentialsBLSKeys = [cnBLS]
     , shelleyLeaderCredentialsLabel = "ThreadNet"
     }
 
@@ -459,10 +469,16 @@ mkGenesisConfig pVer k f d maxLovelaceSupply slotLength kesCfg coreNodes =
               , SL.sppOwners = Set.singleton poolOwnerHash
               , SL.sppRelays = Seq.empty
               , SL.sppMetadata = SL.SNothing
-              , SL.sppBlsKey = SL.SNothing
+              , -- Each core node votes in Leios with its BLS key.
+                SL.sppBlsKey =
+                  SL.SJust $
+                    BlsKey
+                      { blsPubKey = deriveLeiosVerificationKey cnBLS
+                      , blsPossessionProof = createPossessionProofDSIGN cnBLS
+                      }
               }
           )
-        | CoreNode{cnDelegateKey, cnStakingKey, cnVRF} <- coreNodes
+        | CoreNode{cnDelegateKey, cnStakingKey, cnVRF, cnBLS} <- coreNodes
         , -- The pool and owner hashes are derived from the same key, but
         -- use different hashing schemes
         let poolHash = SL.hashKey . SL.VKey $ deriveVerKeyDSIGN cnDelegateKey
@@ -608,6 +624,17 @@ mkKeyHashVrf = hashVerKeyVRF @c . deriveVerKeyVRF
 
 networkId :: SL.Network
 networkId = SL.Testnet
+
+-- | Witness a transaction with the given key, replacing any other witnesses.
+signTx ::
+  SL.EraTx era =>
+  SignKeyDSIGN LK.DSIGN ->
+  SL.Tx SL.TopTx era ->
+  SL.Tx SL.TopTx era
+signTx sk tx =
+  tx
+    & SL.witsTxL . SL.addrTxWitsL
+      .~ Set.fromList [TL.mkWitnessVKey (hashAnnotated (tx ^. SL.bodyTxL)) (mkKeyPair sk)]
 
 {-------------------------------------------------------------------------------
   Temporary Workaround

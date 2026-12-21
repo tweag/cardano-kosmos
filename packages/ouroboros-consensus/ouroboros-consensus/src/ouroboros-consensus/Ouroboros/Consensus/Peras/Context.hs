@@ -68,9 +68,8 @@ import Data.Bifunctor (Bifunctor (..))
 import qualified Data.ByteString.Char8 as ByteString
 import Data.Data (Proxy (..))
 import Data.Kind (Type)
-import Data.SOP (HCollapse (..), K (..))
-import Data.SOP.Constraint (All, Top)
-import Data.SOP.Index (himap, injectNS)
+import Data.SOP (K (..))
+import Data.SOP.Strict (NS (..))
 import Data.Typeable (Typeable)
 import Data.Word (Word8)
 import GHC.Generics (Generic)
@@ -593,7 +592,6 @@ class
   -- | Inject an era-indexed 'EpochToPerasRoundInfo' into an opaque
   -- 'MaybeEraIndexedEpochToPerasRoundInfo' of this block.
   toMaybeEraIndexedEpochToPerasRoundInfo ::
-    All Top (HardForkIndices blk) =>
     proxy blk ->
     EraIndexed (HardForkIndices blk) EpochToPerasRoundInfo ->
     MaybeEraIndexedEpochToPerasRoundInfo blk
@@ -636,9 +634,7 @@ class
 -- requires constructing epoch contexts from unticked states.
 initPerasEpochContextResolverFromUntickedState ::
   forall blk.
-  ( All Top (HardForkIndices blk)
-  , StateSupportsPerasEpochContext blk
-  ) =>
+  StateSupportsPerasEpochContext blk =>
   LedgerConfig blk ->
   LedgerState blk EmptyMK ->
   HeaderState blk ->
@@ -705,9 +701,7 @@ initPerasEpochContextResolverFromUntickedState
 --      improve readability.
 tickPerasEpochContextResolver ::
   forall blk.
-  ( All Top (HardForkIndices blk)
-  , StateSupportsPerasEpochContext blk
-  ) =>
+  StateSupportsPerasEpochContext blk =>
   LedgerConfig blk ->
   -- | The fields needed from the previous 'ExtLedgerState' (before ticking)
   (PerasEpochContextResolver blk, LedgerState blk EmptyMK, HeaderState blk) ->
@@ -793,20 +787,19 @@ tickPerasEpochContextResolver
 -- | Swap the positions of the 'EraIndexed' and 'PerasEnabled' wrappers, so we
 -- can directly pattern-match on the 'PerasEnabled' information.
 collapseEraIndexed ::
-  All Top xs =>
   EraIndexed xs (PerasEnabled a) ->
   PerasEnabled (EraIndexed xs a)
-collapseEraIndexed (EraIndexed ns) =
-  hcollapse $
-    himap
-      ( \idx (K pea) ->
-          case pea of
-            PerasEnabled a ->
-              K (PerasEnabled (EraIndexed (injectNS idx (K a))))
-            NoPerasEnabled ->
-              K NoPerasEnabled
-      )
-      ns
+collapseEraIndexed (EraIndexed ns) = case go ns of
+  PerasEnabled ns' -> PerasEnabled (EraIndexed ns')
+  NoPerasEnabled -> NoPerasEnabled
+ where
+  go :: NS (K (PerasEnabled a)) xs' -> PerasEnabled (NS (K a) xs')
+  go (Z (K pea)) = case pea of
+    PerasEnabled a -> PerasEnabled (Z (K a))
+    NoPerasEnabled -> NoPerasEnabled
+  go (S r) = case go r of
+    PerasEnabled r' -> PerasEnabled (S r')
+    NoPerasEnabled -> NoPerasEnabled
 
 -- * Time resolution
 

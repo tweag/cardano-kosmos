@@ -13,7 +13,27 @@
 -- the node relays to it. The node relays a vote only once it has checked it
 -- against the committee, and only after relaying the announcement it is for,
 -- since a peer disconnects a peer that votes for an announcement it never sent.
-module Test.Consensus.Leios.Relay (tests) where
+module Test.Consensus.Leios.Relay
+  ( tests
+
+    -- * For the tests of voting
+  , Notification (..)
+  , PeerOutcome (..)
+  , PeerSpec (..)
+  , announce
+  , announceAt
+  , equivocation
+  , k
+  , ledgerConfig
+  , quorum
+  , rbHashOf
+  , runPeer
+  , seatKeys
+  , someAnnouncingBlock
+  , voteOf
+  , voteTimes
+  , votes
+  ) where
 
 import Cardano.Crypto.DSIGN.Class (signDSIGN, verifyDSIGN)
 import Cardano.Crypto.Hash (Hash (UnsafeHash))
@@ -26,9 +46,9 @@ import Cardano.Crypto.Leios
   , LeiosSigningKey
   , Weight
   , leiosCommitteeSize
-  , leiosSignContext
   , maxLeiosCommitteeSize
   , resolveLeiosSeat
+  , unLeiosVerificationKey
   , verifyLeiosCert
   )
 import Cardano.Ledger.BaseTypes (Milliseconds32 (..), boundRational, knownNonZeroBounded)
@@ -265,7 +285,7 @@ tests =
         down <- relayToOne 0 [votedFor0, [announce equivocation, (5.5, vote equivocation 0)]]
         votes down @?= [voteOf someAnnouncingBlock 0]
     , testCase
-        "the node disconnects each peer that sends an invalid vote, and relays none of them: badly signed, from a seat outside the committee, from a seat without a key, or from one whose key's proof of possession fails"
+        "the node disconnects each peer that sends an invalid vote, and relays none of them: badly signed, from a seat outside the committee, or from a seat without a key"
         $ do
           (ups, downs) <-
             relay
@@ -274,12 +294,11 @@ tests =
                   [ [(5, badlySignedVote someAnnouncingBlock 0)]
                   , [(5, badlySignedVote someAnnouncingBlock seatOutside)]
                   , [(5, vote someAnnouncingBlock seatNoKey)]
-                  , [(5, vote someAnnouncingBlock seatBadPoP)]
                   ]
               )
               [0]
           concatMap votes downs @?= [control]
-          map invalidVoteDisconnected ups @?= [True, True, True, True, False]
+          map invalidVoteDisconnected ups @?= [True, True, True, False]
     , testCase "the node does not verify a vote of a seat it already has a vote of" $ do
         (ups, downs) <-
           relay
@@ -363,6 +382,9 @@ tests =
     , testCase "a peer that connects during a vote's window receives the vote" $ do
         down <- relayToOne 6 [votedFor0]
         votes down @?= [voteOf someAnnouncingBlock 0]
+    , testCase "a peer that connects late receives the votes the log holds in one message" $ do
+        down <- relayToOne 6 [quorumFor]
+        [length vs | (_, NotifyVotes vs) <- poReceived down] @?= [3]
     , testCase "a peer that connects once a peer would reject the vote does not receive it" $ do
         (_, downs) <- relay 100 [votedFor0] [0, 90]
         map votes downs @?= [[voteOf someAnnouncingBlock 0], []]
@@ -427,7 +449,7 @@ genVotingPeers = do
     pure (at, signed blk seat)
   -- A seat without a key cannot sign validly, and others sign with a wrong key.
   invalidVote blk seat
-    | seat == seatNoKey || seat == seatBadPoP = vote blk seat
+    | seat == seatNoKey = vote blk seat
     | otherwise = badlySignedVote blk seat
 
 allPeers :: VotingPeers -> [[(DiffTime, Notification)]]
@@ -476,7 +498,7 @@ prop_relay peers =
                        "the node has certificates for exactly the announcements for which it relayed a quorum of votes"
                        (Map.keysSet certified === quorate)
                    , counterexample "each certified announcement traced once" $
-                       sort [rbHash | TraceLeiosCertified rbHash _ <- runVoteStateTraces] === Map.keys certified
+                       sort [rbHash | TraceLeiosCertified _ rbHash _ <- runVoteStateTraces] === Map.keys certified
                    ]
                 <> [ counterexample ("a certificate that does not verify: " <> show err) False
                    | (rbHash, cert) <- Map.toList certified
@@ -620,7 +642,7 @@ validVote :: LeiosVote -> Bool
 validVote MkLeiosVote{voteAnnouncingRbHash, voteSeatId, voteSignature} =
   case resolveLeiosSeat committee voteSeatId of
     Just LeiosSeat{seatVKey = SJust vk} ->
-      isRight $ verifyDSIGN leiosSignContext vk voteAnnouncingRbHash voteSignature
+      isRight $ verifyDSIGN () (unLeiosVerificationKey vk) voteAnnouncingRbHash voteSignature
     _ -> False
 
 announcements :: PeerOutcome -> [Header Blk]
@@ -633,8 +655,9 @@ votes o = concat [toList vs | (_, NotifyVotes vs) <- poReceived o]
 voteOf :: LeiosTestBlock -> Word16 -> LeiosVote
 voteOf blk seat = signedBy (seatKeys !! fromIntegral seat) blk seat
 
+-- | When each vote was relayed.
 voteTimes :: PeerOutcome -> [Time]
-voteTimes o = [at | (at, NotifyVotes _) <- poReceived o]
+voteTimes o = [at | (at, NotifyVotes vs) <- poReceived o, _ <- toList vs]
 
 announcementTimes :: PeerOutcome -> [Time]
 announcementTimes o = [at | (at, NotifyAnnouncement _) <- poReceived o]
@@ -1058,6 +1081,7 @@ leiosLedgerView =
     , llvVotePeriod = Milliseconds32 4000
     , llvDiffusionPeriod = Milliseconds32 1000
     , llvMaxEbBodySize = 5000
+    , llvMaxTxSize = maxBound
     , llvMaxEbTxsSize = 5000
     }
 
@@ -1070,20 +1094,18 @@ quorumFor :: [(DiffTime, Notification)]
 quorumFor = announce someAnnouncingBlock : [(5, vote someAnnouncingBlock seat) | seat <- [0 .. 2]]
 
 -- | Five seats with keys, so votes arrive after quorum, and a split between two
--- announcements can still certify one of them. Then one seat without a key and
--- one whose key's proof of possession does not verify.
+-- announcements can still certify one of them. Then one seat without a key.
 seatKeys :: [LeiosSigningKey]
 committee :: LeiosCommittee
 (seatKeys, committee) =
   mkCommitteeFromTestSeats
-    [(kind, seatWeightEach) | kind <- replicate 5 WithKey <> [NoKey, BadPoP]]
+    [(kind, seatWeightEach) | kind <- replicate 5 WithKey <> [NoKey]]
 
 seatWeightEach :: Weight
 seatWeightEach = 1 % 7
 
-seatNoKey, seatBadPoP, seatOutside :: Word16
+seatNoKey, seatOutside :: Word16
 seatNoKey = 5
-seatBadPoP = 6
 seatOutside = fromIntegral (leiosCommitteeSize committee)
 
 -- | The vote of this seat for the announcement this block carries, signed with
@@ -1102,7 +1124,7 @@ signedBy sk blk seat =
   MkLeiosVote
     { voteAnnouncingRbHash = rbHash
     , voteSeatId = LeiosSeatId seat
-    , voteSignature = signDSIGN leiosSignContext rbHash sk
+    , voteSignature = signDSIGN () rbHash sk
     }
  where
   rbHash = rbHashOf (ltbHeader blk)

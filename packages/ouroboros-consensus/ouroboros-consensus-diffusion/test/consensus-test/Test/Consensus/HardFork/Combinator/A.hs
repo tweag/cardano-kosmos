@@ -93,6 +93,7 @@ import Ouroboros.Consensus.Leios.Protocol
   , defaultGetCertifiableLeiosAnnouncement
   , defaultGetContainsLeiosCert
   , defaultGetLeiosAnnouncement
+  , defaultGetLeiosKeys
   , defaultGetLeiosLedgerView
   , defaultLeiosAnnouncementToCertify
   , defaultValidateLeiosAnnouncement
@@ -151,6 +152,7 @@ instance LeiosProtocol ProtocolA where
   getCertifiableLeiosAnnouncement = defaultGetCertifiableLeiosAnnouncement
   validateLeiosAnnouncement = defaultValidateLeiosAnnouncement
   leiosAnnouncementToCertify = defaultLeiosAnnouncementToCertify
+  getLeiosKeys = defaultGetLeiosKeys
   getLeiosLedgerView = defaultGetLeiosLedgerView
 
 instance PerasProtocol ProtocolA where
@@ -464,6 +466,8 @@ instance LedgerSupportsMempool BlockA where
 
   txForgetValidated = forgetValidatedGenTxA
 
+  validatedTxToLocalTxMonitorTx = LocalTxMonitorTxA . forgetValidatedGenTxA
+
   getTransactionKeySets _tx = emptyLedgerTables
 
   mkMempoolApplyTxError = nothingMkMempoolApplyTxError
@@ -598,6 +602,7 @@ instance BlockSupportsLeios BlockA where
   blockLeiosCert = defaultBlockLeiosCert
   ledgerAnnouncedLeiosPoint = defaultLedgerAnnouncedLeiosPoint
   applyEndorserBlock = defaultApplyEndorserBlock
+  validateEndorserBlock = defaultValidateEndorserBlock
 
 deriving via
   SelectViewDiffusionPipelining BlockA
@@ -656,6 +661,10 @@ instance SingleEraBlock BlockA where
         (boundEpoch eraStart)
 
 newtype instance GenBlockTx BlockA = BlockTxA (GenTx BlockA)
+
+newtype instance LocalTxMonitorTx BlockA = LocalTxMonitorTxA (GenTx BlockA)
+  deriving stock Show
+  deriving newtype Serialise
 
 instance HasBlockTxs BlockA where
   extractTxs = fmap BlockTxA . blkA_body
@@ -756,6 +765,7 @@ instance Serialise (SerialisedHeader BlockA) where
 instance SerialiseNodeToClient BlockA BlockA
 instance SerialiseNodeToClient BlockA (Serialised BlockA)
 instance SerialiseNodeToClient BlockA (GenTx BlockA)
+instance SerialiseNodeToClient BlockA (LocalTxMonitorTx BlockA)
 instance SerialiseNodeToClient BlockA (GenTxId BlockA)
 instance SerialiseNodeToClient BlockA SlotNo
 

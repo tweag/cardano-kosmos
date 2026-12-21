@@ -32,6 +32,7 @@ import qualified Cardano.Ledger.Shelley.API as SL
 import Cardano.Ledger.State (emptyLeiosCommittee)
 import Cardano.Protocol.Crypto (Crypto, StandardCrypto)
 import qualified Cardano.Protocol.Leios.BlockHeader as LeiosCodec
+import Data.Foldable (fold)
 import Data.Kind (Type)
 import Data.Proxy (Proxy (Proxy))
 import qualified Data.Strict.Either as Strict
@@ -55,7 +56,6 @@ import Ouroboros.Consensus.Protocol.PolyPraos
 import Ouroboros.Consensus.Protocol.Praos
 import Ouroboros.Consensus.Protocol.Praos.Common
   ( HasMaxMajorProtVer (..)
-  , PraosCanBeLeader
   , PraosProtocolSupportsNode (..)
   , PraosTiebreakerView
   , ShelleyProtocolHeader
@@ -159,6 +159,7 @@ instance LeiosCrypto c => LeiosProtocol (Praos2 c) where
   getLeiosAnnouncement _proxy = getLeiosAnnouncementPolyPraos
   getContainsLeiosCert _proxy = getContainsLeiosCertPolyPraos
   getCertifiableLeiosAnnouncement _proxy = getCertifiableLeiosAnnouncementPolyPraos
+  getLeiosKeys _proxy = fold . polyPraosCanBeLeaderBLSKeys
   validateLeiosAnnouncement (LeiosConfig (PraosConfig prms _ei)) b _slot =
     validateLeiosAnnouncementPolyPraos prms b
   leiosAnnouncementToCertify (LeiosConfig (PraosConfig _prms ei)) slot st =
@@ -172,7 +173,7 @@ instance LeiosCrypto c => PerasProtocol (Praos2 c) where
 instance LeiosCrypto c => ConsensusProtocol (Praos2 c) where
   type ChainDepState (Praos2 c) = PolyPraosState (Praos2 c)
   type IsLeader (Praos2 c) = PraosIsLeader c
-  type CanBeLeader (Praos2 c) = PraosCanBeLeader c
+  type CanBeLeader (Praos2 c) = PolyPraosCanBeLeader (Praos2 c) c
   type TiebreakerView (Praos2 c) = PraosTiebreakerView c
   type LedgerView (Praos2 c) = Views.PolyPraosLedgerView (Praos2 c)
   type ValidationErr (Praos2 c) = PolyPraosValidationErr (Praos2 c) c
@@ -205,6 +206,7 @@ instance Dijkstra.DijkstraEraForecast era => Views.ForecastToPolyPraosLedgerView
               , llvVotePeriod = f ^. Dijkstra.leiosVotePeriodLengthForecastL @era @t
               , llvDiffusionPeriod = f ^. Dijkstra.leiosDiffusionPeriodLengthForecastL @era @t
               , llvMaxEbBodySize = f ^. Dijkstra.maxEndorserBlockReferencesSizeForecastL @era @t
+              , llvMaxTxSize = f ^. Dijkstra.maxTxSizeForecastL @era @t
               , llvMaxEbTxsSize = f ^. Dijkstra.maxEndorserBlockTxsSizeForecastL @era @t
               }
       , Views.plvPeras =
@@ -236,7 +238,7 @@ instance
   TranslationContext era ~ DijkstraGenesis =>
   TranslateProto (Praos c) (Praos2 c) era
   where
-  translateLedgerView _prx DijkstraGenesis{dgUpgradePParams = upgrade} lv =
+  translateLedgerView _prx DijkstraGenesis{dgUpgradePParams = upgrade} maxTxSize lv =
     Views.PraosLedgerView
       { Views.plvPoolDistr = Views.plvPoolDistr lv
       , Views.plvMaxHeaderSize = Views.plvMaxHeaderSize lv
@@ -251,6 +253,7 @@ instance
               , llvVotePeriod = udppLeiosVotePeriodLength upgrade
               , llvDiffusionPeriod = udppLeiosDiffusionPeriodLength upgrade
               , llvMaxEbBodySize = udppMaxEndorserBlockReferencesSize upgrade
+              , llvMaxTxSize = maxTxSize
               , llvMaxEbTxsSize = udppMaxEndorserBlockTxsSize upgrade
               }
       , Views.plvPeras =
@@ -289,7 +292,7 @@ instance
 -- forget, and doing so could introduce blindspots in the rest of the Leios
 -- rules.
 instance TranslateProto (Praos2 c) (Praos2 c) era where
-  translateLedgerView _prx _ctx = id
+  translateLedgerView _prx _ctx _maxTxSize = id
   translateChainDepState _ st =
     st
       { praosStateLeiosAnnouncement =
@@ -301,9 +304,9 @@ instance
   TranslationContext era ~ DijkstraGenesis =>
   TranslateProto (TPraos c) (Praos2 c) era
   where
-  translateLedgerView _prx ctx =
-    translateLedgerView (Proxy @(Praos c, Praos2 c, era)) ctx
-      . translateLedgerView (Proxy @(TPraos c, Praos c, era)) ctx
+  translateLedgerView _prx ctx maxTxSize =
+    translateLedgerView (Proxy @(Praos c, Praos2 c, era)) ctx maxTxSize
+      . translateLedgerView (Proxy @(TPraos c, Praos c, era)) ctx maxTxSize
 
   translateChainDepState _ =
     translateChainDepState (Proxy @(Praos c, Praos2 c, era))

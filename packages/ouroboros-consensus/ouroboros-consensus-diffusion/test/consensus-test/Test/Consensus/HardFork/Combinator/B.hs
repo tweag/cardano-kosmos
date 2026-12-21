@@ -74,6 +74,7 @@ import Ouroboros.Consensus.Leios.Protocol
   , defaultGetCertifiableLeiosAnnouncement
   , defaultGetContainsLeiosCert
   , defaultGetLeiosAnnouncement
+  , defaultGetLeiosKeys
   , defaultGetLeiosLedgerView
   , defaultLeiosAnnouncementToCertify
   , defaultValidateLeiosAnnouncement
@@ -131,6 +132,7 @@ instance LeiosProtocol ProtocolB where
   getCertifiableLeiosAnnouncement = defaultGetCertifiableLeiosAnnouncement
   validateLeiosAnnouncement = defaultValidateLeiosAnnouncement
   leiosAnnouncementToCertify = defaultLeiosAnnouncementToCertify
+  getLeiosKeys = defaultGetLeiosKeys
   getLeiosLedgerView = defaultGetLeiosLedgerView
 
 instance PerasProtocol ProtocolB where
@@ -395,6 +397,8 @@ instance LedgerSupportsMempool BlockB where
 
   txForgetValidated = \case {}
 
+  validatedTxToLocalTxMonitorTx = \case {}
+
   getTransactionKeySets _tx = emptyLedgerTables
 
   mkMempoolApplyTxError = nothingMkMempoolApplyTxError
@@ -496,6 +500,7 @@ instance BlockSupportsLeios BlockB where
   blockLeiosCert = defaultBlockLeiosCert
   ledgerAnnouncedLeiosPoint = defaultLedgerAnnouncedLeiosPoint
   applyEndorserBlock = defaultApplyEndorserBlock
+  validateEndorserBlock = defaultValidateEndorserBlock
 
 deriving via
   SelectViewDiffusionPipelining BlockB
@@ -507,6 +512,9 @@ instance SingleEraBlock BlockB where
   singleEraTransition = \_ _ _ _ -> Nothing
 
 data instance GenBlockTx BlockB
+
+data instance LocalTxMonitorTx BlockB
+  deriving (Show, Generic, Serialise)
 
 instance HasBlockTxs BlockB where
   extractTxs = const []
@@ -596,6 +604,7 @@ instance Serialise (SerialisedHeader BlockB) where
 instance SerialiseNodeToClient BlockB BlockB
 instance SerialiseNodeToClient BlockB (Serialised BlockB)
 instance SerialiseNodeToClient BlockB (GenTx BlockB)
+instance SerialiseNodeToClient BlockB (LocalTxMonitorTx BlockB)
 instance SerialiseNodeToClient BlockB (GenTxId BlockB)
 instance SerialiseNodeToClient BlockB SlotNo
 

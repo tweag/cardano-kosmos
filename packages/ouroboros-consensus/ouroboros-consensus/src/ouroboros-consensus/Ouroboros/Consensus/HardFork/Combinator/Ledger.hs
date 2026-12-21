@@ -345,10 +345,13 @@ instance
     ReadLedgerTables m (HardForkBlock xs) ->
     SerialisedEndorserBlock ->
     LedgerState (HardForkBlock xs) EmptyMK ->
-    m (Either ApplyEndorserBlockError (LedgerState (HardForkBlock xs) DiffMK))
+    m (Either ApplyEndorserBlockError (LedgerState (HardForkBlock xs) DiffMK, TxsTotals))
   applyEndorserBlock cfg readTables serialised (HardForkLedgerState st) =
-    unComp . fmap HardForkLedgerState . sequenceHardForkState $
-      hcizipWith proxySingle applyIn cfgs st
+    fmap (fmap (\(totals, st') -> (HardForkLedgerState st', totals)))
+      . unComp
+      . unComp
+      . sequenceHardForkState
+      $ hcizipWith proxySingle applyIn cfgs st
    where
     cfgs = distribLedgerConfig (State.epochInfoLedger cfg st) cfg
 
@@ -357,14 +360,69 @@ instance
       Index xs x ->
       WrapLedgerConfig x ->
       Flip LedgerState EmptyMK x ->
-      ((m :.: Either ApplyEndorserBlockError) :.: Flip LedgerState DiffMK) x
+      (((m :.: Either ApplyEndorserBlockError) :.: (,) TxsTotals) :.: Flip LedgerState DiffMK) x
     applyIn idx (WrapLedgerConfig cfg') (Flip st') =
-      Comp . Comp . fmap (fmap Flip) $
+      Comp . Comp . Comp . fmap (fmap (\(st'', totals) -> (totals, Flip st''))) $
         applyEndorserBlock
           cfg'
-          (fmap (ejectLedgerTables idx) . readTables . injectLedgerTables idx)
+          (readTablesOfEra idx readTables)
           serialised
           st'
+
+  blockTxsTotals =
+    hcollapse
+      . hcmap proxySingle (K . blockTxsTotals . unI)
+      . getOneEraBlock
+      . getHardForkBlock
+
+  validateEndorserBlock ::
+    forall m.
+    Monad m =>
+    LedgerConfig (HardForkBlock xs) ->
+    ReadLedgerTables m (HardForkBlock xs) ->
+    LookupTxCache m ->
+    OnTxValidated m ->
+    SerialisedEndorserBlock ->
+    LedgerState (HardForkBlock xs) EmptyMK ->
+    m ValidationResult
+  validateEndorserBlock
+    cfg
+    readTables
+    lookupTxCache
+    onTxValidated
+    serialised
+    (HardForkLedgerState st) =
+      hcollapse $ hcizipWith proxySingle validateIn cfgs (State.tip st)
+     where
+      cfgs = distribLedgerConfig (State.epochInfoLedger cfg st) cfg
+
+      validateIn ::
+        SingleEraBlock x =>
+        Index xs x ->
+        WrapLedgerConfig x ->
+        Flip LedgerState EmptyMK x ->
+        K (m ValidationResult) x
+      validateIn idx (WrapLedgerConfig cfg') (Flip st') =
+        K $
+          validateEndorserBlock
+            cfg'
+            (readTablesOfEra idx readTables)
+            lookupTxCache
+            onTxValidated
+            serialised
+            st'
+
+  inlineEndorserBlockTxs serialised (HardForkBlock (OneEraBlock blk)) =
+    fmap (HardForkBlock . OneEraBlock) . hsequence' $
+      hcmap proxySingle (Comp . fmap I . inlineEndorserBlockTxs serialised . unI) blk
+
+-- | 'ReadLedgerTables' of one era, through those of the hard fork combinator.
+readTablesOfEra ::
+  (Functor m, HasCanonicalTxIn xs, HasHardForkTxOut xs, SingleEraBlock x) =>
+  Index xs x ->
+  ReadLedgerTables m (HardForkBlock xs) ->
+  ReadLedgerTables m x
+readTablesOfEra idx readTables = fmap (ejectLedgerTables idx) . readTables . injectLedgerTables idx
 
 {-------------------------------------------------------------------------------
   UpdateLedger

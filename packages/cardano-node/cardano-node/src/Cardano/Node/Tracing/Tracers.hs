@@ -36,7 +36,6 @@ import           Cardano.Node.Tracing.Tracers.NodeVersion (getNodeVersion)
 import           Cardano.Node.Tracing.Tracers.Rpc ()
 import           Cardano.Node.Tracing.Tracers.Shutdown ()
 import           Cardano.Node.Tracing.Tracers.Startup ()
-import           Control.Tracer (nullTracer)
 import           Ouroboros.Consensus.Ledger.Inspect (LedgerEvent)
 import           Ouroboros.Consensus.MiniProtocol.ChainSync.Client (TraceChainSyncClientEvent)
 import qualified Ouroboros.Consensus.Network.NodeToClient as NodeToClient
@@ -61,8 +60,6 @@ import           Data.Proxy (Proxy (..))
 import           Network.Mux.Trace (TraceLabelPeer (..))
 import qualified Network.Mux.Trace as Mux
 import           Network.Mux.Tracing ()
-
-import Ouroboros.Consensus.Block.SupportsPeras (PerasError)
 
 -- | Construct tracers for all system components.
 --
@@ -384,8 +381,30 @@ mkConsensusTracers configReflection trBase trForward mbTrEKG _trDataPoint trConf
                 ["Peras", "Vote", "Forging"]
     configureTracers configReflection trConfig [perasVoteForgingTr]
 
-    !testnetTrac <- mkCardanoTracer trBase trForward mbTrEKG ["Testnet"]
-    configureTracers configReflection trConfig [testnetTrac]
+    !leiosVotingTr  <-  mkCardanoTracer
+                trBase trForward mbTrEKG
+                ["Leios", "Voting"]
+    configureTracers configReflection trConfig [leiosVotingTr]
+
+    !leiosVoteStateTr  <-  mkCardanoTracer
+                trBase trForward mbTrEKG
+                ["Leios", "VoteState"]
+    configureTracers configReflection trConfig [leiosVoteStateTr]
+
+    !leiosFetchClientTr  <-  mkCardanoTracer
+                trBase trForward mbTrEKG
+                ["LeiosFetch", "Client"]
+    configureTracers configReflection trConfig [leiosFetchClientTr]
+
+    !leiosFetchServerTr  <-  mkCardanoTracer
+                trBase trForward mbTrEKG
+                ["LeiosFetch", "Server"]
+    configureTracers configReflection trConfig [leiosFetchServerTr]
+
+    !leiosDbTr  <-  mkCardanoTracer
+                trBase trForward mbTrEKG
+                ["LeiosDB"]
+    configureTracers configReflection trConfig [leiosDbTr]
 
     pure $ Consensus.Tracers
       { Consensus.chainSyncClientTracer = mkTracer $
@@ -451,12 +470,16 @@ mkConsensusTracers configReflection trBase trForward mbTrEKG _trDataPoint trConf
           traceWith perasCertInclusionTr
       , Consensus.perasVoteForgingTracer = mkTracer $
           traceWith perasVoteForgingTr
-      , Consensus.leiosFetchServerTracer = nullTracer
-      , Consensus.leiosDbTracer = nullTracer
-      , Consensus.testnetTracer = mkTracer $ traceWith testnetTrac
-      , Consensus.leiosNotifyClientTracer = nullTracer
-      , Consensus.leiosVoteStateTracer = nullTracer
-      , Consensus.leiosFetchClientTracer = nullTracer
+      , Consensus.leiosFetchClientTracer = mkTracer $
+          traceWith leiosFetchClientTr
+      , Consensus.leiosFetchServerTracer = mkTracer $
+          traceWith leiosFetchServerTr
+      , Consensus.leiosDbTracer = mkTracer $
+          traceWith leiosDbTr
+      , Consensus.leiosVoteStateTracer = mkTracer $
+          traceWith leiosVoteStateTr
+      , Consensus.leiosVotingTracer = mkTracer $
+          traceWith leiosVotingTr
       }
 
 mkNodeToClientTracers :: forall blk.
@@ -561,6 +584,16 @@ mkNodeToNodeTracers configReflection trBase trForward mbTrEKG _trDataPoint trCon
                 ["Peras", "Vote", "Remote"]
     configureTracers configReflection trConfig [txPerasVoteDiffusion]
 
+    !leiosNotifyTracer  <-  mkCardanoTracer
+                trBase trForward mbTrEKG
+                ["LeiosNotify", "Remote"]
+    configureTracers configReflection trConfig [leiosNotifyTracer]
+
+    !leiosFetchTracer  <-  mkCardanoTracer
+                trBase trForward mbTrEKG
+                ["LeiosFetch", "Remote"]
+    configureTracers configReflection trConfig [leiosFetchTracer]
+
     pure $ NtN.Tracers
       { NtN.tChainSyncTracer = mkTracer $
           traceWith chainSyncTracer
@@ -580,8 +613,10 @@ mkNodeToNodeTracers configReflection trBase trForward mbTrEKG _trDataPoint trCon
           traceWith txPerasCertDiffusion
       , NtN.tPerasVoteDiffusionTracer = mkTracer $
           traceWith txPerasVoteDiffusion
-      , NtN.tLeiosNotifyTracer = nullTracer
-      , NtN.tLeiosFetchTracer = nullTracer
+      , NtN.tLeiosNotifyTracer = mkTracer $
+          traceWith leiosNotifyTracer
+      , NtN.tLeiosFetchTracer = mkTracer $
+          traceWith leiosFetchTracer
       }
 
 mkDiffusionTracers ::
@@ -604,6 +639,11 @@ mkDiffusionTracers configReflection trBase trForward mbTrEKG _trDataPoint trConf
                 trBase trForward mbTrEKG
                 ["Net", "Mux", "Remote"]
     configureTracers configReflection trConfig [dtMuxTr]
+
+    !dtMuxCountersTr <- mkCardanoTracer
+                trBase trForward mbTrEKG
+                ["Net", "Mux", "Counters"]
+    configureTracers configReflection trConfig [dtMuxCountersTr]
 
     !dtChannelTracer <- mkCardanoTracer
                 trBase trForward mbTrEKG
@@ -728,6 +768,8 @@ mkDiffusionTracers configReflection trBase trForward mbTrEKG _trDataPoint trConf
     pure $ Diffusion.Tracers
        { Diffusion.dtMuxTracer = mkTracer $
            traceWith dtMuxTr
+       , Diffusion.dtMuxCountersTracer = mkTracer $
+           traceWith dtMuxCountersTr
        , Diffusion.dtChannelTracer = mkTracer $
            traceWith dtChannelTracer
        , Diffusion.dtBearerTracer = mkTracer $
@@ -736,7 +778,6 @@ mkDiffusionTracers configReflection trBase trForward mbTrEKG _trDataPoint trConf
            traceWith dtHandshakeTracer
        , Diffusion.dtLocalMuxTracer = mkTracer $
            traceWith dtLocalMuxTr
-       , Diffusion.dtMuxCountersTracer = nullTracer
        , Diffusion.dtLocalChannelTracer = mkTracer $
            traceWith dtLocalChannelTracer
        , Diffusion.dtLocalBearerTracer = mkTracer $

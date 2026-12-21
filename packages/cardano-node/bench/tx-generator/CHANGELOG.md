@@ -1,5 +1,18 @@
 # ChangeLog
 
+## 3.0.1 -- Dec 2026
+
+* **cardano-config node configurations.** `mkNodeConfig` also reads a node
+  configuration in the `cardano-config` envelope format, telling the two apart
+  the way the node does. The flat format is read as before.
+
+* **Node-to-node versions 14 to 16.** The generator offered only
+  `NodeToNodeV_16`, which a node accepts only with experimental protocols
+  enabled. It now offers `NodeToNodeV_14` to `NodeToNodeV_16`; the handshake
+  settles on the highest version both sides offer, so a node without
+  experimental protocols settles on `NodeToNodeV_15`. Later versions are not
+  offered until added to the list.
+
 ## 3.0 -- Nov 2026
 
 * **Transactions are built with cardano-api's compatible API**

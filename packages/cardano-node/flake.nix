@@ -3,18 +3,10 @@
 
   nixConfig = {
     extra-substituters = ["https://cache.iog.io"];
-    extra-trusted-public-keys = ["hydra.iohk.io:f/Ea+s+dFdN+3Y/G+FDgSq+a5NEWhJGzdjvKNGv0/EQ="];
+    extra-trusted-public-keys = ["cache.iog.io:WRJe6Seo/cztEAe2f1vTQw26eX+7A37tnps9jdUsgJA="];
   };
 
   inputs = {
-    cardano-automation = {
-      url = "github:input-output-hk/cardano-automation";
-      inputs = {
-        haskellNix.follows = "haskellNix";
-        nixpkgs.follows = "nixpkgs";
-      };
-    };
-
     # Custom user config (default: empty), eg:
     # { outputs = {...}: {
     #   # Customize listening port of node scripts:
@@ -37,12 +29,12 @@
     };
 
     hackageNix = {
-      url = "github:input-output-hk/hackage.nix";
+      url = "github:ican-group/hackage.nix";
       flake = false;
     };
 
     haskellNix = {
-      url = "github:input-output-hk/haskell.nix";
+      url = "github:ican-group/haskell.nix";
       inputs.nixpkgs.follows = "nixpkgs";
       inputs.hackage.follows = "hackageNix";
     };
@@ -66,11 +58,10 @@
     # Bump the tag and then run: nix flake lock --update-input mithril.
     # Changing the tag alone only relocks mithril itself, leaving its
     # transitive pins on an old release.
-    mithril.url = "github:IntersectMBO/mithril?ref=refs/tags/2642.0";
+    mithril.url = "github:IntersectMBO/mithril?ref=refs/tags/2650.0";
   };
 
   outputs = {
-    cardano-automation,
     cardano-dev,
     CHaP,
     haskellNix,
@@ -84,7 +75,7 @@
   } @ input: let
     inherit (builtins) elem match;
     inherit (nixpkgs) lib;
-    inherit (lib) collect getAttr genAttrs filterAttrs hasPrefix head isDerivation mapAttrs optionalAttrs optional optionals recursiveUpdate;
+    inherit (lib) collect genAttrs filterAttrs hasPrefix head isDerivation mapAttrs optionalAttrs optional optionals recursiveUpdate;
     inherit (utils.lib) eachSystem flattenTree;
     inherit (iohkNix.lib) prefixNamesWith;
     removeRecurse = lib.filterAttrsRecursive (n: _: n != "recurseForDerivations");
@@ -94,7 +85,7 @@
     # on darwin which calls this binary to find certificates
       pkgs.writeScriptBin "security" ''exec /usr/bin/security "$@"'';
 
-    windowsCompilerNixName = "ghc9122";
+    windowsCompilerNixName = "ghc9124";
 
     supportedSystems = import ./nix/supported-systems.nix;
     defaultSystem = head supportedSystems;
@@ -114,7 +105,6 @@
       iohkNix.overlays.utils
       (final: prev: {
         inherit customConfig;
-        bench-data-publish = cardano-automation.outputs.packages.${final.stdenv.hostPlatform.system}."bench-data-publish:exe:bench-data-publish";
         gitrev = final.customConfig.gitrev or self.rev or "0000000000000000000000000000000000000000";
         commonLib =
           lib
@@ -269,9 +259,6 @@
             inherit (project) benchmarks;
           });
 
-      # The parameterisable workbench.
-      inherit (pkgs) workbench;
-
       packages =
         exes
         // {
@@ -310,7 +297,7 @@
             workbenchStartArgs = ["--trace"];
           };
 
-          inherit (pkgs) all-profiles-json profile-data-nomadperf;
+          inherit (pkgs) all-profiles-json;
 
           system-tests = pkgs.writeShellApplication {
             name = "system-tests";
@@ -497,12 +484,17 @@
     flake = eachSystem supportedSystems (
       system: let
         inherit (haskellNix) config;
-        pkgs = import nixpkgs {
+        # Match haskell.nix's fallback for Intel Macs. Nixpkgs 26.11 dropped x86_64-darwin.
+        nixpkgsForSystem =
+          if system == "x86_64-darwin"
+          then haskellNix.inputs.nixpkgs-2605
+          else nixpkgs;
+        pkgs = import nixpkgsForSystem {
           inherit config system overlays;
         };
-        inherit (mkFlakeAttrs pkgs) environments packages checks apps project ciJobs devShells workbench;
+        inherit (mkFlakeAttrs pkgs) environments packages checks apps project ciJobs devShells;
       in {
-        inherit environments checks project ciJobs devShells workbench;
+        inherit environments checks project ciJobs devShells;
 
         legacyPackages =
           pkgs
@@ -534,17 +526,27 @@
         // (let
           pkgs = self.legacyPackages.${defaultSystem};
         in {
-          inherit
-            (pkgs.callPackages iohkNix.utils.ciJobsAggregates {
-              ciJobs =
-                mapAttrs (_: getAttr "required") flake.ciJobs
-                // {
-                  # Ensure hydra notify:
-                  gitrev = pkgs.writeText "gitrev" pkgs.gitrev;
-                };
-            })
-            required
-            ;
+          # Ensure hydra notify: changes with every commit, and so does
+          # `required` through it.
+          gitrev = pkgs.writeText "gitrev" pkgs.gitrev;
+
+          # Hydra's evaluator (nix-eval-jobs) runs its workers with the
+          # garbage collector disabled, so a job costs every byte its
+          # evaluation allocates. Given the per-system `required` jobs as
+          # derivations, this one job had to evaluate every job of every
+          # system in a single worker: about 70 GB. Named by job instead
+          # (as nixos/release-combined.nix does for `tested`), they are
+          # resolved from the jobs the evaluator has already evaluated
+          # on their own. Built outside Hydra, this derivation therefore
+          # does not depend on its constituents: build
+          # `hydraJobs.<system>.required` for that.
+          required = pkgs.releaseTools.aggregate {
+            name = "required";
+            meta.description = "All jobs required to pass CI";
+            constituents =
+              map (system: "${system}.required") supportedSystems
+              ++ ["gitrev"];
+          };
         });
 
       # Allows precise paths (avoid fallbacks) with nix build/eval:

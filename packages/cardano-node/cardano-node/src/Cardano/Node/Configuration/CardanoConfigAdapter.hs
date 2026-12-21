@@ -77,6 +77,8 @@ import           Ouroboros.Consensus.Node.Genesis (GenesisConfigFlags (..),
                    defaultGenesisConfigFlags)
 import           Ouroboros.Consensus.Ledger.SupportsMempool (ByteSize32 (..))
 import           Ouroboros.Consensus.Mempool (MempoolCapacityBytesOverride (..))
+import           Ouroboros.Consensus.MiniProtocol.LeiosNotify.Client.Announcements.Validation
+                   (LeiosAnnouncementAgeLimits, mkLeiosAnnouncementAgeLimits)
 import           Ouroboros.Consensus.Storage.LedgerDB.Args (QueryBatchSize (..))
 import           Ouroboros.Consensus.Storage.LedgerDB.Snapshots
                    (NumOfDiskSnapshots (..), SnapshotDelayRange (..),
@@ -99,9 +101,10 @@ cardanoConfigToNodeConfiguration =
 --
 -- Several of the types are now shared rather than mirrored: @cardano-config@
 -- carries @ouroboros-network@'s own 'Cfg.DiffusionMode', 'Cfg.PeerSharing',
--- 'Cfg.AcceptedConnectionsLimit' and 'Cfg.TxSubmissionLogicVersion', which are
--- exactly the types the node's 'PartialNodeConfiguration' holds, so those fields
--- pass through with no conversion.
+-- 'Cfg.AcceptedConnectionsLimit' and, inside its 'Cfg.TxSubmissionLogic',
+-- @cardano-diffusion@'s 'Cfg.NodeTxSubmissionConfig', which are exactly the
+-- types the node's 'PartialNodeConfiguration' holds, so those fields pass
+-- through with no conversion.
 cardanoConfigToPartialNodeConfiguration :: Cfg.NodeConfiguration -> PartialNodeConfiguration
 cardanoConfigToPartialNodeConfiguration cfg =
     defaultPartialNodeConfiguration
@@ -115,6 +118,10 @@ cardanoConfigToPartialNodeConfiguration cfg =
       , pncMempoolTimeoutSoft = Last (Just (runIdentity (Cfg.mempoolTimeoutSoft mempCfg)))
       , pncMempoolTimeoutHard = Last (Just (runIdentity (Cfg.mempoolTimeoutHard mempCfg)))
       , pncMempoolTimeoutCapacity = Last (Just (runIdentity (Cfg.mempoolTimeoutCapacity mempCfg)))
+      , pncPreparedForging =
+          Last (Just (runIdentity (Cfg.preparedForging (Cfg.consensusConfiguration cfg))))
+      , pncLeiosAnnouncementAgeLimits =
+          Last (strictMaybeToMaybe (Cfg.leiosAnnouncementAgeLimits leiosCfg) >>= fromCfgAnnouncementAgeLimits)
       , pncMinBigLedgerPeersForTrustedState =
           Last (Just (NumberOfBigLedgerPeers (runIdentity (Cfg.minBigLedgerPeersForTrustedState netCfg))))
       , -- The deadline targets have no always-applied default (the two shipped
@@ -175,8 +182,14 @@ cardanoConfigToPartialNodeConfiguration cfg =
                                  (strictMaybeToMaybe (Cfg.shutdownOnTarget cfg))))))
       , pncResponderCoreAffinityPolicy =
           Last (Just (fromCfgAffinity (runIdentity (Cfg.responderCoreAffinityPolicy netCfg))))
-      , pncTxSubmissionLogicVersion =
-          Last (Just (runIdentity (Cfg.txSubmissionLogicVersion netCfg)))
+      , -- cardano-config carries the window and request size inside the V2
+        -- logic only; for V1 'Cfg.txSubmissionLogicParameters' gives the
+        -- defaults, which the node ignores under V1 (see 'ncTxSubmissionLogic').
+        pncTxSubmissionLogicVersion = Last (Just txLogicVersion)
+      , pncTxSubmissionMaxUnacknowledgedTxIds =
+          Last (Just (Cfg.maxNumUnacknowledgedTxIds txSubmissionConfig))
+      , pncTxSubmissionMaxTxIdsToRequest =
+          Last (Just (Cfg.maxNumTxIdsToRequest txSubmissionConfig))
       , -- The Genesis tuning flags only feed 'ncGenesisConfig' when the node runs
         -- in Genesis mode (see 'makeNodeConfiguration'); in Praos mode the node
         -- ignores them, so mirror POM and keep the defaults there.
@@ -217,7 +230,6 @@ cardanoConfigToPartialNodeConfiguration cfg =
                         (maybe V2InMemory fromCfgBackend
                                (strictMaybeToMaybe (Cfg.backendSelector ledgerDbCfg)))
                         noDeprecatedOptions))
-      , pncPerasEnabled = Last (Just (runIdentity (Cfg.perasEnabled perasCfg)))
       }
   where
     protoCfg = Cfg.protocolConfiguration cfg
@@ -225,9 +237,19 @@ cardanoConfigToPartialNodeConfiguration cfg =
     mempCfg = Cfg.mempoolConfiguration cfg
     storeCfg = Cfg.storageConfiguration cfg
     lcc = Cfg.localConnectionsConfig cfg
-    perasCfg = Cfg.perasConfiguration cfg
     ledgerDbCfg = runIdentity (Cfg.ledgerDbConfiguration storeCfg)
     consensusModeVal = runIdentity (Cfg.getConsensusConfiguration (Cfg.consensusConfiguration cfg))
+    leiosCfg = Cfg.leiosConfiguration cfg
+    (txLogicVersion, txSubmissionConfig) =
+      Cfg.txSubmissionLogicParameters (runIdentity (Cfg.txSubmissionLogic netCfg))
+
+    -- cardano-config rejects the limits consensus does, so none is dropped here.
+    fromCfgAnnouncementAgeLimits :: Cfg.LeiosAnnouncementAgeLimits -> Maybe LeiosAnnouncementAgeLimits
+    fromCfgAnnouncementAgeLimits l =
+      either (const Nothing) Just $
+        mkLeiosAnnouncementAgeLimits
+          (realToFrac (Cfg.announcementAgeSend l))
+          (realToFrac (Cfg.announcementAgeReceive l))
 
     fromCfgConsensusMode :: Cfg.ConsensusMode -> ConsensusMode
     fromCfgConsensusMode Cfg.PraosMode = PraosMode
@@ -348,6 +370,7 @@ credentialsToProtocolFilepaths c =
     , byronKeyFile = strictMaybeToMaybe (Cfg.byronSigningKey c)
     , shelleyKESSource = fmap fromCfgKES (strictMaybeToMaybe (Cfg.shelleyKES c))
     , shelleyVRFFile = strictMaybeToMaybe (Cfg.shelleyVRFKey c)
+    , shelleyBLSFile = strictMaybeToMaybe (Cfg.shelleyBLSKey c)
     , shelleyCertFile = strictMaybeToMaybe (Cfg.shelleyOperationalCertificate c)
     , shelleyBulkCredsFile = strictMaybeToMaybe (Cfg.bulkCredentialsFile c)
     }
@@ -457,13 +480,11 @@ nodeProtocolConfigurationFromCardanoConfig cfg =
 
 -- | Node 'NodeConfiguration' fields the adapter does not yet populate from
 -- @cardano-config@ (they keep the node defaults, so they show up as divergences
--- against POM). Closing these is the remaining work before POM can be dropped.
+-- against POM).
 adapterGaps :: [String]
 adapterGaps =
   [ "ncProtocolConfig: Byron PBFT signature threshold and supported-protocol-version"
       <> " — the PBftSignatureThreshold and LastKnownBlockVersion-* keys are deliberately"
       <> " not modelled by cardano-config (they now come from consensus defaults), so"
       <> " Nothing and a fixed 1/0/0 are used here"
-  , "ncPerasEnabled: cardano-config does not model PerasEnabled yet, so the node"
-      <> " default (False) is used here"
   ]

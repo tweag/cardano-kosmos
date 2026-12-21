@@ -95,6 +95,7 @@ import Cardano.Ledger.State.StakePool (
   StakePoolParams (..),
   StakePoolState (..),
   hashBlsKey,
+  hashLeiosVerificationKey,
   spsDelegatorsL,
  )
 import Control.DeepSeq (NFData (..))
@@ -541,7 +542,7 @@ removeVRFKeyHashOccurrence = Map.update (mapNonZero (subtract 1))
 -- pool, so the rules update the map incrementally instead. This is meant for hard forks
 -- and era transitions that have to bring the map into a consistent state, and for
 -- assertions that check the incremental updates against it, such as the post-condition
--- of the Dijkstra @POOLREAP@ rule.
+-- of the Dijkstra @POOLUPDATE@ rule.
 populateVRFKeyHashes :: PState era -> PState era
 populateVRFKeyHashes ps@PState {psStakePools, psFutureStakePoolParams} =
   ps {psVRFKeyHashes = F.foldl' (flip addVRFKeyHashOccurrence) activeVRFKeyHashes futureVRFKeyHashes}
@@ -558,13 +559,13 @@ populateVRFKeyHashes ps@PState {psStakePools, psFutureStakePoolParams} =
 -- of the BLS public keys of their active and of their future parameters. Keys that have
 -- aged out still count. Only Dijkstra maintains the set, so this is meant for the
 -- translation into Dijkstra, for the injection of genesis stake pools, and for the
--- post-condition of the Dijkstra @POOLREAP@ rule that checks the incremental updates
+-- post-condition of the Dijkstra @POOLUPDATE@ rule that checks the incremental updates
 -- against it.
 populateBlsKeyHashes :: PState era -> PState era
 populateBlsKeyHashes ps@PState {psStakePools, psFutureStakePoolParams} =
   ps {psBlsKeyHashes = Set.fromList $ activeBlsKeyHashes <> futureBlsKeyHashes}
   where
     activeBlsKeyHashes =
-      [hashBlsKey (bksKey bks) | SJust bks <- spsBlsKey <$> Map.elems psStakePools]
+      [hashLeiosVerificationKey (bksKey bks) | SJust bks <- spsBlsKey <$> Map.elems psStakePools]
     futureBlsKeyHashes =
       [hashBlsKey blsKey | SJust blsKey <- sppBlsKey <$> Map.elems psFutureStakePoolParams]

@@ -43,7 +43,8 @@ import Cardano.Ledger.Dijkstra.Core (
   TopTx,
   Value,
  )
-import Cardano.Ledger.Dijkstra.PParams (DijkstraPParams)
+import Cardano.Ledger.Dijkstra.Genesis
+import Cardano.Ledger.Dijkstra.PParams
 import Cardano.Ledger.Dijkstra.Rules
 import Cardano.Ledger.Dijkstra.Scripts (
   AccountBalanceInterval,
@@ -52,6 +53,7 @@ import Cardano.Ledger.Dijkstra.Scripts (
   DijkstraNativeScriptRaw,
   DijkstraPlutusPurpose,
  )
+import Cardano.Ledger.Dijkstra.Transition
 import Cardano.Ledger.Dijkstra.Tx (DijkstraTopTx (..), DijkstraTopTxRaw, DijkstraTx (..), Tx (..))
 import Cardano.Ledger.Dijkstra.TxBody (DijkstraTxBodyRaw (..))
 import Cardano.Ledger.Dijkstra.TxCert
@@ -135,7 +137,7 @@ instance ToExpr (TxBody l DijkstraEra)
 
 instance ToExpr PerasCert
 
--- Manual ToExpr to avoid an orphan 'ToExpr (SigDSIGN BLS12381MinSigDSIGN)':
+-- Manual ToExpr to avoid an orphan 'ToExpr (SigDSIGN LeiosDSIGN)':
 -- show the BLS signature as its raw byte representation, and the bitfield
 -- as its CBOR encoding (since the wire-format bytes aren't separately
 -- observable through the public API).
@@ -314,6 +316,8 @@ instance ToExpr (DijkstraSubPoolPredFailure era)
 
 instance ToExpr (DijkstraSubPoolEvent era)
 
+instance ToExpr (DijkstraHardForkEvent era)
+
 instance
   ( ToExpr (Value era)
   , ToExpr (TxOut era)
@@ -351,6 +355,18 @@ instance ToExpr (EbAnnouncementSizeMismatch era)
 
 instance ToExpr (EbAlreadyApplied era)
 
+instance ToExpr (EbTxsSizeTooBig era)
+
+instance ToExpr (EbExUnitsTooBig era)
+
+instance ToExpr (EbRefScriptsSizeTooBig era)
+
+instance ToExpr (EbTxsCountMismatch era)
+
+instance ToExpr (EbTxHashMismatch era)
+
+instance ToExpr (EbTxSizeMismatch era)
+
 instance
   ToExpr (PredicateFailure (EraRule "EBLEDGERS" era)) =>
   ToExpr (EbPredFailure era)
@@ -358,3 +374,9 @@ instance
 instance
   ToExpr (PredicateFailure (EraRule "LEDGER" era)) =>
   ToExpr (EbLedgersPredFailure era)
+
+instance ToExpr (UpgradeDijkstraPParams Identity)
+
+instance ToExpr DijkstraGenesis
+
+instance ToExpr (TransitionConfig DijkstraEra)

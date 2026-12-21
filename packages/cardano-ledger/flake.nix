@@ -115,6 +115,11 @@
             shellHook = ''
               export LANG=en_US.UTF-8
               export CARDANO_MAINNET_MIRROR="${inputs.cardano-mainnet-mirror}/epochs"
+              git config set --fixed-value --value=../.gitconfig include.path ../.gitconfig
+              with-cbor-diff() {
+                local S='${inputs.self}/scripts/with-cbor-diff'
+                if (( $# )); then "$S" "$@"; else . "$S"; fi
+              }
             '' + lib.optionalString (nixpkgs.glibcLocales != null
               && nixpkgs.stdenv.hostPlatform.libc == "glibc") ''
                 export LOCALE_ARCHIVE="${nixpkgs.glibcLocales}/lib/locale/locale-archive"
@@ -310,7 +315,7 @@
   nixConfig = {
     extra-substituters = [ "https://cache.iog.io" ];
     extra-trusted-public-keys =
-      [ "hydra.iohk.io:f/Ea+s+dFdN+3Y/G+FDgSq+a5NEWhJGzdjvKNGv0/EQ=" ];
+      [ "cache.iog.io:WRJe6Seo/cztEAe2f1vTQw26eX+7A37tnps9jdUsgJA=" ];
     allow-import-from-derivation = true;
   };
 }

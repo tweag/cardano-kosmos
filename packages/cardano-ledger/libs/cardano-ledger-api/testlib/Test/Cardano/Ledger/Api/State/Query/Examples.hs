@@ -35,7 +35,11 @@ module Test.Cardano.Ledger.Api.State.Query.Examples (
 ) where
 
 import Cardano.Base.IP (toIPv4, toIPv6)
-import Cardano.Crypto.Leios (mkLeiosCommittee)
+import Cardano.Crypto.Hash (Blake2b_224, hashFromByteStringM, hashSize)
+import Cardano.Crypto.Leios (
+  LeiosVerificationKey,
+  ProvenPossession,
+ )
 import Cardano.Ledger.Api.Governance (
   Committee (..),
   Constitution (..),
@@ -49,6 +53,7 @@ import Cardano.Ledger.Api.Governance (
   Vote (..),
  )
 import Cardano.Ledger.Api.PParams (PParams)
+import Cardano.Ledger.Api.Scripts (AlonzoEraScript)
 import Cardano.Ledger.Api.State.Query (
   CommitteeMemberState (..),
   CommitteeMembersState (..),
@@ -57,7 +62,9 @@ import Cardano.Ledger.Api.State.Query (
   MemberStatus (..),
   NextEpochChange (..),
   QueryPoolStateResult (..),
+  QueryResultBlsKeyState (..),
   QueryResultLeiosCommittee (..),
+  QueryResultLeiosSeat (..),
   QueryResultPoolDistr,
   QueryResultStakePoolState (..),
   StakeSnapshot (..),
@@ -79,23 +86,25 @@ import Cardano.Ledger.Core (AccountAddress (..), AccountId (..), Era, eraProtVer
 import Cardano.Ledger.Credential (Credential (..))
 import Cardano.Ledger.DRep (DRep (..), DRepState (..))
 import Cardano.Ledger.Hashes (SafeHash)
-import Cardano.Ledger.Keys (KeyHash, KeyRole (..), VRFVerKeyHash (..))
+import Cardano.Ledger.Keys (KeyHash (..), KeyRole (..), VRFVerKeyHash (..))
 import Cardano.Ledger.State (
   BlsKey (..),
-  BlsKeyState (..),
   ChainAccountState (..),
   FuturePParams (..),
   IndividualPoolStake (..),
   PoolDistr (..),
   StakePoolParams (..),
   StakePoolRelay (..),
-  emptyLeiosCommittee,
  )
 import Cardano.Ledger.TxIn (TxId (..))
+import Control.Monad.Trans.Fail.String (errorFail)
+import qualified Data.ByteString as BS
 import Data.Default (def)
+import Data.Functor ((<&>))
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromJust)
+import Data.Proxy (Proxy (..))
 import Data.Ratio ((%))
 import Data.Sequence (Seq)
 import qualified Data.Sequence as Seq
@@ -103,7 +112,6 @@ import Data.Sequence.Strict (StrictSeq)
 import qualified Data.Sequence.Strict as StrictSeq
 import Data.Set (Set)
 import qualified Data.Set as Set
-import qualified Data.Vector.Strict as VS
 import Test.Cardano.Ledger.Binary.Random (mkDummyHash)
 import Test.Cardano.Ledger.Conway.Examples (
   exampleAnchor,
@@ -117,7 +125,7 @@ import Test.Cardano.Ledger.Conway.Examples (
  )
 import Test.Cardano.Ledger.Core.Rational (unsafeBoundRational)
 import Test.Cardano.Ledger.Core.Utils (mkDummySafeHash)
-import Test.Cardano.Ledger.Dijkstra.Examples (exampleBlsKey)
+import Test.Cardano.Ledger.Dijkstra.Examples (exampleBlsKey, exampleLeiosVerificationKey)
 import Test.Cardano.Ledger.Era (EraTest (..))
 import Test.Cardano.Ledger.Shelley.Examples (
   examplePoolDistr,
@@ -272,7 +280,7 @@ querySetSnapshotStakePoolDistrExamples =
                     { individualPoolStake = 3 % 8
                     , individualTotalPoolStake = CompactCoin 5_000_000_000
                     , individualPoolStakeVrf = exampleVrfVerKeyHash
-                    , individualPoolStakeBls = exampleIndividualPoolStakeBls @era
+                    , individualPoolStakeBls = exampleIndividualPoolStakeVerification @era
                     }
                 )
               ]
@@ -281,9 +289,21 @@ querySetSnapshotStakePoolDistrExamples =
     ]
 
 -- | 'SNothing' before Dijkstra, where the key is neither encoded nor decoded.
-exampleIndividualPoolStakeBls :: forall era. Era era => StrictMaybe BlsKey
+exampleIndividualPoolStakeBls ::
+  forall era.
+  Era era =>
+  StrictMaybe BlsKey
 exampleIndividualPoolStakeBls
   | eraProtVerHigh @era >= natVersion @12 = SJust exampleBlsKey
+  | otherwise = SNothing
+
+-- | 'SNothing' before Dijkstra, where the key is neither encoded nor decoded.
+exampleIndividualPoolStakeVerification ::
+  forall era.
+  Era era =>
+  StrictMaybe (LeiosVerificationKey ProvenPossession)
+exampleIndividualPoolStakeVerification
+  | eraProtVerHigh @era >= natVersion @12 = SJust exampleLeiosVerificationKey
   | otherwise = SNothing
 
 queryStakePoolDefaultVoteExamples :: [DefaultVote]
@@ -529,19 +549,27 @@ queryStakePoolStateExamples =
   , Map.map (\stakePoolState -> stakePoolState {qrspsDelegators = SNothing}) stakePoolStates
   ]
   where
+    blsKey = exampleIndividualPoolStakeBls @era
+    verificationKey = exampleIndividualPoolStakeVerification @era
     stakePoolParams =
       exampleStakePoolParams
-        { sppBlsKey = exampleIndividualPoolStakeBls @era
+        { sppBlsKey = blsKey
         , sppPledge = Coin 100_000_000_000
         , sppCost = Coin 170_000_000
         }
+    blsKeyResult =
+      verificationKey <&> \vk ->
+        QueryResultBlsKeyState
+          { qrbksKey = vk
+          , qrbksRegisteredIn = EpochNo 200
+          }
     stakePoolStates =
       Map.fromList
         [
           ( sppId stakePoolParams
           , QueryResultStakePoolState
               { qrspsVrf = sppVrf stakePoolParams
-              , qrspsBlsKey = (`BlsKeyState` EpochNo 200) <$> sppBlsKey stakePoolParams
+              , qrspsBlsKeyState = blsKeyResult
               , qrspsPledge = sppPledge stakePoolParams
               , qrspsCost = sppCost stakePoolParams
               , qrspsMargin = sppMargin stakePoolParams
@@ -562,7 +590,7 @@ queryStakePoolStateExamples =
           ( mkKeyHash 99
           , QueryResultStakePoolState
               { qrspsVrf = VRFVerKeyHash $ mkDummyHash (99 :: Int)
-              , qrspsBlsKey = SNothing
+              , qrspsBlsKeyState = SNothing
               , qrspsPledge = Coin 50_000_000_000
               , qrspsCost = Coin 170_000_000
               , qrspsMargin = unsafeBoundRational (1 % 100)
@@ -618,7 +646,7 @@ queryGovStateExamples =
       }
   ]
 
-queryProposalsExamples :: ConwayEraPParams era => [Seq (GovActionState era)]
+queryProposalsExamples :: (ConwayEraPParams era, AlonzoEraScript era) => [Seq (GovActionState era)]
 queryProposalsExamples =
   [ Seq.empty
   , Seq.fromList
@@ -735,8 +763,8 @@ queryStakeSnapshotsExamples =
 queryLeiosCommitteeExamples :: [QueryResultLeiosCommittee]
 queryLeiosCommitteeExamples =
   [ QueryResultLeiosCommittee
-      { qrlcCurrentLeiosCommittee = emptyLeiosCommittee
-      , qrlcFutureLeiosCommittee = SJust emptyLeiosCommittee
+      { qrlcCurrentLeiosCommittee = []
+      , qrlcFutureLeiosCommittee = SJust []
       }
   , QueryResultLeiosCommittee
       { qrlcCurrentLeiosCommittee = exampleLeiosCommittee
@@ -750,8 +778,8 @@ queryLeiosCommitteeExamples =
   where
     -- one seat with a voting key and one without
     exampleLeiosCommittee =
-      mkLeiosCommittee $
-        VS.fromList
-          [ (SJust (blsPubKey exampleBlsKey, blsPossessionProof exampleBlsKey), 3 % 8)
-          , (SNothing, 1 % 4)
-          ]
+      [ QueryResultLeiosSeat (3 % 8) (SJust exampleLeiosVerificationKey) (fakePoolId 1)
+      , QueryResultLeiosSeat (1 % 4) SNothing (fakePoolId 2)
+      ]
+    fakePoolId = errorFail . fmap KeyHash . hashFromByteStringM . BS.replicate size
+    size = fromIntegral @Word @Int . hashSize $ Proxy @Blake2b_224

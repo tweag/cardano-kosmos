@@ -253,3 +253,103 @@ ensureTreasuryReserveQ =
                   _ -> False
           _ -> False
     |]
+
+-- | Script performing tx-level validation for the UTxOs it locks, by acting as both their
+-- spending script and their guard:
+--
+-- * As a spending script it only succeeds when its own hash is in `txInfoGuards`, i.e. it
+--   delegates validation to its guard execution.
+-- * As a guard it expects a `CurrencySymbol` redeemer and only succeeds when every input
+--   locked by its own hash holds a token of that policy.
+--
+-- This could also be written as two separate scripts: a spending script that
+-- requires a guard hash (e.g. supplied as a script parameter) to be in
+-- `txInfoGuards`, and a guard script that checks the inputs locked by the
+-- spending script hash (e.g. supplied as a script parameter). Doing so has the
+-- following advantages:
+--
+-- * The tx-level logic can be upgraded without changing the address of the UTxOs: new UTxOs
+--   reference the upgraded guard, while the spending script hash stays the same.
+-- * Each script is smaller, so the spending script, which runs once per input, costs less to
+--   deserialise and to include as a witness or reference script.
+-- * Each script has a single purpose, which makes it simpler to audit.
+inputSpendingGuardQ :: Q [Dec]
+inputSpendingGuardQ =
+  [d|
+    inputSpendingGuard :: P.BuiltinData -> P.BuiltinUnit
+    inputSpendingGuard arg =
+      P.check $
+        case unsafeFromBuiltinData arg of
+          PV4D.ScriptContext txInfo (PV4D.Redeemer redeemer) scriptInfo ownHash ->
+            case scriptInfo of
+              PV4D.SpendingScript _txOutRef _mDatum ->
+                PLD.elem (PV4D.ScriptCredential ownHash) (PV4D.txInfoGuards txInfo)
+              PV4D.GuardingScript _ix _topTxInfo ->
+                let protocolPolicy = unsafeFromBuiltinData redeemer :: PV4D.CurrencySymbol
+                    holdsProtocolToken txInInfo =
+                      let txOut = PV4D.txInInfoResolved txInInfo
+                       in case PV4D.addressCredential (PV4D.txOutAddress txOut) of
+                            PV4D.ScriptCredential sh ->
+                              P.not (sh P.== ownHash)
+                                P.|| (PV4D.currencySymbolValueOf (PV4D.txOutValue txOut) protocolPolicy P.> 0)
+                            _ -> True
+                 in PLD.all holdsProtocolToken (PV4D.txInfoInputs txInfo)
+              _ -> False
+    |]
+
+partialWithdrawalVestingScriptQ :: Q [Dec]
+partialWithdrawalVestingScriptQ =
+  [d|
+    partialWithdrawalVestingScript ::
+      P.BuiltinData -> P.BuiltinData -> P.BuiltinData -> P.BuiltinData -> P.BuiltinData -> P.BuiltinUnit
+    partialWithdrawalVestingScript beneficiaryData totalVestingAmountData startTimeData endTimeData scriptContextData =
+      P.check $
+        case unsafeFromBuiltinData scriptContextData of
+          PV4D.ScriptContext txInfo (PV4D.Redeemer _redeemer) scriptInfo _ownHash ->
+            let beneficiary = unsafeFromBuiltinData beneficiaryData :: PV4D.PubKeyHash
+                -- Lovelace vested linearly between `startTime` and `endTime` (POSIX times in milliseconds)
+                totalVestingAmount = unsafeFromBuiltinData totalVestingAmountData :: Integer
+                startTime = unsafeFromBuiltinData startTimeData :: Integer
+                endTime = unsafeFromBuiltinData endTimeData :: Integer
+                -- Key hash guards are the required signers of the transaction
+                isSignedByBeneficiary =
+                  PLD.elem (PV4D.PubKeyCredential beneficiary) (PV4D.txInfoGuards txInfo)
+                -- Lovelace still locked at `time`, rounded up so that rounding never releases
+                -- funds early
+                lockedVestingAmount time
+                  | time P.<= startTime = totalVestingAmount
+                  | time P.>= endTime = 0
+                  | P.otherwise =
+                      let duration = endTime P.- startTime
+                       in (totalVestingAmount P.* (endTime P.- time) P.+ duration P.- 1) `P.divide` duration
+                -- The ledger checks the account balance against this lower bound before the
+                -- withdrawals of the transaction are applied
+                accountBalanceLowerBound accountId =
+                  case PV4D.txInfoAccountBalanceIntervals txInfo of
+                    PV4D.AccountBalanceIntervals intervals ->
+                      case PAMD.lookup accountId intervals of
+                        Just (PV4D.AccountBalanceLowerBound (PV4D.Lovelace balanceLowerBound)) -> Just balanceLowerBound
+                        Just (PV4D.AccountBalanceBothBounds (PV4D.Lovelace balanceLowerBound) _) -> Just balanceLowerBound
+                        Just (PV4D.AccountBalanceExact (PV4D.Lovelace balanceLowerBound)) -> Just balanceLowerBound
+                        _ -> Nothing
+                withdrawalAmount cred =
+                  case PAMD.lookup cred (PV4D.txInfoWithdrawals txInfo) of
+                    Just (PV4D.Lovelace w) -> w
+                    Nothing -> 0
+                -- The ledger requires the current time to be at or after the lower bound of the
+                -- validity range, so the beneficiary can only pick an earlier `time`, which locks more
+                remainsLockedAtLeast accountId@(PV4D.AccountId cred) =
+                  case (PV4D.fromInclusive (PV4D.txInfoValidRange txInfo), accountBalanceLowerBound accountId) of
+                    (Just (PV4D.POSIXTime time), Just balanceLowerBound) -> balanceLowerBound P.>= lockedVestingAmount time P.+ withdrawalAmount cred
+                    _ -> False
+             in case scriptInfo of
+                  PV4D.WithdrawingScript accountId -> isSignedByBeneficiary P.&& remainsLockedAtLeast accountId
+                  PV4D.CertifyingScript _ix txCert ->
+                    case txCert of
+                      -- Anyone can register the account, since they pay the deposit
+                      PV4D.TxCertRegAccount _ _ -> True
+                      PV4D.TxCertDelegAccount _ _ -> isSignedByBeneficiary
+                      PV4D.TxCertRegAccountDeleg {} -> isSignedByBeneficiary
+                      _ -> False
+                  _ -> False
+    |]

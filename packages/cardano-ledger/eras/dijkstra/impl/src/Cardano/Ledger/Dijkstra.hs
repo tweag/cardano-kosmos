@@ -18,6 +18,9 @@ module Cardano.Ledger.Dijkstra (
   DijkstraApplyBlock (..),
   applyEndorserBlockEither,
   applyEndorserBlockNoValidation,
+  EraEndorserBlockBuilder (..),
+  EbBuilderState,
+  EbBuilderResult (..),
   InvalidEndorserBlockReferences (..),
   EndorserBlockTransitionError (EndorserBlockTransitionError),
   mkDijkstraBlockEnv,
@@ -27,6 +30,7 @@ module Cardano.Ledger.Dijkstra (
 ) where
 
 import Cardano.Ledger.Alonzo.Plutus.Context (
+  ContextError,
   EraPlutusContext (mkTxInfoResult),
   LedgerLevelTxInfo (..),
   LedgerTxInfo (..),
@@ -37,6 +41,7 @@ import Cardano.Ledger.Alonzo.Plutus.Evaluate (
   scriptsWithContextFromLedgerTxInfo,
   scriptsWithContextFromLedgerTxInfoWithResult,
  )
+import Cardano.Ledger.Alonzo.Plutus.TxInfo (AlonzoContextError)
 import Cardano.Ledger.Alonzo.UTxO (
   AlonzoEraUTxO,
   AlonzoScriptsNeeded,
@@ -54,6 +59,14 @@ import Cardano.Ledger.Dijkstra.Block (
   applyEndorserBlockNoValidation,
  )
 import Cardano.Ledger.Dijkstra.Block.Endorser ()
+import Cardano.Ledger.Dijkstra.Block.Endorser.Builder (
+  EbBuilderResult (..),
+  EbBuilderState,
+  EraEndorserBlockBuilder (..),
+  finalizeEbBuilderDijkstra,
+  mkInitEbBuilderStateDijkstra,
+  snocValidatedTxEbBuilderDijkstra,
+ )
 import Cardano.Ledger.Dijkstra.BlockBody ()
 import Cardano.Ledger.Dijkstra.Core
 import Cardano.Ledger.Dijkstra.Era
@@ -122,6 +135,11 @@ instance
 
 instance RunConwayRatify DijkstraEra
 
+instance EraEndorserBlockBuilder DijkstraEra where
+  mkInitEbBuilderState = mkInitEbBuilderStateDijkstra
+  snocValidatedTxEbBuilder = snocValidatedTxEbBuilderDijkstra
+  finalizeEbBuilder = finalizeEbBuilderDijkstra
+
 instance Inject (NonEmpty (DijkstraMempoolPredFailure DijkstraEra)) (ApplyTxError DijkstraEra) where
   inject = DijkstraApplyTxError
 
@@ -145,6 +163,7 @@ mkDijkstraStAnnTopTx ::
   , DijkstraEraTxBody era
   , EraPlutusContext era
   , ScriptsNeeded era ~ AlonzoScriptsNeeded era
+  , Inject (AlonzoContextError era) (ContextError era)
   ) =>
   EpochInfo (Either Text) ->
   SystemStart ->
@@ -200,6 +219,7 @@ mkDijkstraStAnnTopTx ei sysStart pp utxo stAnnTxCache tx =
           scriptsWithContextFromLedgerTxInfo ledgerTxInfo (pp ^. ppCostModelsL)
       , dsattSubTransactions = stAnnSubTxs
       , dsattUTxO = utxo
+      , dsattLedgerTxInfo = ledgerTxInfo
       }
 
 mkDijkstraStAnnSubTx ::
@@ -207,6 +227,7 @@ mkDijkstraStAnnSubTx ::
   , AlonzoEraTx era
   , EraPlutusContext era
   , ScriptsNeeded era ~ AlonzoScriptsNeeded era
+  , Inject (AlonzoContextError era) (ContextError era)
   ) =>
   EpochInfo (Either Text) ->
   SystemStart ->
@@ -250,4 +271,5 @@ mkDijkstraStAnnSubTx ei sysStart pp utxo scriptsProvided plutusScriptsCache txIx
             ledgerTxInfo
             txInfoResult
             (pp ^. ppCostModelsL)
+      , dsastLedgerTxInfo = ledgerTxInfo
       }

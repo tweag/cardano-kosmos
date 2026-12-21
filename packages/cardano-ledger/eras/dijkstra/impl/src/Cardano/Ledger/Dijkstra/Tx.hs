@@ -33,11 +33,13 @@ module Cardano.Ledger.Dijkstra.Tx (
   toCBORForBlockInclusion,
   refScriptsSizeDijkstraStAnnTx,
   exUnitsDijkstraStAnnTx,
+  dijkstraAllTxIdsTx,
 ) where
 
 import Cardano.Ledger.Allegra.TxBody (AllegraEraTxBody (..), StrictMaybe)
 import Cardano.Ledger.Alonzo.Plutus.Context (
   CollectError,
+  LedgerTxInfo,
   SupportedPlutusRunnable,
   TxInfoResult,
  )
@@ -46,7 +48,7 @@ import Cardano.Ledger.Alonzo.Tx (
   IsPhase2Valid (..),
  )
 import Cardano.Ledger.Alonzo.TxWits (AlonzoEraTxWits (..), unRedeemersL)
-import Cardano.Ledger.BaseTypes (StrictMaybe (..), ToKeyValuePairs (..), integralToBounded)
+import Cardano.Ledger.BaseTypes (StrictMaybe (..), ToKeyValuePairs (..))
 import Cardano.Ledger.Binary (
   Annotator,
   DecCBOR (..),
@@ -61,7 +63,6 @@ import Cardano.Ledger.Binary (
   encodeNullStrictMaybe,
   encodePreEncoded,
   peekTokenType,
-  serialize,
  )
 import Cardano.Ledger.Binary.Coders (Encode (..), encode, (!>))
 import Cardano.Ledger.Conway.Tx (AlonzoEraTx (..), Tx (..), getConwayMinFeeTx)
@@ -92,20 +93,18 @@ import Cardano.Ledger.Plutus (Language, PlutusWithContext)
 import Cardano.Ledger.Plutus.ExUnits (ExUnits)
 import Cardano.Ledger.Shelley.Tx (shelleyTxEqRaw)
 import Cardano.Ledger.State
+import Cardano.Ledger.TxIn (TxId)
 import Control.DeepSeq (NFData (..), deepseq)
-import Control.Monad.Trans.Fail.String (errorFail)
 import Data.Aeson (FromJSON (..), ToJSON (..), withObject, (.:), (.=))
 import qualified Data.Aeson as Aeson
-import qualified Data.ByteString.Lazy as LBS
-import Data.Int (Int64)
 import Data.List.NonEmpty (NonEmpty)
 import qualified Data.Map.Strict as Map
+import qualified Data.OMap.Strict as OMap
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Typeable (Typeable)
-import Data.Word (Word32)
 import GHC.Generics (Generic)
-import Lens.Micro (Lens', SimpleGetter, lens, to, (&), (.~), (^.))
+import Lens.Micro (Lens', lens, to, (&), (.~), (^.))
 import NoThunks.Class (InspectHeap (..), NoThunks)
 
 data DijkstraTopTxRaw era = DijkstraTopTxRaw
@@ -234,6 +233,7 @@ instance EraTx era => EncCBOR (DijkstraTx l era) where
 
 instance SafeToHash (DijkstraTx TopTx era) where
   originalBytes (DijkstraTopTx t) = originalBytes t
+  originalByteArray (DijkstraTopTx t) = originalByteArray t
   originalBytesSize (DijkstraTopTx t) = originalBytesSize t
 
 instance HashAnnotated (DijkstraTx TopTx era) EraIndependentTx where
@@ -333,7 +333,7 @@ instance EraTx DijkstraEra where
   auxDataTxL = dijkstraTxL . auxDataDijkstraTxL
   {-# INLINE auxDataTxL #-}
 
-  sizeTxF = dijkstraTxL . sizeDijkstraTxF
+  sizeTxF = to sizeTxForFeeCalculation
   {-# INLINE sizeTxF #-}
 
   validateNativeScript = validateDijkstraNativeScript
@@ -343,6 +343,16 @@ instance EraTx DijkstraEra where
 
   allInputsTxBodyF = dijkstraAllInputsTxBodyF
   {-# INLINE allInputsTxBodyF #-}
+
+  allTxIdsTx = dijkstraAllTxIdsTx
+  {-# INLINE allTxIdsTx #-}
+
+dijkstraAllTxIdsTx ::
+  (EraTx era, DijkstraEraTxBody era) =>
+  Tx TopTx era -> Set TxId
+dijkstraAllTxIdsTx tx =
+  Set.insert (txIdTx tx) $ Map.keysSet (OMap.toMap (tx ^. bodyTxL . subTransactionsTxBodyL))
+{-# INLINE dijkstraAllTxIdsTx #-}
 
 bodyDijkstraTxL :: EraTx era => Lens' (DijkstraTx l era) (TxBody l era)
 bodyDijkstraTxL =
@@ -384,25 +394,6 @@ auxDataDijkstraTxL =
         DijkstraTopTx t -> \x -> DijkstraTopTx (t & auxDataDijkstraTopTxL .~ x)
         tx@DijkstraSubTx {} -> \x -> tx {dstAuxData = x}
     )
-
-toCBORForSizeComputation :: EraTx era => DijkstraTx l era -> Encoding
-toCBORForSizeComputation tx =
-  encodeListLen 3
-    <> encCBOR (tx ^. bodyDijkstraTxL)
-    <> encCBOR (tx ^. witsDijkstraTxL)
-    <> encodeNullStrictMaybe encCBOR (tx ^. auxDataDijkstraTxL)
-
-sizeDijkstraTxF ::
-  forall era l.
-  EraTx era =>
-  SimpleGetter (DijkstraTx l era) Word32
-sizeDijkstraTxF =
-  to $
-    errorFail
-      . integralToBounded @Int64 @Word32
-      . LBS.length
-      . serialize (eraProtVerLow @era)
-      . toCBORForSizeComputation
 
 dijkstraTxEqRaw ::
   ( STxLevel l era ~ STxBothLevels l era
@@ -564,6 +555,7 @@ exUnitsDijkstraStAnnTx DijkstraStAnnTopTx {dsattExUnits} = dsattExUnits
 
 instance SafeToHash (Tx TopTx DijkstraEra) where
   originalBytes = originalBytes . unDijkstraTx
+  originalByteArray = originalByteArray . unDijkstraTx
   originalBytesSize = originalBytesSize . unDijkstraTx
 
 instance HashAnnotated (Tx TopTx DijkstraEra) EraIndependentTx where
@@ -574,7 +566,7 @@ instance HashAnnotated (Tx TopTx DijkstraEra) EraIndependentTx where
 --
 -- This differs from the block format, which includes the `IsPhase2Valid` flag
 -- as the last element (see 'toCBORForBlockInclusion'). It currently matches
--- the encoding used for fee-size computation (see 'toCBORForSizeComputation').
+-- the encoding used for fee-size computation.
 toCBORForMempoolSubmission ::
   ( EncCBOR (TxBody TopTx era)
   , EncCBOR (TxWits era)
@@ -608,6 +600,7 @@ data DijkstraStAnnTx l era where
     , dsattPlutusScriptsWithContext :: Either (NonEmpty (CollectError era)) [PlutusWithContext]
     , dsattSubTransactions :: [DijkstraStAnnTx SubTx era]
     , dsattUTxO :: UTxO era
+    , dsattLedgerTxInfo :: LedgerTxInfo TopTx era
     } ->
     DijkstraStAnnTx TopTx era
   DijkstraStAnnSubTx ::
@@ -619,6 +612,7 @@ data DijkstraStAnnTx l era where
     , dsastPlutusLanguagesUsed :: Set Language
     , dsastPlutusRunnableCache :: Map.Map ScriptHash (SupportedPlutusRunnable era)
     , dsastPlutusScriptsWithContext :: Either (NonEmpty (CollectError era)) [PlutusWithContext]
+    , dsastLedgerTxInfo :: LedgerTxInfo SubTx era
     } ->
     DijkstraStAnnTx SubTx era
 

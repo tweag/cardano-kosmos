@@ -171,13 +171,7 @@ instance Era era => Arbitrary (ConwayTxCert era) where
       ]
 
 instance Arbitrary ConwayGovCert where
-  arbitrary =
-    oneof
-      [ ConwayRegDRep <$> arbitrary <*> arbitrary <*> arbitrary
-      , ConwayUnRegDRep <$> arbitrary <*> arbitrary
-      , ConwayAuthCommitteeHotKey <$> arbitrary <*> arbitrary
-      , ConwayResignCommitteeColdKey <$> arbitrary <*> arbitrary
-      ]
+  arbitrary = genericArbitraryU
 
 deriving instance Arbitrary (ConwayInstantStake era)
 
@@ -253,6 +247,14 @@ instance
 
 instance Arbitrary (VState era) where
   arbitrary = VState <$> arbitrary <*> arbitrary <*> arbitrary
+
+instance
+  ( Era era
+  , Arbitrary (PredicateFailure (EraRule "LEDGER" era))
+  ) =>
+  Arbitrary (ConwayLedgersPredFailure era)
+  where
+  arbitrary = genericArbitraryU
 
 instance
   ( Era era

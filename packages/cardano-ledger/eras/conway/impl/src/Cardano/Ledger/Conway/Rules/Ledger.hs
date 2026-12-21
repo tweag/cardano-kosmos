@@ -365,7 +365,6 @@ conwayLedgerTransitionTRC ::
   , InjectRuleFailure "LEDGER" Shelley.ShelleyLedgerPredFailure era
   , InjectRuleFailure "LEDGER" ConwayLedgerPredFailure era
   , BlockBodyLimits era ~ ConwayBlockBodyLimits era
-  , SafeToHash (TxWits era)
   ) =>
   TRC (someLEDGER era) ->
   TransitionRule (someLEDGER era)
@@ -463,8 +462,7 @@ conwayLedgerTransitionTRC
             <> ConwayBlockBodyLimits
               { cbblTxsSize = sizeTxForFeeCalculation tx
               , cbblExUnits = exUnitsStAnnTx stAnnTx
-              , -- Check before using for pv <= 10, see `totalRefScriptSizeInBlock`
-                cbblRefScriptsSize = refScriptsSize
+              , cbblRefScriptsSize = refScriptsSize
               }
         )
 
@@ -540,7 +538,6 @@ conwayLedgerTransition ::
   , InjectRuleFailure "LEDGER" Shelley.ShelleyLedgerPredFailure era
   , InjectRuleFailure "LEDGER" ConwayLedgerPredFailure era
   , BlockBodyLimits era ~ ConwayBlockBodyLimits era
-  , SafeToHash (TxWits era)
   ) =>
   TransitionRule (someLEDGER era)
 conwayLedgerTransition = judgmentContext >>= conwayLedgerTransitionTRC
@@ -585,36 +582,6 @@ instance
   where
   wrapFailed = ConwayCertsFailure
   wrapEvent = CertsEvent
-
-instance
-  ( Embed (EraRule "UTXOW" era) (LEDGER era)
-  , Embed (EraRule "CERTS" era) (LEDGER era)
-  , Embed (EraRule "GOV" era) (LEDGER era)
-  , ConwayEraGov era
-  , AlonzoEraTx era
-  , AlonzoEraUTxO era
-  , ConwayEraTxBody era
-  , ConwayEraPParams era
-  , GovState era ~ ConwayGovState era
-  , Environment (EraRule "UTXOW" era) ~ Shelley.UtxoEnv era
-  , Environment (EraRule "CERTS" era) ~ CertsEnv era
-  , Signal (EraRule "UTXOW" era) ~ StAnnTx TopTx era
-  , Signal (EraRule "CERTS" era) ~ Seq (TxCert era)
-  , State (EraRule "UTXOW" era) ~ UTxOState era
-  , State (EraRule "CERTS" era) ~ CertState era
-  , EraRule "GOV" era ~ GOV era
-  , ConwayEraCertState era
-  , EraRule "LEDGER" era ~ LEDGER era
-  , InjectRuleFailure "LEDGER" Shelley.ShelleyLedgerPredFailure era
-  , InjectRuleFailure "LEDGER" ConwayLedgerPredFailure era
-  , InjectRuleFailure "LEDGER" ConwayCertsPredFailure era
-  , BlockBodyLimits era ~ ConwayBlockBodyLimits era
-  , SafeToHash (TxWits era)
-  ) =>
-  Embed (LEDGER era) (Babbage.LEDGERS era)
-  where
-  wrapFailed = Shelley.LedgerFailure
-  wrapEvent = Shelley.LedgerEvent
 
 instance
   ( ConwayEraCertState era

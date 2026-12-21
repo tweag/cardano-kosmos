@@ -5,6 +5,6 @@
 ;
 [subrepo]
 	remote = git@github.com:IntersectMBO/cardano-ledger.git
-	branch = cc2b0654c90f2b729a7b29a5dc0a6ea00ad2ebcd
-	commit = cc2b0654c90f2b729a7b29a5dc0a6ea00ad2ebcd
-	tree = 6489a8abd36db7ce9fa8f0a046c949eff2e0da02
+	branch = 3fba378154ad704ad9988594c4bc4427b65a6d5b
+	commit = 3fba378154ad704ad9988594c4bc4427b65a6d5b
+	tree = 7400f42a83689756a9b5a9656df478fb99476441

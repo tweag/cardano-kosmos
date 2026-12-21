@@ -1,6 +1,6 @@
 cabal-version: 3.0
 name: cardano-ledger-shelley-ma-test
-version: 1.4.0.4
+version: 1.4.0.5
 license: Apache-2.0
 maintainer: operations@iohk.io
 author: IOHK
@@ -47,11 +47,10 @@ library
   build-depends:
     QuickCheck,
     base >=4.18 && <5,
-    bytestring,
     cardano-ledger-allegra:{cardano-ledger-allegra, testlib} >=1.9,
     cardano-ledger-binary:{cardano-ledger-binary, testlib} >=1.7,
     cardano-ledger-core:{cardano-ledger-core, tasty-compat} >=1.22,
-    cardano-ledger-mary:{cardano-ledger-mary, testlib} >=1.10,
+    cardano-ledger-mary:{cardano-ledger-mary, testlib} >=1.12,
     cardano-ledger-shelley:{cardano-ledger-shelley, testlib} >=1.12,
     cardano-ledger-shelley-test >=1.6,
     cardano-slotting,
@@ -60,7 +59,6 @@ library
     hashable,
     microlens,
     mtl,
-    text,
 
 test-suite cardano-ledger-shelley-ma-test
   type: exitcode-stdio-1.0
@@ -100,7 +98,7 @@ test-suite cardano-ledger-shelley-ma-test
     QuickCheck,
     base,
     bytestring,
-    cardano-base:testlib >=0.1.5.0,
+    cardano-base:{cardano-base, testlib} >=0.1.6,
     cardano-crypto-class,
     cardano-data,
     cardano-ledger-allegra,

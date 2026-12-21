@@ -72,10 +72,11 @@ import Cardano.Ledger.Binary.Coders (
  )
 import Cardano.Ledger.Coin (Coin (..))
 import Cardano.Ledger.Mary.Value (
-  AssetName (..),
+  AssetName,
   MaryValue (..),
   MultiAsset (..),
   PolicyID (..),
+  assetNameToByteString,
  )
 import Cardano.Ledger.Plutus
 import Cardano.Ledger.Rules.ValidationMode (Inject (..))
@@ -88,18 +89,21 @@ import Control.Arrow (left)
 import Control.DeepSeq (NFData)
 import Control.Monad (forM, guard)
 import Data.Aeson (ToJSON (..), (.=), pattern String)
-import Data.ByteString.Short as SBS (fromShort)
+import Data.Bifunctor (first)
 import Data.Foldable as F (Foldable (..))
 import qualified Data.Map.Strict as Map
 import Data.Maybe (catMaybes, isNothing, mapMaybe)
 import qualified Data.Set as Set
 import Data.Text (Text)
+import qualified Data.Text as T (pack)
 import GHC.Generics (Generic)
 import Lens.Micro ((^.))
 import qualified PlutusLedgerApi.V1 as PV1
 import qualified PlutusLedgerApi.V2 as PV2
 
 mkPlutusWithContext ::
+  forall era level.
+  Inject (AlonzoContextError era) (ContextError era) =>
   SupportedPlutusRunnable era ->
   PlutusPurpose AsIxItem era ->
   LedgerTxInfo level era ->
@@ -120,13 +124,15 @@ mkPlutusWithContext script plutusPurpose lti@LedgerTxInfo {ltiProtVer} txInfoRes
           txInfo
           plutusPurpose
           redeemerData
+      languageCostModel <-
+        first (inject . ImpossibleContextError @era . T.pack . show) $ toLanguageCostModel costModel
       pure $
         PlutusWithContext
           { pwcProtocolVersion = pvMajor ltiProtVer
           , pwcScript = plutusRunnable
           , pwcArgs = plutusArgs
           , pwcExUnits = exUnits
-          , pwcCostModel = costModel
+          , pwcLanguageCostModel = languageCostModel
           }
 
 instance EraPlutusTxInfo 'PlutusV1 AlonzoEra where
@@ -206,6 +212,7 @@ instance EraPlutusContext AlonzoEra where
   type ContextError AlonzoEra = AlonzoContextError AlonzoEra
   newtype TxInfoResult AlonzoEra
     = AlonzoTxInfoResult (PlutusTxInfoResult 'PlutusV1 AlonzoEra)
+    deriving (Eq, Show)
 
   mkSupportedLanguage = \case
     PlutusV1 -> Just $ SupportedLanguage SPlutusV1
@@ -394,7 +401,7 @@ transPolicyID :: PolicyID -> PV1.CurrencySymbol
 transPolicyID (PolicyID (ScriptHash x)) = PV1.CurrencySymbol (PV1.toBuiltin (hashToBytes x))
 
 transAssetName :: AssetName -> PV1.TokenName
-transAssetName (AssetName bs) = PV1.TokenName (PV1.toBuiltin (SBS.fromShort bs))
+transAssetName = PV1.TokenName . PV1.toBuiltin . assetNameToByteString
 
 transMultiAsset :: MultiAsset -> PV1.Value
 transMultiAsset (MultiAsset m) = PV1.Value (toAssocMap transPolicyID (toAssocMap transAssetName id) m)

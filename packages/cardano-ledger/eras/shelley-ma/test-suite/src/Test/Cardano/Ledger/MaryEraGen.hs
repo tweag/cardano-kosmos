@@ -25,7 +25,7 @@ import Cardano.Ledger.Coin (Coin (..))
 import Cardano.Ledger.Core
 import Cardano.Ledger.Mary.Core
 import Cardano.Ledger.Mary.Value (
-  AssetName (..),
+  AssetName,
   MaryValue (..),
   MultiAsset,
   PolicyID (..),
@@ -50,7 +50,6 @@ import qualified Data.Sequence.Strict as StrictSeq
 import qualified Data.Set as Set
 import GHC.Exts (fromString)
 import Lens.Micro
-import Test.Cardano.Ledger.Allegra.Arbitrary ()
 import Test.Cardano.Ledger.AllegraEraGen (
   genValidityInterval,
   quantifyTL,
@@ -58,6 +57,7 @@ import Test.Cardano.Ledger.AllegraEraGen (
   unQuantifyTL,
  )
 import Test.Cardano.Ledger.EraBuffet (MaryEra)
+import Test.Cardano.Ledger.Mary.Arbitrary ()
 import Test.Cardano.Ledger.Shelley.Constants (Constants (..))
 import Test.Cardano.Ledger.Shelley.Generator.Core (GenEnv (..), genInteger)
 import Test.Cardano.Ledger.Shelley.Generator.EraGen (EraGen (..), MinGenTxout (..))
@@ -144,7 +144,7 @@ redCoinId :: PolicyID
 redCoinId = PolicyID $ hashScript @MaryEra redCoins
 
 red :: AssetName
-red = AssetName "red"
+red = "red"
 
 genRed :: Gen MultiAsset
 genRed = do
@@ -177,10 +177,7 @@ genBlue = do
   -- the transaction size gets too big if we mint too many assets
   pure $ multiAssetFromList (map (\(asset, count) -> (blueCoinId, asset, count)) as)
   where
-    genSingleBlue = do
-      n <- genInteger coloredCoinMinMint coloredCoinMaxMint
-      a <- arbitrary
-      pure (AssetName a, n)
+    genSingleBlue = (,) <$> arbitrary <*> genInteger coloredCoinMinMint coloredCoinMaxMint
 
 --------------------------------------------------------
 -- Yellow Coins                                       --
@@ -206,7 +203,7 @@ genYellow = do
   where
     genSingleYellow x = do
       y <- genInteger coloredCoinMinMint coloredCoinMaxMint
-      let an = AssetName . fromString $ "yellow" <> show x
+      let an = fromString $ "yellow" <> show x
       pure (an, y)
 
 -- | Carefully crafted to apply in any Era where Value is MaryValue

@@ -20,15 +20,23 @@ module Test.Cardano.Ledger.Dijkstra.Examples (
   exampleDijkstraOnwardsEraPParamsUpdate,
   exampleDijkstraGenesis,
   exampleBlsKey,
+  exampleLeiosVerificationKey,
+  exampleLeiosSigningKey,
 ) where
 
 import Cardano.Crypto.DSIGN (
-  BLS12381MinSigDSIGN,
   DSIGNAggregatable (createPossessionProofDSIGN),
-  DSIGNAlgorithm (deriveVerKeyDSIGN, genKeyDSIGNWithContext),
+  DSIGNAlgorithm (genKeyDSIGNWithContext),
   seedSizeDSIGN,
  )
-import Cardano.Crypto.DSIGN.BLS12381.Internal (minSigPoPDST)
+import Cardano.Crypto.Leios (
+  LeiosDSIGN,
+  LeiosSigningKey,
+  LeiosVerificationKey,
+  ProvenPossession,
+  deriveLeiosVerificationKey,
+  unproveLeiosVerificationKey,
+ )
 import Cardano.Crypto.Seed (mkSeedFromBytes)
 import Cardano.Ledger.Address (DirectDeposits (..))
 import Cardano.Ledger.Alonzo.Plutus.Context (EraPlutusTxInfo)
@@ -358,7 +366,7 @@ exampleAccountBalanceIntervals =
         )
       ]
 
-exampleDijkstraOnwardsEraPParams :: DijkstraEraPParams era => PParams era
+exampleDijkstraOnwardsEraPParams :: (DijkstraEraPParams era, AlonzoEraScript era) => PParams era
 exampleDijkstraOnwardsEraPParams =
   exampleConwayOnwardsEraPParams
     & ppMaxRefScriptSizePerBlockL .~ 1024 * 1024
@@ -383,7 +391,8 @@ exampleDijkstraOnwardsEraPParams =
     & ppPerasBootstrapRoundL .~ SJust 0
     & ppPerasQuorumThresholdSafetyMarginL .~ 1 %! 20
 
-exampleDijkstraOnwardsEraPParamsUpdate :: DijkstraEraPParams era => PParamsUpdate era
+exampleDijkstraOnwardsEraPParamsUpdate ::
+  (DijkstraEraPParams era, AlonzoEraScript era) => PParamsUpdate era
 exampleDijkstraOnwardsEraPParamsUpdate =
   exampleConwayOnwardsEraPParamsUpdate
     & ppuMaxRefScriptSizePerBlockL .~ SJust (1024 * 1024)
@@ -411,10 +420,15 @@ exampleDijkstraOnwardsEraPParamsUpdate =
 exampleBlsKey :: BlsKey
 exampleBlsKey =
   BlsKey
-    { blsPubKey = vk
-    , blsPossessionProof = createPossessionProofDSIGN minSigPoPDST sk
+    { blsPubKey = unproveLeiosVerificationKey exampleLeiosVerificationKey
+    , blsPossessionProof = createPossessionProofDSIGN exampleLeiosSigningKey
     }
-  where
-    seed = mkSeedFromBytes $ Strict.replicate (fromIntegral $ seedSizeDSIGN (Proxy @BLS12381MinSigDSIGN)) 42
-    sk = genKeyDSIGNWithContext @BLS12381MinSigDSIGN Nothing seed
-    vk = deriveVerKeyDSIGN sk
+
+exampleLeiosVerificationKey :: LeiosVerificationKey ProvenPossession
+exampleLeiosVerificationKey = deriveLeiosVerificationKey exampleLeiosSigningKey
+
+exampleLeiosSigningKey :: LeiosSigningKey
+exampleLeiosSigningKey =
+  genKeyDSIGNWithContext @LeiosDSIGN Nothing $
+    mkSeedFromBytes $
+      Strict.replicate (fromIntegral $ seedSizeDSIGN (Proxy @LeiosDSIGN)) 42

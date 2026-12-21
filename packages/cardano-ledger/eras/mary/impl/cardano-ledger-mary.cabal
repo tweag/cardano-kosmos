@@ -15,6 +15,7 @@ build-type: Simple
 data-files:
   cddl/data/mary.cddl
   golden/*.cbor
+  golden/*.json
 
 extra-source-files: CHANGELOG.md
 
@@ -84,7 +85,8 @@ library
     base >=4.18 && <5,
     base16-bytestring,
     bytestring,
-    cardano-crypto-class >=2.3 && <2.7,
+    cardano-base >=0.1.6,
+    cardano-crypto-class >=2.3 && <2.8,
     cardano-data ^>=1.4,
     cardano-ledger-allegra ^>=1.11,
     cardano-ledger-binary >=1.4,
@@ -153,6 +155,7 @@ library testlib
     Test.Cardano.Ledger.Mary.Imp
     Test.Cardano.Ledger.Mary.Imp.UtxoSpec
     Test.Cardano.Ledger.Mary.ImpTest
+    Test.Cardano.Ledger.Mary.Spec
     Test.Cardano.Ledger.Mary.TreeDiff
 
   visibility: public
@@ -173,9 +176,10 @@ library testlib
     ghc-options:
       -Wno-pattern-namespace-specifier
   build-depends:
+    FailT,
     base,
     bytestring,
-    cardano-base:testlib >=0.1.4,
+    cardano-base:{cardano-base, testlib} >=0.1.6,
     cardano-crypto-class,
     cardano-data:testlib,
     cardano-ledger-allegra:{cardano-ledger-allegra, testlib},
@@ -212,7 +216,6 @@ test-suite tests
 
   build-depends:
     base,
-    base16-bytestring,
     bytestring,
     cardano-base:testlib >=0.1.5.0,
     cardano-data:{cardano-data, testlib},

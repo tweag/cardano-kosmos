@@ -2,6 +2,35 @@
 
 ## 1.24.0.0
 
+* Move `withdrawalsThatExceedAccountBalance` to `Cardano.Ledger.Dijkstra.State`
+* Expose `categorizeWithdrawals`
+* Add `leiosSeatToJSON`
+* Rename `spsBlsKeyL` to `spsBlsKeyStateL`
+* Change the type of `bksKey` and `bksKeyL` in `BlsKeyState`
+  from `BlsKey` to `LeiosVerificationKey ProvenPossession`
+* Change `stakePoolStateToStakePoolParams` to always return `SNothing` in `sppBlsKey`
+* Change the type of `individualPoolStakeBls`
+  from `StrictMaybe BlsKey` to `StrictMaybe (LeiosVerificationKey ProvenPossession)`
+* Add optional `LeiosVerificationKey ProvenPossession` parameter to `mkStakePoolState`
+* Add `hashLeiosVerificationKey` and `verifyBlsKey`
+* Add `Ord` instances for `LeiosVerificationKey pp` and `LeiosProofOfPossession`
+* Add `ToJSON` and `FromJSON` instances for `LeiosVerificationKey pp` and `LeiosProofOfPossession`
+* Add `blsPubKeyL` and `blsPossessionProofL`
+* Change `Ord` instance for `MemoBytes`, `CompactAddr`, `PlutusBinary`, and `BinaryData` to no longer use lexicographic ordering on the underlying bytes.
+* Switch the representation of `CompactAddr`, `PlutusBinary`, `BinaryData` and `MemoBytes` from `ShortByteString` to `ByteArray`:
+  - Change the types of `unCompactAddr`, `unPlutusBinary`, `makeBinaryData`, `getMemoRawBytes` and the `Memo` pattern to use `ByteArray`
+  - Add `mkMemoBytesByteArray` to `Cardano.Ledger.MemoBytes.Internal`
+* Add `AddressBuffer` instance for `ByteArray`
+* Change the CBOR encoding of `BlsKey` to uncompressed points, and decode them without the subgroup checks
+* Add `NFData` and `Generic` instances for `NoGenesis`
+* Remove `EraIndependentTxWits` as no longer needed.
+* Add `SafeToHash` instance for `ByteArray` and lazy `ByteString`
+* Add optional `originalByteArray` to `SafeToHash`
+* Make `neededTxInsForBlock` ignore `TxIn`s produced by sub-transactions
+* Add `neededTxIns` and `allTxIdsTx`
+* Add `Storable` instance for `SafeHash`
+* Add `SafeToHash (TxWits era)` superclass constraint to `EraTxWits` type class
+* Add `originalBytesSize32` to `Cardano.Ledger.Hashes`
 * Add `ebReferencesAnnouncementHashL` and `ebReferencesAnnouncementSizeL` to `Cardano.Ledger.Block`
 * Add `ebAnnouncementL`, `ebAnnouncementSlotNoL`, `ebAnnouncedInBlockHeaderL` and `ebIsAppliedL` to `Cardano.Ledger.State`
 * Change the `Tx t era` argument of `getScriptsProvided` to `Tx TopTx era`
@@ -37,6 +66,7 @@
   - `MarkSnapShot` now also encodes `msLeiosMaxKeyAge`, so the on-disk ledger state format changes and requires replay
 * Remove `ssStakeMarkPoolDistr` field from `SnapShots` and `ssStakeMarkPoolDistrL` in favor of `msStakePoolDistr`
 * Add `EraIndependentBlockHeaderBody` phantom type to `Cardano.Ledger.Hashes`
+* Add `plutusLanguageIntroducedIn` to `PlutusLanguage`
 
 ### `cddl`
 
@@ -44,6 +74,16 @@
 
 ### `testlib`
 
+* Change `ledgerTestMain` and `ledgerTestMainWith` to run spec items in parallel
+* Add a `ToExpr` instance for `LeiosVerificationKey pp`
+* Add `partialWithdrawalVestingScript` PlutusV4 withdrawing script to `Test.Cardano.Ledger.Plutus.Examples`
+* Add `applyPlutusParams` to `Test.Cardano.Ledger.Plutus`
+* Add `ToExpr (TranslationContext era)` and `NFData (TranslationContext era)` superclass constraints to `EraTest`
+* Remove `Test.Cardano.Ledger.Core.JSON` module
+* Add `ToExpr` instance for `NoGenesis` and `PositiveUnitInterval`
+* Add `roundTripAesonSpec`
+* Add `EraSpecConstraint` type family, `allErasSpec` and `eraOnwardsSpec` to `EraSpec`
+* Add `Test.Cardano.Ledger.Hashes` module with new helpers: `safeToHashSpec` and `hashAnnotatedSpec`
 * Replace the `Arbitrary (Tx TopTx era)` and `DecCBOR (Tx TopTx era)` constraints on `roundTripCoreEraTypesSpec` with `Arbitrary (MempoolTx era)`, `EncCBOR (MempoolTx era)`, `DecCBOR (MempoolTx era)` and `DecCBOR (Annotator (MempoolTx era))`
 * Replace the `Arbitrary (Tx TopTx era)` constraint on `decoderEquivalenceCoreEraTypesSpec` with `Arbitrary (MempoolTx era)`, `EncCBOR (MempoolTx era)` and `DecCBOR (Annotator (MempoolTx era))`
 * Replace the `DecCBOR (Tx TopTx era)` superclass of `EraTest` with `EncCBOR (MempoolTx era)`, `DecCBOR (MempoolTx era)` and `DecCBOR (Annotator (MempoolTx era))`, and add an `Arbitrary (MempoolTx era)` superclass
@@ -55,6 +95,8 @@
 * Add `Arbitrary` instances for `EbAnnouncement` and `EbReferencesAnnouncement` (moved from `cardano-protocol:testlib`)
 * Add `ToExpr` instance for `EbAnnouncement`
 * Add `Arbitrary` and `ToExpr` instances for `BlsVerKeyHash`
+* Add `plutusLanguageOf` and `showPlcVersion` to `Test.Cardano.Ledger.Plutus`
+* Add `inputSpendingGuard` PlutusV4 spending and guard script to `Test.Cardano.Ledger.Plutus.Examples`
 
 ## 1.23.0.0
 

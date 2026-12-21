@@ -178,8 +178,8 @@ import Cardano.Ledger.Conway.Rules (
   ConwayEpochEvent,
   ConwayGovCertPredFailure,
   ConwayGovPredFailure,
-  ConwayHardForkEvent,
   ConwayLedgerPredFailure (..),
+  ConwayLedgersPredFailure,
   ConwayUtxoPredFailure,
   ConwayUtxosPredFailure,
   ConwayUtxowPredFailure,
@@ -256,11 +256,16 @@ conwayModifyPParams f = modifyNES $ \nes ->
   nes
     & nesEsL . curPParamsEpochStateL %~ f
     & newEpochStateGovStateL . drepPulsingStateGovStateL %~ modifyDRepPulser
+    & newEpochStateGovStateL . futurePParamsGovStateL %~ modifyFuturePParams
   where
     modifyDRepPulser pulser =
       case finishDRepPulser pulser of
         (snapshot, ratifyState) ->
           DRComplete snapshot (ratifyState & rsEnactStateL . ensCurPParamsL %~ f)
+    modifyFuturePParams = \case
+      NoPParamsUpdate -> NoPParamsUpdate
+      DefinitePParamsUpdate pp -> DefinitePParamsUpdate (f pp)
+      PotentialPParamsUpdate mpp -> PotentialPParamsUpdate (f <$> mpp)
 
 instance ShelleyEraImp ConwayEra where
   initGenesis = do
@@ -375,7 +380,7 @@ class
   , InjectRuleFailure "LEDGER" ConwayUtxoPredFailure era
   , InjectRuleFailure "LEDGER" ConwayGovCertPredFailure era
   , InjectRuleFailure "BBODY" ConwayBbodyPredFailure era
-  , InjectRuleEvent "TICK" ConwayHardForkEvent era
+  , InjectRuleFailure "BBODY" ConwayLedgersPredFailure era
   , InjectRuleEvent "TICK" ConwayEpochEvent era
   , Inject (NonEmpty (PredicateFailure (EraRule "LEDGER" era))) (ApplyTxError era)
   , ToExpr (ApplyTxError era)

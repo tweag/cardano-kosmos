@@ -2,6 +2,13 @@
 
 ## 1.16.0.0
 
+* Add `AnyEraNativeScript`
+* Add `AnyEraRequireSignature`, `AnyEraRequireAllOf`, `AnyEraRequireAnyOf`, `AnyEraRequireMOf`, `AnyEraRequireTimeStart`, `AnyEraRequireTimeExpire`, `AnyEraRequireGuard` patterns
+* Add `QueryResultLeiosSeat` and change the type of `qrlcFutureLeiosCommittee` to use it
+* Add `QueryResultBlsKeyState` and change the type of `qrspsBlsKeyState` to use it
+* Change the type of `qripsBls` in `QueryResultIndividualPoolStake`
+  from `StrictMaybe BlsKey` to `StrictMaybe (LeiosVerificationKey ProvenPossession)`
+* Include sub-transaction outputs in `producedTxOuts` for successful Dijkstra batches.
 * Re-export `getTxOutsReferenceScripts` from `Cardano.Ledger.Api.Tx.Out`
 * Re-export protocol parameters introduced in Conway and Dijkstra eras from `Cardano.Ledger.Api.PParams`:
   - `UpgradeConwayPParams`
@@ -107,6 +114,7 @@
 
 ### `testlib`
 
+* Add `instance Arbitrary QueryResultLeiosSeat`
 * Add `queryStakePoolStateExamples`
 * Add `Arbitrary` instance for `QueryResultLeiosCommittee`
 

@@ -21,9 +21,14 @@ module Test.Cardano.Ledger.Alonzo.ImpTest (
   AlonzoEraImp,
   scriptTestContexts,
   impLookupPlutusScript,
+  impAddPlutusScript,
+  impSlotToPOSIXTime,
   malformedPlutus,
+  nonUnitReturnValueNoDatum,
   addCollateralInput,
   makeCollateralInput,
+  makeFixupCollateralInput,
+  requiredCollateral,
   txWithMaxRedeemers,
   impGetPlutusContexts,
   alonzoFixupTx,
@@ -55,6 +60,7 @@ module Test.Cardano.Ledger.Alonzo.ImpTest (
   alonzoFixupFees,
 ) where
 
+import Cardano.Base.Bytes (byteArrayFromShortByteString)
 import Cardano.Ledger.Alonzo (AlonzoEra)
 import Cardano.Ledger.Alonzo.Core
 import Cardano.Ledger.Alonzo.Genesis (AlonzoGenesis (..))
@@ -83,7 +89,7 @@ import Cardano.Ledger.Alonzo.TxWits (unRedeemersL, unTxDatsL)
 import Cardano.Ledger.Alonzo.UTxO (AlonzoScriptsNeeded (..), plutusScriptsWithContextStAnnTx)
 import Cardano.Ledger.BaseTypes
 import Cardano.Ledger.Binary (EncCBOR, serialize)
-import Cardano.Ledger.Coin (Coin (..))
+import Cardano.Ledger.Coin (Coin (..), coinPerByteL, partialCompactCoinL, rationalToCoinViaCeiling)
 import Cardano.Ledger.Credential (Credential (..), StakeReference (..))
 import Cardano.Ledger.Mary.Value
 import Cardano.Ledger.Plutus (
@@ -101,8 +107,10 @@ import Cardano.Ledger.Plutus (
   hashData,
   hashPlutusScript,
   plutusLanguage,
+  transScriptHash,
   withSLanguage,
  )
+import Cardano.Ledger.Plutus.TxInfo (slotToPOSIXTime)
 import Cardano.Ledger.Shelley.API.Mempool (mkStAnnTx)
 import Cardano.Ledger.Shelley.LedgerState (
   curPParamsEpochStateL,
@@ -124,8 +132,11 @@ import qualified Data.Set as Set
 import qualified Data.Text as T
 import Data.Word (Word64)
 import Lens.Micro
-import Lens.Micro.Mtl (use)
+import Lens.Micro.Mtl (use, (%=))
+import qualified PlutusCore.MkPlc as PLC (mkConstant)
+import qualified PlutusCore.Version as PLC (plcVersion100)
 import qualified PlutusLedgerApi.Common as P
+import qualified PlutusLedgerApi.V1 as PV1
 import Test.Cardano.Ledger.Alonzo.Era
 import Test.Cardano.Ledger.Alonzo.TreeDiff ()
 import Test.Cardano.Ledger.Core.Arbitrary ()
@@ -140,6 +151,8 @@ import Test.Cardano.Ledger.Plutus (
  )
 import Test.Cardano.Ledger.Plutus.Examples
 import Test.Cardano.Ledger.Plutus.Guardrail (guardrailScript)
+import qualified UntypedPlutusCore as UPLC
+import qualified UntypedPlutusCore.MkUPlc as UPLC (mkIterLamAbs)
 
 class
   ( MaryEraImp era
@@ -159,12 +172,76 @@ scriptTestContexts :: forall era. AlonzoEraImp era => Map ScriptHash ScriptTestC
 scriptTestContexts = foldMap (`withSLanguage` plutusTestScripts) $ eraLanguages @era
 
 makeCollateralInput :: ShelleyEraImp era => ImpTestM era TxIn
-makeCollateralInput = do
-  -- TODO: make more accurate
-  let collateral = Coin 30_000_000
+makeCollateralInput = makeCollateralInputOf defaultCollateral
+
+-- | Collateral provided by `makeCollateralInput`, and the least that
+-- `makeFixupCollateralInput` provides. Tests that set a collateral return
+-- without collateral inputs rely on it, because `makeFixupCollateralInput` does
+-- not account for the collateral return.
+defaultCollateral :: Coin
+defaultCollateral = Coin 30_000_000
+
+makeCollateralInputOf :: ShelleyEraImp era => Coin -> ImpTestM era TxIn
+makeCollateralInputOf collateral = do
   addr <- freshKeyAddr_
   withFixup fixupTx $ sendCoinTo addr collateral
 
+-- | Make a collateral input that covers the fee that the fixup sets on @tx@, as
+-- required by `validateInsufficientCollateral`, but never less than
+-- `defaultCollateral`.
+--
+-- The collateral input is made before the fee is known: making it spends the
+-- root `TxIn`, so `addCollateralInput` runs before `addRootTxIn`, and the fee
+-- depends on what the fixup adds afterwards. So it covers an upper bound of the
+-- fee instead:
+--
+-- * `alonzoFixupFees` charges every redeemer `ppMaxTxExUnitsL`, and so does
+--   `txWithMaxRedeemers` here. The redeemers and the reference scripts are
+--   already known for @tx@, so this part of the fee is exact.
+-- * The inputs, outputs and witnesses that the fixup adds afterwards only change
+--   the size of @tx@, so the size fee is charged for `ppMaxTxSizeL` bytes, the
+--   size of the largest valid transaction.
+-- * `fixupMinFee` and `fixupFeeOf` compute the fee as `fixupFees` does.
+--
+-- The bound holds as long as:
+--
+-- * the fixup adds no redeemers or reference scripts after `addCollateralInput`,
+-- * the final transaction is no larger than `ppMaxTxSizeL`, which the ledger
+--   requires anyway, and
+-- * `fixupFees` does not add the change to the fee, which it only does when the
+--   change is below the minimum UTxO, while the root `TxIn` is well funded.
+makeFixupCollateralInput :: AlonzoEraImp era => Tx TopTx era -> ImpTestM era TxIn
+makeFixupCollateralInput tx = do
+  pp <- getsPParams id
+  txWithMaxExUnits <- txWithMaxRedeemers tx
+  Coin minFee <- fixupMinFee txWithMaxExUnits
+  let Coin feePerByte = pp ^. ppTxFeePerByteL . coinPerByteL . partialCompactCoinL
+      missingBytes = toInteger (pp ^. ppMaxTxSizeL) - toInteger (txWithMaxExUnits ^. sizeTxF)
+      maxFee = fixupFeeOf tx . Coin $ minFee + max 0 missingBytes * feePerByte
+  makeCollateralInputOf . max defaultCollateral $ requiredCollateral pp maxFee
+
+-- | Collateral that `validateInsufficientCollateral` requires for a transaction
+-- with fee: the least @c@ with @c * 100 >= fee * ppCollateralPercentageL@.
+requiredCollateral :: AlonzoEraPParams era => PParams era -> Coin -> Coin
+requiredCollateral pp (Coin fee) =
+  rationalToCoinViaCeiling $
+    (fromIntegral (pp ^. ppCollateralPercentageL) * fee) %. knownNonZero @100
+
+-- | Add a collateral input to @tx@ when it runs Plutus scripts and has no
+-- collateral inputs yet.
+--
+-- The collateral has to cover the fee, as required by
+-- `validateInsufficientCollateral`, so it cannot be a constant.
+-- `alonzoFixupFees` charges every redeemer `ppMaxTxExUnitsL`, so the fee grows
+-- with the number of redeemers, and also with the reference scripts and the
+-- protocol parameters.
+--
+-- A transaction whose fee outgrows a constant collateral fails with
+-- `InsufficientCollateral` before its scripts run, and a test that generates
+-- the number of redeemers then fails only for some seeds (a.k.a. flaky). So the
+-- collateral input is made by `makeFixupCollateralInput`, which covers the fee
+-- that the fixup sets on @tx@.
+-- See https://github.com/IntersectMBO/cardano-ledger/issues/6313
 addCollateralInput ::
   AlonzoEraImp era =>
   Tx TopTx era ->
@@ -177,17 +254,34 @@ addCollateralInput tx
         then pure tx
         else do
           impAnn "addCollateralInput" $ do
-            collateralInput <- makeCollateralInput
+            collateralInput <- makeFixupCollateralInput tx
             pure $ tx & bodyTxL . collateralInputsTxBodyL <>~ Set.singleton collateralInput
 
 impLookupPlutusScript ::
   forall era.
   AlonzoEraImp era =>
   ScriptHash ->
-  Maybe (PlutusScript era)
+  ImpTestM era (Maybe (PlutusScript era))
 impLookupPlutusScript sh = do
-  ScriptTestContext plutus _ <- impLookupScriptContext @era sh
-  mkPlutusScript plutus
+  mScriptContext <- impLookupScriptContext @era sh
+  pure $ mScriptContext >>= \(ScriptTestContext plutus _) -> mkPlutusScript plutus
+
+impAddPlutusScript ::
+  forall era l.
+  PlutusLanguage l =>
+  Plutus l ->
+  PlutusArgs ->
+  ImpTestM era ScriptHash
+impAddPlutusScript plutusScript plutusArgs = do
+  let scriptHash = hashPlutusScript plutusScript
+  impPlutusScriptsL %= Map.insert scriptHash (ScriptTestContext plutusScript plutusArgs)
+  pure scriptHash
+
+-- | POSIX time in milliseconds of the start of the given slot, as seen by Plutus scripts
+impSlotToPOSIXTime :: SlotNo -> ImpTestM era Integer
+impSlotToPOSIXTime slot = do
+  globals <- use impGlobalsL
+  PV1.getPOSIXTime <$> expectRight (slotToPOSIXTime (epochInfo globals) (systemStart globals) slot)
 
 impGetPlutusContexts ::
   forall era l.
@@ -198,9 +292,9 @@ impGetPlutusContexts tx = do
   let txBody = tx ^. bodyTxL
   utxo <- getsNES utxoL
   let AlonzoScriptsNeeded asn = getScriptsNeeded utxo txBody
-  mbyContexts <- forM asn $ \(prp, sh) -> do
-    pure $ (prp,sh,) <$> impLookupScriptContext @era sh
-  pure $ catMaybes mbyContexts
+  mScriptContext <- forM asn $ \(prp, sh) -> do
+    fmap (prp,sh,) <$> impLookupScriptContext @era sh
+  pure $ catMaybes mScriptContext
 
 fixupRedeemerIndices ::
   forall era l.
@@ -315,14 +409,17 @@ fixupDatums tx = impAnn "fixupDatums" $ do
     getData txOut =
       let sh = txOutScriptHash txOut
        in case txOut ^. datumTxOutF of
-            DatumHash dh -> case Map.lookup sh (scriptTestContexts @era) of
-              Just x | hashData @era (spendDatum x) == dh -> pure . Just $ spendDatum x
-              _ -> do
-                logText $
-                  "Script not found in `scriptTestContexts`:\n"
-                    <> T.pack (show sh)
-                    <> "\n\nThe transaction will likely fail. To fix this, add the script to `scriptTestContexts`."
-                pure Nothing
+            DatumHash dh -> do
+              mScriptContext <- impLookupScriptContext @era sh
+              case mScriptContext of
+                Just x | hashData @era (spendDatum x) == dh -> pure . Just $ spendDatum x
+                _ -> do
+                  logText $
+                    "Script not found in `scriptTestContexts` nor registered with `impAddPlutusScript`:\n"
+                      <> T.pack (show sh)
+                      <> "\n\nThe transaction will likely fail. To fix this, add the script to `scriptTestContexts`"
+                      <> " or register it with `impAddPlutusScript`."
+                  pure Nothing
             _ -> pure Nothing
 
     txOutScriptHash txOut
@@ -353,11 +450,15 @@ fixupOutputDatums tx = impAnn "fixupOutputDatums" $ do
     addDatum txOut =
       case txOut ^. addrTxOutL of
         Addr _ (ScriptHashObj sh) _
-          | Just (ScriptTestContext _ (PlutusArgs _ (Just spendDatum))) <- impLookupScriptContext @era sh
-          , NoDatum <- txOut ^. datumTxOutF ->
-              txOut & dataHashTxOutL .~ SJust (hashData @era $ Data spendDatum)
-        _ -> txOut
-  pure $ tx & bodyTxL . outputsTxBodyL %~ fmap addDatum
+          | NoDatum <- txOut ^. datumTxOutF -> do
+              mScriptContext <- impLookupScriptContext @era sh
+              pure $ case mScriptContext of
+                Just (ScriptTestContext _ (PlutusArgs _ (Just spendDatum))) ->
+                  txOut & dataHashTxOutL .~ SJust (hashData @era $ Data spendDatum)
+                _ -> txOut
+        _ -> pure txOut
+  outputs <- traverse addDatum $ tx ^. bodyTxL . outputsTxBodyL
+  pure $ tx & bodyTxL . outputsTxBodyL .~ outputs
 
 alonzoFixupTx ::
   ( HasCallStack
@@ -427,13 +528,35 @@ plutusTestScripts lang =
     , mkScriptTestEntry (inputsOutputsAreNotEmptyNoDatum lang) $ PlutusArgs (P.I 122) Nothing
     , mkScriptTestEntry (inputsOutputsAreNotEmptyWithDatum lang) $ PlutusArgs (P.I 222) (Just $ P.I 5)
     , mkScriptTestEntry guardrailScript $ PlutusArgs (P.I 0) Nothing
+    , mkScriptTestEntry (nonUnitReturnValueNoDatum lang) $ PlutusArgs (P.I 0) Nothing
     ]
       ++ [ mkScriptTestEntry (inputsOverlapsWithRefInputs lang) $ PlutusArgs (P.I 0) Nothing
          | plutusLanguage lang >= PlutusV2
          ]
+      ++ [ -- As a guard, checks that every input it locks holds a token minted by the
+         -- `alwaysSucceedsNoDatum` policy
+         mkScriptTestEntry (inputSpendingGuard lang) $
+           PlutusArgs (PV1.toData $ transScriptHash $ hashPlutusScript $ alwaysSucceedsNoDatum lang) Nothing
+         | plutusLanguage lang >= PlutusV4
+         ]
 
 malformedPlutus :: Plutus l
-malformedPlutus = Plutus (PlutusBinary "invalid")
+malformedPlutus = Plutus (PlutusBinary (byteArrayFromShortByteString "invalid"))
+
+-- | Minting script that returns an integer instead of `()`. The `()` return
+-- value is the *only* valid result for PlutusV3 onwards.
+nonUnitReturnValueNoDatum :: PlutusLanguage l => SLanguage l -> Plutus l
+nonUnitReturnValueNoDatum lang =
+  -- Minting scripts are applied to 2 arguments (redeemer and context) in
+  -- PlutusV1 and PlutusV2, but only to the context starting with PlutusV3.
+  let arity = if plutusLanguage lang >= PlutusV3 then 1 else 2
+      -- With DeBruijn names, binders are always index 0
+      args = replicate arity (UPLC.UVarDecl () (UPLC.DeBruijn 0))
+      body = PLC.mkConstant () (0 :: Integer)
+   in Plutus $
+        PlutusBinary . byteArrayFromShortByteString $
+          P.serialiseUPLC $
+            UPLC.Program () PLC.plcVersion100 (UPLC.mkIterLamAbs args body)
 
 instance ShelleyEraImp AlonzoEra where
   initGenesis =
@@ -481,18 +604,21 @@ impLookupScriptContext ::
   forall era.
   AlonzoEraImp era =>
   ScriptHash ->
-  Maybe ScriptTestContext
-impLookupScriptContext sh = Map.lookup sh $ scriptTestContexts @era
+  ImpTestM era (Maybe ScriptTestContext)
+impLookupScriptContext sh =
+  case Map.lookup sh (scriptTestContexts @era) of
+    Just sc -> pure $ Just sc
+    Nothing -> Map.lookup sh <$> use impPlutusScriptsL
 
 impGetScriptContext ::
   forall era.
   AlonzoEraImp era =>
   ScriptHash ->
   ImpTestM era ScriptTestContext
-impGetScriptContext sh =
-  impAnn ("Getting script context for " <> show sh)
-    . expectJust
-    $ impLookupScriptContext @era sh
+impGetScriptContext sh = do
+  sc <- impLookupScriptContext @era sh
+  impAnn ("Getting script context for " <> show sh) $
+    expectJust sc
 
 impPlutusWithContexts ::
   (HasCallStack, AlonzoEraImp era) => Tx TopTx era -> ImpTestM era [PlutusWithContext]
@@ -637,10 +763,13 @@ mkTokenMintingTx sh = do
   count <- choose (1, 10)
   let policyId = PolicyID sh
   let ma = multiAssetFromList [(policyId, name, count)]
-  addr <- case impLookupPlutusScript @era sh of
-    Just plutusScript
-      | plutusScriptLanguage plutusScript >= PlutusV4 -> freshKeyAddrNoPtr_
-    _ -> freshKeyAddr_
+  mPlutusScript <- impLookupPlutusScript @era sh
+  addr <-
+    case mPlutusScript of
+      Just plutusScript
+        | plutusScriptLanguage plutusScript >= PlutusV4 ->
+            freshKeyAddrNoPtr_
+      _ -> freshKeyAddr_
   pure $
     AnyLevelTx $
       mkBasicTx mkBasicTxBody

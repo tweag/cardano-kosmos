@@ -2,6 +2,133 @@
 
 <!-- scriv-insert-here -->
 
+<a id='changelog-2.0.0.0'></a>
+## 2.0.0.0 -- 2026-12-11
+
+### Breaking
+
+- Added `NodeToNodeV_17`.  Peras support (the `perasSupport` field of
+  `NodeToNodeVersionData` and the Peras mini-protocols) moved from
+  `NodeToNodeV_16` to the experimental `NodeToNodeV_17`.  `NodeToNodeV_16` is
+  now the version which introduces tx-submission outbound version 2
+  (`TxOutboundV_2`).  Since its version data no longer carries `perasSupport`,
+  `NodeToNodeV_16` is not compatible with `NodeToNodeV_16` of previous
+  releases.
+  - The CDDL specification `node-to-node-version-data-v16.cddl` was renamed to
+    `node-to-node-version-data-v17.cddl`; in `handshake-node-to-node-v14.cddl`
+    versions 14 to 16 use `node-to-node-version-data-v14.cddl`.
+- `MiniProtocolParameters`: the `txDecisionPolicy` field was replaced by
+  `txSubmissionLogicVersion :: TxSubmissionLogicVersion` and
+  `nodeTxSubmissionConfig :: NodeTxSubmissionConfig`, the node's
+  tx-submission settings (e.g. from its configuration).  A connection's
+  `TxSubmissionConfig` is `txSubmissionConfigForVersion` of its negotiated
+  `NodeToNodeVersion`: with `TxSubmissionLogicV1`, or before
+  `NodeToNodeV_16`, it is `defaultTxSubmissionConfigV1` (window
+  `txSubmissionMaxUnacknowledgedTxIdsV1 = 10`); otherwise the node's
+  settings.  The node's `TxDecisionPolicy` is computed and validated with
+  `mkNodeTxDecisionPolicy`.
+- `defaultMiniProtocolParameters` was replaced by
+  `mkDefaultMiniProtocolParameters`, which takes the node's
+  `TxSubmissionLogicVersion` and `NodeTxSubmissionConfig`
+  (e.g. `defaultNodeTxSubmissionConfig`).  The same change applies to
+  the re-export from `Cardano.Network.Diffusion.Configuration`, which also
+  re-exports `NodeTxSubmissionConfig` and exports
+  `defaultNodeTxSubmissionConfig`.
+- `Cardano.Network.Diffusion.Configuration.defaultBlockFetchConfiguration` was
+  renamed to `mkDefaultBlockFetchConfiguration` and takes the
+  `MiniProtocolParameters`: `bfcMaxRequestsInflight` is their
+  `blockFetchPipeliningMax`.
+- `chainSyncProtocolLimits`, `blockFetchProtocolLimits`,
+  `txSubmissionProtocolLimits`, `keepAliveProtocolLimits`,
+  `peerSharingProtocolLimits`, `perasCertDiffusionProtocolLimits` and
+  `perasVoteDiffusionProtocolLimits` take the negotiated `NodeToNodeVersion`.
+  `txSubmissionProtocolLimits` sizes the ingress queue with the window of
+  the connection's `TxSubmissionConfig`.
+- `cardano-diffusion:cardano-diffusion-tests-lib`:
+  - `Test.Cardano.Network.Diffusion.Testnet.Simulation`: `SimArgs` has a new
+    `saTxOutboundVersion` field, `NodeArgs` has a new `naTxSubmissionConfig`
+    field (nodes can use different configurations with `TxOutboundV_2`), and
+    `mainnetSimArgs` takes a `TxOutboundVersion`.
+  - `Test.Cardano.Network.Diffusion.Testnet.MiniProtocols`: `AppArgs` has new
+    `aaTxSubmissionConfig` and `aaTxOutboundVersion` fields.
+
+- `Cardano.Network.NodeToClient.connectToWithMux`'s callback takes the
+  completion actions of the started mini-protocols as a new last argument;
+  see ouroboros-network's `connectToNodeWithMux`.
+
+- Added `NodeToClientV_24` for the `QueryStakePoolState` and `QueryLeiosCommittee` queries.
+
+### Non-Breaking
+
+- Added `minPerasVersion` to `Cardano.Network.NodeToNode.Version`.
+- Added `mkNodeTxDecisionPolicy` to `Cardano.Network.NodeToNode`: it computes
+  the node's `TxDecisionPolicy` from its `MiniProtocolParameters` and checks
+  that it is sane for the `TxSubmissionConfig` of every `NodeToNodeVersion`.
+- `Cardano.Network.NodeToNode` exports `NodeTxSubmissionConfig`,
+  `txSubmissionConfigForVersion` and `txSubmissionMaxUnacknowledgedTxIdsV1`,
+  and re-exports `TxSubmissionConfig`,
+  `TxSubmissionLogicVersion`, `defaultTxSubmissionConfigV1` and
+  `defaultTxSubmissionConfigV2`.
+- `cardano-diffusion:orphan-instances`: the JSON instances of
+  `NodeToNodeVersion` support `NodeToNodeV_17`.
+
+### Patch
+
+- Share Peras object size budgets with consensus. Allow certificates up to 44 kB to accommodate consensus's current 40 kB forging limit with a 10% margin.
+- Update the Object Diffusion CDDL specification and conformance tests for `MsgServerIdle` and `MsgAwaitReply`.
+
+- `cardano-diffusion:cardano-diffusion-tests-lib`: the testnet simulation's
+  tx-submission responder tells the inbound V2 server whether its peer is a
+  local root, read from the node kernel's public peer-selection state as the
+  node does.
+
+<a id='changelog-1.4.1.0'></a>
+## 1.4.1.0 -- 2026-12-01
+
+### Patch
+
+- Include mux SDU headers in node-to-node mini-protocol ingress limits.
+  The default queues still accommodate 800 singleton Block Fetch range
+  requests. The TxSubmission initiator queue covers separately pipelined
+  requests for a window of 1,242 unacknowledged IDs, or of
+  `maxUnacknowledgedTxIds` if that is larger.
+  The default ChainSync responder can queue 7,214 separately framed
+  `MsgRequestNext` messages. Peer Sharing counts mux headers within its
+  existing TCP byte budgets.
+
+<a id='changelog-1.4.0.0'></a>
+## 1.4.0.0 -- 2026-11-24
+
+### Breaking
+
+- `CardanoConfiguration` and `CardanoTracers`, the re-exported `Configuration`
+  and `Tracers` of `Ouroboros.Network.Diffusion`, gain `dcMuxCountersInterval`
+  and `dtMuxCountersTracer`; see ouroboros-network's changelog.
+- `DiffusionTestTrace` gains `DiffusionMuxCountersTrace`, what the testnet
+  simulation's nodes trace of their mux counters every interval
+  `diffusionSimulationWithCounters` gives; the other runners keep no
+  counters. A property checks what diffusion traces of them: a snapshot
+  every interval, a second at least,
+  from the node joining the network, or none at an interval of zero, counts
+  that never go down, no protocol error anywhere, and chain-sync bytes
+  counted as each chain-sync initiator and responder starts.
+- The mini-protocol limits of `Cardano.Network.NodeToNode`
+  (`chainSyncProtocolLimits`, `blockFetchProtocolLimits`,
+  `txSubmissionProtocolLimits`, `keepAliveProtocolLimits`,
+  `peerSharingProtocolLimits`, `perasCertDiffusionProtocolLimits` and
+  `perasVoteDiffusionProtocolLimits`) return `DirectionalLimits`: separate
+  ingress limits for the initiator and the responder side of
+  a mini-protocol.
+
+### Non-Breaking
+
+- The side of a node-to-node mini-protocol which receives only small
+  requests has a much smaller ingress queue: the chain-sync, block-fetch and
+  peer-sharing responders, and the tx-submission initiator (the outbound
+  side).  The other side keeps its previous limit; keep-alive and the Peras
+  certificate and vote diffusion protocols have the same limit in both
+  directions.
+
 <a id='changelog-1.3.0.1'></a>
 ## 1.3.0.1 -- 2026-10-21
 

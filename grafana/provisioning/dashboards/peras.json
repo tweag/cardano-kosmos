@@ -686,7 +686,7 @@
                       "kind": "DataQuery",
                       "spec": {
                         "editorMode": "code",
-                        "expr": "increased(cardano_node_metrics_perasCertAddedToDB_counter)",
+                        "expr": "increase(cardano_node_metrics_perasCertAddedToDB_counter)",
                         "legendFormat": "{{node}}",
                         "range": true
                       },

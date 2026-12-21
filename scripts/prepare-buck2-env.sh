@@ -7,8 +7,8 @@ echo "Preparing buck2 setup"
 # The revision of the haskell-buck2 rules that cabal-buck2 sets up the build
 # with. It must be for the same release of cabal-buck2 as the one in the
 # shell, because the rules refuse files that another release generated.
-HASKELL_BUCK2_REPO=https://github.com/tweag-ev-ak/haskell-buck2.git
-HASKELL_BUCK2_REV=00c94f7441c307a18f466463b6a6096fe7214b81
+HASKELL_BUCK2_REPO=https://github.com/simonmar/haskell-buck2.git
+HASKELL_BUCK2_REV=57ee6ebc412c80671b4944e6b826e55ea9b6c50e
 
 # Put a git checkout of the rules at ./buck2. cabal-buck2 replaces ./buck2
 # with its own copy of the rules only when the directory holds the marker

@@ -9,6 +9,7 @@ module Cardano.Api.Key.Internal.Leios
   )
 where
 
+import Cardano.Crypto.DSIGN.BLS12381 qualified as Crypto
 import Cardano.Crypto.DSIGN.Class qualified as Crypto
 import Cardano.Crypto.Leios qualified as Leios
 import Cardano.Keys.Leios

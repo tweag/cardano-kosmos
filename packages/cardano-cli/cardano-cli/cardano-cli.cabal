@@ -1,6 +1,6 @@
 cabal-version: 3.8
 name: cardano-cli
-version: 11.7.0.0
+version: 11.9.0.0
 synopsis: The Cardano command-line interface
 description: The Cardano command-line interface.
 copyright: 2020-2023 Input Output Global Inc (IOG).
@@ -139,8 +139,10 @@ library
     Cardano.CLI.EraBased.TextView.Option
     Cardano.CLI.EraBased.TextView.Run
     Cardano.CLI.EraBased.Transaction.Command
-    Cardano.CLI.EraBased.Transaction.Internal.Common
+    Cardano.CLI.EraBased.Transaction.Internal.Account
     Cardano.CLI.EraBased.Transaction.Internal.HashCheck
+    Cardano.CLI.EraBased.Transaction.Internal.ReferenceInput
+    Cardano.CLI.EraBased.Transaction.Internal.TxOut
     Cardano.CLI.EraBased.Transaction.Option
     Cardano.CLI.EraBased.Transaction.Run
     Cardano.CLI.EraBased.Transaction.SubTransaction.Command
@@ -255,14 +257,16 @@ library
     binary,
     bytestring,
     canonical-json,
-    cardano-api ^>=11.13,
+    cardano-api ^>=11.14,
+    cardano-base,
     cardano-binary,
-    cardano-config ^>=2.2.2,
+    cardano-config ^>=4.0,
     cardano-crypto,
-    cardano-crypto-class ^>=2.6,
+    cardano-crypto-class ^>=2.7,
+    cardano-crypto-leios,
     cardano-crypto-wrapper ^>=1.8,
     cardano-data >=1.1,
-    cardano-diffusion:ping ^>=1.3,
+    cardano-diffusion:ping ^>=2.0,
     cardano-git-rev ^>=0.2.2,
     cardano-ledger-api,
     cardano-ledger-conway,
@@ -362,6 +366,15 @@ library cardano-cli-test-lib
     wai,
     warp,
 
+executable cardano-cli-test-stdout
+  import: project-config
+  hs-source-dirs: test/cardano-cli-test-stdout
+  main-is: Main.hs
+  scope: private
+  build-depends:
+    bytestring,
+    cardano-cli,
+
 test-suite cardano-cli-test
   import: project-config
   hs-source-dirs: test/cardano-cli-test
@@ -374,6 +387,7 @@ test-suite cardano-cli-test
     bech32 >=1.1.0,
     bytestring,
     cardano-api:{cardano-api, gen},
+    cardano-base,
     cardano-cli,
     cardano-cli:cardano-cli-test-lib,
     cardano-diffusion:ping,
@@ -382,6 +396,7 @@ test-suite cardano-cli-test
     cardano-ledger-dijkstra,
     cardano-slotting,
     containers,
+    data-default,
     directory,
     exceptions,
     filepath,
@@ -392,8 +407,10 @@ test-suite cardano-cli-test
     mmorph,
     monad-control,
     optparse-applicative-fork,
+    process,
     regex-tdfa,
     resourcet,
+    rio,
     tasty,
     tasty-hedgehog,
     text,
@@ -403,7 +420,11 @@ test-suite cardano-cli-test
     unordered-containers,
     yaml,
 
-  build-tool-depends: tasty-discover:tasty-discover
+  build-tool-depends:
+    cardano-cli:cardano-cli,
+    cardano-cli:cardano-cli-test-stdout,
+    tasty-discover:tasty-discover,
+
   other-modules:
     Test.Cli.AddCostModels
     Test.Cli.Certificates.GenesisKeyDelegationCertificate
@@ -417,6 +438,7 @@ test-suite cardano-cli-test
     Test.Cli.CreateCardano
     Test.Cli.CreateTestnetData
     Test.Cli.DRepMetadata
+    Test.Cli.Exception
     Test.Cli.FilePermissions
     Test.Cli.Governance.Committee
     Test.Cli.Governance.DRep
@@ -427,6 +449,7 @@ test-suite cardano-cli-test
     Test.Cli.Json
     Test.Cli.Json.Friendly
     Test.Cli.MonadWarning
+    Test.Cli.Orphan
     Test.Cli.Parser
     Test.Cli.Ping
     Test.Cli.Pioneers.Exercise1
@@ -447,6 +470,7 @@ test-suite cardano-cli-test
     Test.Cli.Transaction.Guard
     Test.Cli.Transaction.SubTransaction
     Test.Cli.VerificationKey
+    Test.Gen.Cardano.CLI.StakePool
 
   ghc-options:
     -threaded

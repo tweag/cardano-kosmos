@@ -34,6 +34,7 @@ module Cardano.CLI.EraBased.Query.Run
   , renderQueryCmdError
   , renderOpCertIntervalInformation
   , percentage
+  , easyRunQuery
   )
 where
 
@@ -119,6 +120,7 @@ runQueryCmds cmd = do
     Cmd.QueryDRepStateCmd args -> runQueryDRepState args
     Cmd.QueryEraHistoryCmd args -> runQueryEraHistoryCmd args
     Cmd.QueryFuturePParamsCmd args -> runQueryFuturePParams args
+    Cmd.QueryLeiosCommitteeCmd args -> runQueryLeiosCommittee args
     Cmd.QueryGovStateCmd args -> runQueryGovState args
     Cmd.QueryKesPeriodInfoCmd args -> runQueryKesPeriodInfoCmd args
     Cmd.QueryLeadershipScheduleCmd args -> runQueryLeadershipScheduleCmd args
@@ -204,11 +206,13 @@ percentage tolerance a b = Text.pack (printf "%.2f" pc)
 -- | Query the chain tip via the chain sync protocol.
 --
 -- This is a fallback query to support older versions of node to client protocol.
-queryChainTipViaChainSync :: MonadIO m => LocalNodeConnectInfo -> m ChainTip
+queryChainTipViaChainSync :: LocalNodeConnectInfo -> CIO e ChainTip
 queryChainTipViaChainSync localNodeConnInfo = do
-  liftIO . T.hPutStrLn IO.stderr $
-    "Warning: Local header state query unavailable. Falling back to chain sync query"
-  liftIO $ getLocalChainTip localNodeConnInfo
+  runIO $
+    T.hPutStrLn
+      IO.stderr
+      "Warning: Local header state query unavailable. Falling back to chain sync query"
+  runIO $ getLocalChainTip localNodeConnInfo
 
 runQueryTipCmd
   :: ()
@@ -244,7 +248,8 @@ runQueryTipCmd
                 }
 
     mLocalState <- hushM (first QueryCmdAcquireFailure eLocalState) $ \e ->
-      liftIO . LT.hPutStrLn IO.stderr
+      runIO
+        $ LT.hPutStrLn IO.stderr
         $ docToLazyText
         $ "Warning: Local state unavailable: " <> renderQueryCmdError e
 
@@ -264,7 +269,8 @@ runQueryTipCmd
     localStateOutput <- forM mLocalState $ \localState -> do
       case slotToEpoch tipSlotNo (O.eraHistory localState) of
         Left e -> do
-          liftIO . LT.hPutStrLn IO.stderr
+          runIO
+            $ LT.hPutStrLn IO.stderr
             $ docToLazyText
             $ "Warning: Epoch unavailable: " <> renderQueryCmdError (QueryCmdPastHorizon e)
           return $
@@ -289,7 +295,8 @@ runQueryTipCmd
             return $ percentage tolerance tipTimeResult nowSeconds
 
           mSyncProgress <- hushM syncProgressResult $ \e -> do
-            liftIO . LT.hPutStrLn IO.stderr
+            runIO
+              $ LT.hPutStrLn IO.stderr
               $ docToLazyText
               $ "Warning: Sync progress unavailable: " <> renderQueryCmdError e
 
@@ -363,9 +370,9 @@ runQueryKesPeriodInfoCmd
     opCert <-
       fromEitherIOCli $ readFileTextEnvelope nodeOpCertFp
 
-    output <-
-      fromEitherIOCli
-        ( executeLocalStateQueryExpr nodeConnInfo target $ runExceptT $ do
+    (intervalInformation, counterInformation, output) <-
+      fromExceptTCli
+        ( ExceptT $ executeLocalStateQueryExpr nodeConnInfo target $ runExceptT $ do
             AnyCardanoEra cEra <- easyRunQueryCurrentEra
 
             era <- supportedEra cEra
@@ -396,30 +403,32 @@ runQueryKesPeriodInfoCmd
 
             let counterInformation = opCertNodeAndOnDiskCounters onDiskC stateC
 
-            -- Always render diagnostic information
-            liftIO . putStrLn
-              $ docToString
-              $ renderOpCertIntervalInformation (unFile nodeOpCertFp) opCertIntervalInformation
-
-            liftIO . putStrLn
-              $ docToString
-              $ renderOpCertNodeAndOnDiskCounterInformation (unFile nodeOpCertFp) counterInformation
-
             let qKesInfoOutput = createQueryKesPeriodInfoOutput opCertIntervalInformation counterInformation eInfo gParams
 
-            return
-              $ outputFormat
-                & ( id
-                      . Vary.on (\FormatJson -> Json.encodeJson)
-                      . Vary.on (\FormatYaml -> Json.encodeYaml)
-                      $ Vary.exhaustiveCase
-                  )
-              $ qKesInfoOutput
+            let output =
+                  outputFormat
+                    & ( id
+                          . Vary.on (\FormatJson -> Json.encodeJson)
+                          . Vary.on (\FormatYaml -> Json.encodeYaml)
+                          $ Vary.exhaustiveCase
+                      )
+                    $ qKesInfoOutput
+            pure (opCertIntervalInformation, counterInformation, output)
         )
         & fromEitherCIOCli
 
-    fromEitherIOCli @(FileError ()) $
-      writeLazyByteStringOutput mOutFile output
+    -- Always render diagnostic information.
+    fromStdoutIOCli
+      $ putStrLn
+      $ docToString
+      $ renderOpCertIntervalInformation (unFile nodeOpCertFp) intervalInformation
+    fromStdoutIOCli
+      $ putStrLn
+      $ docToString
+      $ renderOpCertNodeAndOnDiskCounterInformation (unFile nodeOpCertFp) counterInformation
+    case mOutFile of
+      Just file -> fromEitherIOCli @(FileError ()) $ writeLazyByteStringFile file output
+      Nothing -> fromStdoutIOCli $ LBS.putStr output
    where
     currentKesPeriod :: ChainTip -> GenesisParameters era -> CurrentKesPeriod
     currentKesPeriod ChainTipAtGenesis _ = CurrentKesPeriod 0
@@ -664,15 +673,14 @@ runQueryPoolStateCmd
 
           era <- supportedEra cEra
 
-          let beo = convert era
-              poolFilter = case allOrOnlyPoolIds of
+          let poolFilter = case allOrOnlyPoolIds of
                 All -> Nothing
-                Only poolIds -> Just $ fromList poolIds
+                Only poolIds -> Just . fromList $ map unStakePoolKeyHash poolIds
 
-          currentEpoch <- easyRunQuery (queryEpoch (convert era))
-
-          result <- easyRunQuery (queryPoolState beo poolFilter)
-          hoist liftIO $ writePoolState era currentEpoch outputFormat mOutFile result
+          result <-
+            easyRunQuery $
+              queryStakePoolState (convert era) poolFilter NotIncludeDelegators
+          hoist liftIO $ writePoolState outputFormat mOutFile result
       )
       & fromEitherCIOCli
 
@@ -724,7 +732,9 @@ runQuerySlotNumberCmd
     , Cmd.utcTime
     } = do
     SlotNo slotNo <- fromExceptTCli $ utcTimeToSlotNo nodeConnInfo target utcTime
-    liftIO . putStr $ show slotNo
+    fromStdoutIOCli
+      $ putStr
+      $ show slotNo
 
 runQueryRefScriptSizeCmd
   :: forall e
@@ -1170,22 +1180,15 @@ writeStakeSnapshots era outputFormat mOutFile qState = do
     . newExceptT
     $ writeLazyByteStringOutput mOutFile output
 
--- | This function obtains the pool parameters, equivalent to the following jq query on the output of query ledger-state
---   .nesEs.esLState.lsDPState.dpsPState.psStakePoolParams.<pool_id>
+-- | The state of each stake pool: its current and future parameters, deposit,
+-- voting key and retirement epoch.
 writePoolState
-  :: Exp.Era era
-  -> EpochNo
-  -> Vary [FormatJson, FormatYaml]
+  :: Vary [FormatJson, FormatYaml]
   -> Maybe (File () Out)
-  -> SerialisedPoolState era
+  -> Map (L.KeyHash L.StakePool) (L.QueryResultStakePoolState era)
   -> ExceptT QueryCmdError IO ()
-writePoolState era currentEpoch outputFormat mOutFile serialisedCurrentEpochState = do
-  poolState <-
-    liftEither . first QueryCmdPoolStateDecodeError $
-      decodePoolState (convert era) serialisedCurrentEpochState
-
-  let poolStates = mkPoolStates currentEpoch poolState :: Map (L.KeyHash L.StakePool) PoolParams
-      output =
+writePoolState outputFormat mOutFile poolStates = do
+  let output =
         outputFormat
           & ( id
                 . Vary.on (\FormatJson -> Json.encodeJson)
@@ -1293,24 +1296,24 @@ runQueryStakePoolsCmd
     , Cmd.outputFormat
     , Cmd.mOutFile
     } = do
-    fromEitherIOCli
-      ( executeLocalStateQueryExpr nodeConnInfo target $ runExceptT @QueryCmdError $ do
-          AnyCardanoEra cEra <- easyRunQueryCurrentEra
+    poolIds <-
+      fromExceptTCli
+        ( ExceptT $ executeLocalStateQueryExpr nodeConnInfo target $ runExceptT @QueryCmdError $ do
+            AnyCardanoEra cEra <- easyRunQueryCurrentEra
 
-          era <- supportedEra cEra
-          let sbe = convert era
-          poolIds <- easyRunQuery (queryStakePools sbe)
-
-          fromExceptTCli $ writeStakePools outputFormat mOutFile poolIds
-      )
-      & fromEitherCIOCli
+            era <- supportedEra cEra
+            let sbe = convert era
+            easyRunQuery (queryStakePools sbe)
+        )
+        & fromEitherCIOCli
+    writeStakePools outputFormat mOutFile poolIds
 
 -- TODO: replace with writeFormattedOutput
 writeStakePools
   :: Vary [FormatJson, FormatText, FormatYaml]
   -> Maybe (File () Out)
   -> Set PoolId
-  -> ExceptT QueryCmdError IO ()
+  -> CIO e ()
 writeStakePools format mOutFile stakePools = do
   let output =
         format
@@ -1322,9 +1325,9 @@ writeStakePools format mOutFile stakePools = do
             )
           $ stakePools
 
-  firstExceptT QueryCmdWriteFileError
-    . newExceptT
-    $ writeLazyByteStringOutput mOutFile output
+  case mOutFile of
+    Just file -> fromEitherIOCli $ first QueryCmdWriteFileError <$> writeLazyByteStringFile file output
+    Nothing -> fromStdoutIOCli $ LBS.putStr output
  where
   encodeText =
     LBS.unlines
@@ -1682,8 +1685,8 @@ runQueryFuturePParams
     futurePParams <- fromExceptTCli $ runQuery nodeConnInfo target $ queryFuturePParams eon
 
     when (isNothing futurePParams)
-      $ liftIO . T.hPutStrLn IO.stderr
-      $ "No protocol parameter changes will be enacted at the next epoch boundary."
+      $ runIO
+      $ T.hPutStrLn IO.stderr "No protocol parameter changes will be enacted at the next epoch boundary."
 
     let output =
           outputFormat
@@ -1693,6 +1696,34 @@ runQueryFuturePParams
                   $ Vary.exhaustiveCase
               )
             $ futurePParams
+
+    fromEitherIOCli @(FileError ()) $
+      writeLazyByteStringOutput mOutFile output
+
+runQueryLeiosCommittee
+  :: Cmd.QueryNoArgCmdArgs era
+  -> CIO e ()
+runQueryLeiosCommittee
+  Cmd.QueryNoArgCmdArgs
+    { Cmd.eon
+    , Cmd.commons =
+      Cmd.QueryCommons
+        { Cmd.nodeConnInfo
+        , Cmd.target
+        }
+    , Cmd.outputFormat
+    , Cmd.mOutFile
+    } = conwayEraOnwardsConstraints eon $ do
+    committee <- fromExceptTCli $ runQuery nodeConnInfo target $ queryLeiosCommittee (convert eon)
+
+    let output =
+          outputFormat
+            & ( id
+                  . Vary.on (\FormatJson -> Json.encodeJson)
+                  . Vary.on (\FormatYaml -> Json.encodeYaml)
+                  $ Vary.exhaustiveCase
+              )
+            $ committee
 
     fromEitherIOCli @(FileError ()) $
       writeLazyByteStringOutput mOutFile output
@@ -2102,6 +2133,9 @@ easyRunQuerySystemStart
   :: ExceptT QueryCmdError (LocalStateQueryExpr block point QueryInMode r IO) SystemStart
 easyRunQuerySystemStart = lift querySystemStart & onLeft (left . QueryCmdUnsupportedNtcVersion)
 
+-- | Run a node query and lift its result into 'QueryCmdError'.
+-- An unsupported node-to-client version becomes 'QueryCmdUnsupportedNtcVersion'
+-- and an era mismatch becomes 'QueryCmdEraMismatch'.
 easyRunQuery
   :: ()
   => Monad m

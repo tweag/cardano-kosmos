@@ -25,7 +25,7 @@
     };
 
     CHaP = {
-      url = "github:intersectmbo/cardano-haskell-packages?ref=repo";
+      url = "github:intersectmbo/cardano-haskell-packages?ref=index-only";
       flake = false;
     };
   };
@@ -217,12 +217,16 @@
               ...
             }: let
               cliExe = "${config.hsPkgs.cardano-cli.components.exes.cardano-cli}/bin/cardano-cli${pkgs.stdenv.hostPlatform.extensions.executable}";
+              stdoutTestExe = "${config.hsPkgs.cardano-cli.components.exes.cardano-cli-test-stdout}/bin/cardano-cli-test-stdout${pkgs.stdenv.hostPlatform.extensions.executable}";
               needsQemu =
                 pkgs.stdenv.hostPlatform.isLinux
                 && pkgs.stdenv.hostPlatform != pkgs.stdenv.buildPlatform
                 && pkgs.stdenv.hostPlatform.parsed.cpu.name != pkgs.stdenv.buildPlatform.parsed.cpu.name;
               qemuWrapped = pkgs.buildPackages.writeShellScript "cardano-cli-qemu" ''
                 exec ${pkgs.buildPackages.qemu}/bin/qemu-${pkgs.stdenv.hostPlatform.qemuArch} ${cliExe} "$@"
+              '';
+              stdoutTestQemuWrapped = pkgs.buildPackages.writeShellScript "cardano-cli-test-stdout-qemu" ''
+                exec ${pkgs.buildPackages.qemu}/bin/qemu-${pkgs.stdenv.hostPlatform.qemuArch} ${stdoutTestExe} "$@"
               '';
               exportCliPath =
                 "export CARDANO_CLI=${
@@ -240,6 +244,11 @@
                 "configuration/cardano/mainnet-conway-genesis.json"
               ];
             in {
+              # Cabal puts private executables in libexec; the test runner uses bin.
+              packages.cardano-cli.components.exes.cardano-cli-test-stdout.configureFlags = [
+                "--libexecdir=$out/bin"
+                "--libexecsubdir="
+              ];
               # cardano-cli tests depend on cardano-cli and some config files:
               packages.cardano-cli.components.tests.cardano-cli-golden.preCheck = let
                 # This define files included in the directory that will be passed to `H.getProjectBase` for this test:
@@ -265,6 +274,11 @@
               in
                 ''
                   ${exportCliPath}
+                  export CARDANO_CLI_TEST_STDOUT=${
+                    if needsQemu
+                    then stdoutTestQemuWrapped
+                    else stdoutTestExe
+                  }
                   cp -r ${filteredProjectBase}/* ..
                 ''
                 + (
@@ -276,14 +290,6 @@
                 );
             })
             {
-              # haskell.nix's windows.nix points crypton-x509-system >=1.7 at a
-              # patch path that does not exist (missing ".patch" suffix); the
-              # postPatch below already applies the same Crypt32 -> crypt32
-              # rename, so drop the broken patch list.
-              packages.crypton-x509-system.patches = lib.mkForce [];
-              packages.crypton-x509-system.postPatch = ''
-                substituteInPlace crypton-x509-system.cabal --replace 'Crypt32' 'crypt32'
-              '';
               # hourglass (via dns) and its fork time-hourglass (via crypton)
               # both define the C symbol hourglass_clock_calendar; the GHC RTS
               # linker refuses the duplicate when it loads both for Template
@@ -400,6 +406,8 @@
                 // {
                   # This ensure hydra send a status for the required job (even if no change other than commit hash)
                   revision = nixpkgs.writeText "revision" (inputs.self.rev or "dirty");
+                  # Hydra must build this so release-upload.yml can fetch it with --max-jobs 0.
+                  spdx-json = import ./nix/spdx-json.nix nixpkgs;
                 };
             };
           legacyPackages = rec {
@@ -432,7 +440,7 @@
       "https://cache.zw3rk.com"
     ];
     extra-trusted-public-keys = [
-      "hydra.iohk.io:f/Ea+s+dFdN+3Y/G+FDgSq+a5NEWhJGzdjvKNGv0/EQ="
+      "cache.iog.io:WRJe6Seo/cztEAe2f1vTQw26eX+7A37tnps9jdUsgJA="
       "loony-tools:pr9m4BkM/5/eSTZlkQyRt57Jz7OMBxNSUiMC4FkcNfk="
     ];
     allow-import-from-derivation = true;

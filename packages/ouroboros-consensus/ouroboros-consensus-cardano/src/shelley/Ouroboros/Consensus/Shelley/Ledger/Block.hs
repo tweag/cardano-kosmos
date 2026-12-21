@@ -80,11 +80,9 @@ import Ouroboros.Consensus.Block
 import Ouroboros.Consensus.HardFork.Combinator
   ( HasPartialConsensusConfig
   )
-import Ouroboros.Consensus.HardFork.History (EpochToPerasRoundInfo)
 import Ouroboros.Consensus.HeaderValidation
 import Ouroboros.Consensus.Peras.Context
-  ( MaybeEraIndexedEpochToPerasRoundInfo
-  , StateSupportsPerasEpochContext
+  ( StateSupportsPerasEpochContext
   )
 import Ouroboros.Consensus.Protocol.Abstract
 import Ouroboros.Consensus.Protocol.Praos.Common
@@ -159,7 +157,6 @@ class
     -- Each concrete era's 'ShelleyCompatible' instance discharges it instead.
     EncodeDisk (ShelleyBlock proto era) (PerasCert (ShelleyBlock proto era))
   , DecodeDisk (ShelleyBlock proto era) (PerasCert (ShelleyBlock proto era))
-  , MaybeEraIndexedEpochToPerasRoundInfo (ShelleyBlock proto era) ~ EpochToPerasRoundInfo
   , ShelleyPerasCertCompatibleWithLedger proto era
   ) =>
   ShelleyCompatible proto era

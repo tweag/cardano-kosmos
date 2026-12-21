@@ -56,11 +56,11 @@ import qualified Data.Set as Set
 import GHC.Stack (HasCallStack)
 import NoThunks.Class
 import Ouroboros.Consensus.Block
-import Ouroboros.Consensus.BlockchainTime.API (CurrentSlot (..))
 import Ouroboros.Consensus.Config
 import Ouroboros.Consensus.HeaderValidation (HeaderWithTime (..))
-import Ouroboros.Consensus.Ledger.Extended (tickAndResolveRoundNo)
+import Ouroboros.Consensus.Ledger.Extended (ExtLedgerState (perasState))
 import Ouroboros.Consensus.Ledger.Inspect
+import Ouroboros.Consensus.Ledger.Peras (PerasState (perasEpochContextResolver))
 import Ouroboros.Consensus.Ledger.SupportsProtocol
 import Ouroboros.Consensus.Peras.Context
   ( PerasEpochContextResolverHandle (..)
@@ -240,18 +240,9 @@ openDBInternal args launchBgTasks = runWithTempRegistry $ do
   lift $ do
     traceWith tracer $ TraceOpenEvent OpenedLgrDB
 
-    -- NOTE: once we have epoch context forecasting in place and have moved the
-    -- resolver anchor to the immutable chain tip, this initialization of the
-    -- resolver handle will no longer need to depend 'tickAndResolveRoundNo'
-    -- and could directly call 'unsafeResolveRoundNo' directly instead.
-    -- Consequently, we will be able to remove the chain clock as well.
-    varChainClock <- newTVarIO (ChainClock (pure CurrentSlotUnknown))
     let resolverHandle =
           PerasEpochContextResolverHandle $
-            tickAndResolveRoundNo
-              (Args.cdbsTopLevelConfig cdbSpecificArgs)
-              (LedgerDB.getVolatileTip lgrDB)
-              (readTVar varChainClock >>= \(ChainClock readCurrentSlot) -> readCurrentSlot)
+            (perasEpochContextResolver . perasState) <$> LedgerDB.getImmutableTip lgrDB
     perasCertDB <- PerasCertDB.createDB argsPerasCertDB
     perasVoteDB <- PerasVoteDB.createDB argsPerasVoteDB resolverHandle
 
@@ -342,7 +333,6 @@ openDBInternal args launchBgTasks = runWithTempRegistry $ do
             , cdbLeiosValidClaims = varLeiosValidClaims
             , cdbOnNewLeiosValidClaim = Args.cdbsOnNewLeiosValidClaim cdbSpecificArgs
             , cdbDelaySnapshots = Args.cdbsDelaySnapshots cdbSpecificArgs
-            , cdbGetCurrentSlot = varChainClock
             }
 
     setGetCurrentChainForLedgerDB $ Query.getCurrentChain env
@@ -397,9 +387,6 @@ openDBInternal args launchBgTasks = runWithTempRegistry $ do
             , getTimeResolutionContextHandle =
                 TimeResolutionContextHandle $
                   getEnvSTM h Query.getTimeResolutionContext
-            , setChainClock = \getSlot ->
-                getEnv h $ \e ->
-                  atomically $ writeTVar (cdbGetCurrentSlot e) (ChainClock getSlot)
             , waitForImmutableBlock = getEnv1 h Query.waitForImmutableBlock
             , getLatestPerasCertOnChainRound = getEnvSTM h Query.getLatestPerasCertOnChainRound
             }

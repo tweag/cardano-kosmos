@@ -30,10 +30,6 @@ module Ouroboros.Consensus.Ledger.Extended
   , encodeDiskExtLedgerState
   , encodeExtLedgerState
 
-    -- * Peras epoch context resolver helpers
-  , initPerasEpochContextResolverFromUntickedState
-  , tickAndResolveRoundNo
-
     -- * Type family instances
   , LedgerTables (..)
   , Ticked (..)
@@ -45,7 +41,6 @@ import Codec.CBOR.Encoding (Encoding, encodeListLen)
 import Control.DeepSeq (NFData)
 import Control.Monad.Except
 import Control.Monad.Trans.Except (except)
-import Data.Bifunctor (Bifunctor (..))
 import Data.Functor ((<&>))
 import Data.Maybe.Strict (StrictMaybe (..))
 import Data.Proxy
@@ -60,20 +55,18 @@ import Ouroboros.Consensus.Block.Abstract
   , CodecConfig
   , GetHeader (getHeader)
   , HeaderHash
-  , SlotNo (..)
   , StandardHash
   , StorageConfig
+  , blockSlot
   , castPoint
   )
 import Ouroboros.Consensus.Block.SupportsPeras
   ( BlockSupportsPeras (..)
   , IsPerasCert (..)
-  , PerasEpochContext
   , PerasRoundNo
   , ValidatedPerasCert (..)
   , pattern NoPerasEnabled
   )
-import Ouroboros.Consensus.BlockchainTime.API (CurrentSlot (..))
 import Ouroboros.Consensus.Config
 import Ouroboros.Consensus.HeaderValidation
 import Ouroboros.Consensus.Ledger.Abstract
@@ -82,16 +75,15 @@ import Ouroboros.Consensus.Ledger.SupportsProtocol
 import Ouroboros.Consensus.Ledger.Tables.Utils (forgetLedgerTables)
 import Ouroboros.Consensus.Leios.Cert (LeiosCertRejection)
 import Ouroboros.Consensus.Peras.Context
-  ( PerasEpochContextNotFoundForRound (..)
+  ( PerasEpochContextNotFoundForRound
   , PerasEpochContextResolver (..)
   , StateSupportsPerasEpochContext (..)
-  , initPerasEpochContextResolverFromUntickedState
+  , preparePerasEpochContextForNextEpochIfWithinStabWin
+  , resolveRoundNo
   , tickPerasEpochContextResolver
-  , unsafeResolveRoundNo
   )
 import Ouroboros.Consensus.Protocol.Abstract
 import Ouroboros.Consensus.Storage.Serialisation
-import Ouroboros.Consensus.Util.IOLike (MonadSTM (STM))
 import Ouroboros.Consensus.Util.IndexedMemPack
 
 {-------------------------------------------------------------------------------
@@ -172,55 +164,6 @@ instance
 
 instance IsLedger LedgerState blk => GetTip (ExtLedgerState blk) where
   getTip = castPoint . getTip . ledgerState
-
--- | Read the current ledger state and slot clock, tick the ledger to that slot
--- (or skip ticking when the slot is unknown), and resolve the Peras epoch
--- context for the given round.
-tickAndResolveRoundNo ::
-  ( MonadSTM m
-  , LedgerSupportsProtocol blk
-  , BlockSupportsPeras blk
-  , StateSupportsPerasEpochContext blk
-  ) =>
-  TopLevelConfig blk ->
-  -- | Get the current ledger state (typically the ChainDB's volatile tip).
-  STM m (ExtLedgerState blk EmptyMK) ->
-  -- | The current slot to tick into before resolving, or 'CurrentSlotUnknown'
-  -- to skip ticking and resolve against the current ledger tip (e.g. while the
-  -- node is not caught up, so the current slot is unknown).
-  STM m CurrentSlot ->
-  PerasRoundNo ->
-  STM m (Either PerasEpochContextNotFoundForRound (PerasEpochContext blk))
-tickAndResolveRoundNo cfg getLedgerState getSlot perasRoundNo = do
-  extLedgerState <- getLedgerState
-  currentSlot <- getSlot
-  let (extraInfoMsg, pstate) =
-        case currentSlot of
-          CurrentSlotUnknown ->
-            ( "unticked becase the current slot is unknown"
-            , perasState extLedgerState
-            )
-          CurrentSlot slotNo _onset ->
-            ( "ticked to slot " <> show (unSlotNo slotNo)
-            , tickedPerasState
-                ( applyChainTick
-                    OmitLedgerEvents
-                    (ExtLedgerCfg cfg)
-                    slotNo
-                    extLedgerState
-                )
-            )
-  -- We can call `unsafeResolveRoundNo` here because we have properly ticked the
-  -- ExtLedgerState before accessing the resolver
-  pure
-    $ bimap
-      ( \(PerasEpochContextNotFoundForRound roundNo reason) ->
-          PerasEpochContextNotFoundForRound
-            roundNo
-            (reason <> " (" <> extraInfoMsg <> ")")
-      )
-      id
-    $ unsafeResolveRoundNo (perasEpochContextResolver pstate) perasRoundNo
 
 {-------------------------------------------------------------------------------
   The extended ledger configuration
@@ -313,6 +256,7 @@ applyHelper ::
   ( HasCallStack
   , LedgerSupportsProtocol blk
   , BlockSupportsPeras blk
+  , StateSupportsPerasEpochContext blk
   ) =>
   ( HasCallStack =>
     ComputeLedgerEvents ->
@@ -345,27 +289,34 @@ applyHelper f opts cfg blk TickedExtLedgerState{..} = do
         ledgerView
         (getHeader blk)
         tickedHeaderState
-  perasState <- do
-    -- Only when ticking the 'ExtLedgerState' do we need to update the
-    -- 'PerasEpochContextResolver'. When applying block on top of a 'Ticked
-    -- ExtLedgerState', the 'PerasEpochContextResolver' has already been put to
-    -- the right state by the ticking.
-    let perasResolver = perasEpochContextResolver tickedPerasState
-    -- Update the latest Peras certificate round if the new block contains a
-    -- certificate from a round more recent than the currently cached one.
-    mbPerasCert <- extractAndValidatePerasCertFromBlock perasResolver blk
-    pure $
-      PerasState
-        { perasEpochContextResolver =
-            perasResolver
-        , latestPerasCertOnChainRound =
-            updateLatestPerasCertOnChainRound
-              (getPerasCertRound <$> mbPerasCert)
-              (latestPerasCertOnChainRound tickedPerasState)
-        }
+  -- The 'PerasEpochContextResolver' has already been brought to the epoch of
+  -- the block by the ticking. The only remaining update is the one triggered
+  -- by the stabilisation of the candidate nonce.
+  let perasResolver = perasEpochContextResolver tickedPerasState
+  -- Update the latest Peras certificate round if the new block contains a
+  -- certificate from a round more recent than the currently cached one.
+  mbPerasCert <- extractAndValidatePerasCertFromBlock perasResolver blk
+  -- Apply the updates to the 'PerasState' based on the new ledger state once
+  -- the block has been applied.
+  let perasStateFromLedgerState l =
+        PerasState
+          { perasEpochContextResolver =
+              preparePerasEpochContextForNextEpochIfWithinStabWin
+                (getExtLedgerCfg cfg)
+                l
+                hdr
+                (annTipSlotNo <$> untickedHeaderStateTip tickedHeaderState) -- slotNo of the previously applied block
+                (blockSlot blk)
+                perasResolver
+          , latestPerasCertOnChainRound =
+              updateLatestPerasCertOnChainRound
+                (getPerasCertRound <$> mbPerasCert)
+                (latestPerasCertOnChainRound tickedPerasState)
+          }
 
   pure $
-    (\l -> ExtLedgerState l hdr perasState) <$> castLedgerResult ledgerResult
+    castLedgerResult ledgerResult <&> \l ->
+      ExtLedgerState l hdr (perasStateFromLedgerState l)
 
 -- | Update the round of the latest Peras certificate seen on chain with the
 -- round of the certificate contained in a newly applied block, if any.
@@ -417,19 +368,26 @@ extractAndValidatePerasCertFromBlock perasResolver blk = do
       . except
       . getPerasCertInBlock
 
+  -- Here we are using the resolver of the volatile ExtLedgerState to validate
+  -- the Peras certificate. This means that the prepared next epoch context in
+  -- the resolver (if any) cannot be trusted, because we are not sure if the
+  -- immutable tip is already within the stabilisation window or not.
+  -- Fortunately, it should be impossible for a cert from the future to appear
+  -- in a block.
+  -- Still, as a precaution, we restrict the resolver slightly
   resolveRoundNoOrFail =
     withExcept ExtValidationErrorPerasEpochContextResolver
       . except
-      -- When 'applyHelper' (caller of 'extractAndValidatedPerasCertFromBlock')
-      -- is called; we receive a 'TickedExtLedgerState', guaranteeing that it
-      -- has been ticked to the appropriate slot just before. Hence the
-      -- 'perasEpochContextResolver' contained within has been ticked as well.
-      . unsafeResolveRoundNo perasResolver
+      . resolveRoundNo (forgetPreparedNextEpochContext perasResolver)
 
   verifyPerasCertOrFail context =
     withExcept ExtValidationErrorPerasCertInBlock
       . except
       . verifyPerasCert context
+
+  forgetPreparedNextEpochContext (PerasEpochContextResolver prev curr (SJust _next)) =
+    PerasEpochContextResolver prev curr SNothing
+  forgetPreparedNextEpochContext resolver = resolver
 
 instance
   ( GetBlockKeySets blk
@@ -446,49 +404,56 @@ instance
     applyHelper applyBlockLedgerResult
 
   reapplyBlockLedgerResult evs cfg blk TickedExtLedgerState{..} =
-    (\l -> ExtLedgerState l hdr perasState) <$> castLedgerResult ledgerResult
-   where
-    ledgerResult =
-      reapplyBlockLedgerResult
-        evs
-        (configLedger $ getExtLedgerCfg cfg)
-        blk
-        tickedLedgerState
-    hdr =
-      revalidateHeader
-        (getExtLedgerCfg cfg)
-        ledgerView
-        (getHeader blk)
-        tickedHeaderState
-    -- Only when ticking the 'ExtLedgerState' do we need to update the
-    -- 'PerasEpochContextResolver'. When applying block on top of a 'Ticked
-    -- ExtLedgerState', the 'PerasEpochContextResolver' has already been put to
-    -- the right state by the ticking.
-    --
-    -- However, we still need to update the latest Peras certificate round in
-    -- the same way as 'applyHelper' does, so that applying and reapplying the
-    -- same block result in the same 'PerasState'.
-    perasState =
-      tickedPerasState
-        { latestPerasCertOnChainRound =
-            updateLatestPerasCertOnChainRound
-              (getPerasCertRound <$> perasCertInBlock)
-              (latestPerasCertOnChainRound tickedPerasState)
-        }
-    -- The precondition of 'reapplyBlockLedgerResult' is that the same block has
-    -- already been succesfully applied through 'applyBlockLedgerResult' /
-    -- 'applyHelper' before. These functions do extract and validate the
-    -- Peras certificate in the block if there is one. So here we know that the
-    -- cert extraction cannot fail, and that the certificate is valid.
-    perasCertInBlock =
-      case getPerasCertInBlock blk of
-        Left err ->
-          error $
-            "reapplyBlockLedgerResult: failed to extract the Peras certificate "
-              <> "of a previously validated block: "
-              <> show err
-        Right mbPerasCert ->
-          mbPerasCert
+    let ledgerResult =
+          reapplyBlockLedgerResult
+            evs
+            (configLedger $ getExtLedgerCfg cfg)
+            blk
+            tickedLedgerState
+        hdr =
+          revalidateHeader
+            (getExtLedgerCfg cfg)
+            ledgerView
+            (getHeader blk)
+            tickedHeaderState
+
+        -- The 'PerasEpochContextResolver' has already been brought to the epoch of
+        -- the block by the ticking. The only remaining update is the one triggered
+        -- by the stabilisation of the candidate nonce.
+        perasResolver = perasEpochContextResolver tickedPerasState
+        -- The precondition of 'reapplyBlockLedgerResult' is that the same block has
+        -- already been succesfully applied through 'applyBlockLedgerResult' /
+        -- 'applyHelper' before. These functions do extract and validate the
+        -- Peras certificate in the block if there is one. So here we know that the
+        -- cert extraction cannot fail, and that the certificate is valid.
+        mbPerasCert =
+          case getPerasCertInBlock blk of
+            Left err ->
+              error $
+                "reapplyBlockLedgerResult: failed to extract the Peras certificate "
+                  <> "of a previously validated block: "
+                  <> show err
+            Right mbPerasCert' ->
+              mbPerasCert'
+        -- Apply the updates to the 'PerasState' based on the new ledger state once
+        -- the block has been applied.
+        perasStateFromLedgerState l =
+          PerasState
+            { perasEpochContextResolver =
+                preparePerasEpochContextForNextEpochIfWithinStabWin
+                  (getExtLedgerCfg cfg)
+                  l
+                  hdr
+                  (annTipSlotNo <$> untickedHeaderStateTip tickedHeaderState) -- slotNo of the previously applied block
+                  (blockSlot blk)
+                  perasResolver
+            , latestPerasCertOnChainRound =
+                updateLatestPerasCertOnChainRound
+                  (getPerasCertRound <$> mbPerasCert)
+                  (latestPerasCertOnChainRound tickedPerasState)
+            }
+     in castLedgerResult ledgerResult <&> \l ->
+          ExtLedgerState l hdr (perasStateFromLedgerState l)
 
 {-------------------------------------------------------------------------------
   Serialisation
@@ -586,7 +551,8 @@ decodeExtLedgerState
 
     defaultPerasState =
       PerasState
-        { perasEpochContextResolver = PerasEpochContextResolver NoPerasEnabled NoPerasEnabled
+        { perasEpochContextResolver =
+            PerasEpochContextResolver NoPerasEnabled NoPerasEnabled SNothing
         , latestPerasCertOnChainRound = SNothing
         }
 

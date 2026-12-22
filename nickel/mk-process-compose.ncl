@@ -28,7 +28,7 @@ let
       let
         node_env = [
           "NODE_ID=node%{1 + n.idx}",
-          "PERAS_PRIVATE_KEYS_FILE=%{pool_map_path}"
+          "PERAS_PUBLIC_KEYS_FILE=%{pool_map_path}"
         ] @ (if n.node.role == "spo" then
           let pool = std.array.at n.idx pools in
           [ "PERAS_POOL_ID=%{pool.id}"

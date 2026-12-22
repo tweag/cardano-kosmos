@@ -40,7 +40,10 @@ in {
   },
   genesis = {
     max_lovelace_supply = 100000020000000,
-    num_dreps = count_dreps topology.nodes
+    num_dreps = count_dreps topology.nodes,
+    peras_params = {
+      target_committee_size = 4,
+      bootstrap_round = 3
+    },
   },
 } | Scenario
-

@@ -953,6 +953,9 @@ preparePerasEpochContextForNextEpoch
 -- epoch to fall within the 'stabilisationWindow', i.e. the first block after
 -- which the candidate nonce for the next epoch is stabilised.
 --
+-- If the time of the next epoch cannot be resolved because it is past the
+-- horizon, the resolver is returned unchanged (see the comment in the body).
+--
 -- NOTE: this must be used both when applying and reapplying blocks, so that
 -- both result in the same 'PerasState'.
 preparePerasEpochContextForNextEpochIfWithinStabWin ::
@@ -984,9 +987,17 @@ preparePerasEpochContextForNextEpochIfWithinStabWin
     | window == 0 = resolver
     | otherwise =
         case getQryData of
-          Left err ->
-            -- This shouldn't happen under normal circumstances
-            PerasEpochContextResolverError (show err)
+          Left _pastHorizon ->
+            -- The time queries needed to describe the next epoch can go past
+            -- the horizon of the summary, since it only reaches
+            -- @3k/f@ slots after the tip, while the next epoch's round range
+            -- needs the start of the epoch after it. This is not an error:
+            -- leave the resolver untouched, so that the next epoch context
+            -- gets built when ticking into that epoch instead (see
+            -- 'tickPerasEpochContextResolver'). Turning it into a
+            -- 'PerasEpochContextResolverError' would make the resolver
+            -- unusable for the rest of the epoch.
+            resolver
           Right (currentEpochNo, woPrevBlockSlotAndEpochNo, firstSlotNextEpoch, nextEpochToPerasRoundInfo) ->
             if shouldPrepare currentEpochNo woPrevBlockSlotAndEpochNo firstSlotNextEpoch
               then

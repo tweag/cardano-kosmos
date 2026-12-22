@@ -22,13 +22,13 @@ let
 in
 let mk_node_name = fun n => "node%{n.idx}-%{n.node.role}-%{n.node.name}" in
 let
-  mk_cardano_nodes = fun input topology env pools pool_map_path =>
+  mk_cardano_nodes = fun input topology env pools public_keys_path =>
     topology
-      |> map (fun n => 
+      |> map (fun n =>
       let
         node_env = [
           "NODE_ID=node%{1 + n.idx}",
-          "PERAS_PRIVATE_KEYS_FILE=%{pool_map_path}"
+          "PERAS_PUBLIC_KEYS_FILE=%{public_keys_path}"
         ] @ (if n.node.role == "spo" then
           let pool = std.array.at n.idx pools in
           [ "PERAS_POOL_ID=%{pool.id}"
@@ -40,7 +40,7 @@ let
         value = mk_cardano_node input (n.idx + 1) n.port n.node.role (env @ node_env)
       })
       |> std.record.from_array,
-in fun old_input cardano_bins scenario topology pools_map pools_map_path =>
+in fun old_input cardano_bins scenario topology pools_map public_keys_path =>
 let input = old_input & { cardano_binaries = cardano_bins } in
 let first_node = std.array.at 0 topology in
 let depends_on_first_node = { depends_on = { "%{mk_node_name first_node}" = { condition = 'process_healthy } } } in
@@ -68,5 +68,5 @@ in
     testing-sidecar = mk_testing_sidecar input & depends_on_first_node,
   } else {})
   & ( mk_proxy input depends_on_first_node )
-  & mk_cardano_nodes input topology scenario.env pools pools_map_path,
+  & mk_cardano_nodes input topology scenario.env pools public_keys_path,
 } | Project

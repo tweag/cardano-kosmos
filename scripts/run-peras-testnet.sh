@@ -89,7 +89,8 @@ runTestnet() {
     pathOutput="$DEVENV_PATH/process-compose.yaml"
 
     poolsMapPath="$DEVENV_PATH/pools-map.json"
-    output=$(echo '(import "nickel/mk-process-compose.ncl") ((import "nickel/testnet.ncl") '"$testing"') (import "'"$DEVENV_PATH/cardano_binaries.json"'") (import "'"$scenarioFile"'") (import "'"$DEVENV_PATH/topologies.json"'") (import "'"$poolsMapPath"'") "'"$poolsMapPath"'"' | nickel export --format yaml)
+    publicKeysPath="$DEVENV_PATH/peras-public-keys.json"
+    output=$(echo '(import "nickel/mk-process-compose.ncl") ((import "nickel/testnet.ncl") '"$testing"') (import "'"$DEVENV_PATH/cardano_binaries.json"'") (import "'"$scenarioFile"'") (import "'"$DEVENV_PATH/topologies.json"'") (import "'"$poolsMapPath"'") "'"$publicKeysPath"'"' | nickel export --format yaml)
     echo "$output" > "$DEVENV_PATH/process-compose.yaml"
 
     if [ -z "$testing" ] || [ "$PC_DISABLE_TUI" != true ]; then

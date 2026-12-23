@@ -244,7 +244,6 @@ openDBInternal args launchBgTasks = runWithTempRegistry $ do
 
     let resolverAtRound roundNo = do
           immutableTip <- LedgerDB.getImmutableTip lgrDB
-          let tipPoint = ledgerTipPoint (ledgerState immutableTip)
           let resolver =
                 perasEpochContextResolverAtRound
                   (Args.cdbsTopLevelConfig cdbSpecificArgs)

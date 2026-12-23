@@ -12,11 +12,12 @@ let { Script, .. } = import "../schemas/script.ncl" in
   scenario = "leader",
   steps = [
     { echo = "Waiting for Peras to make certificates" },
-    { expect = { checks_pass = { ignore = ["non-persistent voters change"] }, within = 300 } },
+    { expect = { checks_pass = { ignore = ["non-persistent voters change"] }, within = 420 } },
     # Voting only starts some rounds in (VR-2B), and the first certificate is
     # itself included on chain. Wait for a few rounds with certificates, so
-    # that the cooldown below is the one caused by stopping pool1.
-    { expect = { on = 'all, within = 120,
+    # that the cooldown below is the one caused by stopping pool1. If Peras
+    # falls into a cooldown on its own, the run proves nothing: inconclusive.
+    { assume = { on = 'all, within = 120,
                  count = { event = { ns = "ChainDB.PerasCertDbEvent.AddCert" }, min = 3 } } },
 
     { stop = "pool1", mark = "stopped" },
@@ -41,8 +42,11 @@ let { Script, .. } = import "../schemas/script.ncl" in
     # With the kill switch, the node never evaluates the inclusion rules.
     { expect = { on = "pool1", since = "restart", absent = { ns = "Peras.Cert.Inclusion.RulesDecision" } } },
     { expect = {
-        on = 'all, within = 30,
-        present = { ns = "ChainDB.AddBlockEvent.AddedToCurrentChain", where = { "data.newtip" = "^${block}@" } },
+        # Every node makes the block immutable. (The chain selection traces
+        # only name the new tip, not every block a fork switch brings in.)
+        on = 'all, within = 90,
+        present = { ns = "ChainDB.CopyToImmutableDBEvent.CopiedBlockToImmutableDB",
+                    where = { "data.slot.headerHash" = "^${block}$" } },
     } },
     # The nodes with Peras enabled still evaluate the inclusion rules. Whether
     # one of them includes the certificate depends on timing: the 5% pools

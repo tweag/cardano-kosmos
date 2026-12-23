@@ -1,0 +1,247 @@
+# End-to-end scenarios: the testing-sidecar scripts of nickel/scripts/, each on
+# a fresh testnet. They take a few minutes each, so they only run on demand.
+#
+# On a pull request, comment (needs write access to the repository; pull
+# requests from forks are not supported):
+#
+#   /e2e                               all scripts
+#   /e2e killswitch cert-inclusion     only these
+#
+# The run sets an "E2E scenarios" status on the pull request's head commit and
+# replies with the results.
+#
+# On a branch:
+#
+#   gh workflow run e2e.yml --ref <branch> [-f scripts="killswitch cert-inclusion"]
+#
+# or from the Actions tab: "E2E scenarios" > "Run workflow".
+#
+# GitHub only picks up the version of this file on the default branch for both
+# triggers. The scripts themselves come from the tested commit.
+name: E2E scenarios
+
+on:
+  workflow_dispatch:
+    inputs:
+      scripts:
+        description: "Scripts of nickel/scripts/ to run, separated by spaces, or 'all'"
+        type: string
+        default: all
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: read
+
+jobs:
+  # Decides what to test: the commit and the scripts, and for a comment,
+  # whether its author may start a run.
+  prepare:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.issue.pull_request && startsWith(github.event.comment.body, '/e2e'))
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+      pull-requests: write # react to the comment
+      issues: write
+      statuses: write
+    outputs:
+      sha: ${{ steps.target.outputs.sha }}
+      scripts: ${{ steps.target.outputs.scripts }}
+      pr: ${{ steps.target.outputs.pr }}
+    steps:
+      - name: Find the commit and the scripts
+        id: target
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          INPUT_SCRIPTS: ${{ inputs.scripts }}
+          # Through the environment, never interpolated into the script.
+          COMMENT: ${{ github.event.comment.body }}
+          COMMENT_ID: ${{ github.event.comment.id }}
+          AUTHOR: ${{ github.event.comment.user.login }}
+          PR: ${{ github.event.issue.number }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = workflow_dispatch ]; then
+            scripts="$INPUT_SCRIPTS"
+            echo "sha=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+          else
+            # Only `/e2e` followed by nothing or by script names.
+            first_line=$(printf '%s\n' "$COMMENT" | head -1 | tr -d '\r')
+            if ! [[ "$first_line" =~ ^/e2e([[:space:]]+[a-z0-9-]+)*[[:space:]]*$ ]]; then
+              echo "Not an /e2e command: $first_line"
+              exit 1
+            fi
+            permission=$(gh api "repos/$REPO/collaborators/$AUTHOR/permission" --jq .permission)
+            if [ "$permission" != admin ] && [ "$permission" != write ]; then
+              echo "::error::$AUTHOR has $permission access; /e2e needs write access."
+              exit 1
+            fi
+            pr_json=$(gh api "repos/$REPO/pulls/$PR")
+            if [ "$(jq -r .head.repo.full_name <<<"$pr_json")" != "$REPO" ]; then
+              gh api "repos/$REPO/issues/$PR/comments" -f body="/e2e only runs on branches of $REPO, not on forks." >/dev/null
+              echo "::error::Pull request from a fork."
+              exit 1
+            fi
+            sha=$(jq -r .head.sha <<<"$pr_json")
+            scripts=$(sed -E 's|^/e2e[[:space:]]*||' <<<"$first_line")
+            for s in $scripts; do
+              if ! gh api "repos/$REPO/contents/nickel/scripts/$s.ncl?ref=$sha" --silent 2>/dev/null; then
+                available=$(gh api "repos/$REPO/contents/nickel/scripts?ref=$sha" \
+                  --jq '[.[].name | select(endswith(".ncl")) | rtrimstr(".ncl")] | join(", ")')
+                gh api "repos/$REPO/issues/$PR/comments" \
+                  -f body="/e2e: no script \`$s\` in nickel/scripts/ at ${sha:0:10}. Available: $available." >/dev/null
+                echo "::error::Unknown script $s"
+                exit 1
+              fi
+            done
+            echo "sha=$sha" >> "$GITHUB_OUTPUT"
+            echo "pr=$PR" >> "$GITHUB_OUTPUT"
+            gh api "repos/$REPO/issues/comments/$COMMENT_ID/reactions" -f content=eyes >/dev/null
+            gh api "repos/$REPO/statuses/$sha" -f state=pending -f context="E2E scenarios" \
+              -f description="Running: ${scripts:-all}" -f target_url="$RUN_URL" >/dev/null
+          fi
+          echo "scripts=${scripts:-all}" >> "$GITHUB_OUTPUT"
+
+  scenarios:
+    needs: prepare
+    runs-on: ubuntu-26.04
+    timeout-minutes: 150
+    # Per pull request (or branch): a new /e2e replaces a running one. Set
+    # here, not on the workflow, since every comment starts a (skipped) run.
+    concurrency:
+      group: e2e-${{ needs.prepare.outputs.pr || github.ref }}
+      cancel-in-progress: true
+    outputs:
+      results: ${{ steps.run.outputs.results }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+      - uses: nixbuild/nix-quick-install-action@v35
+        with:
+          nix_conf: |
+            substituters = https://cache.nixos.org/ https://cache.iog.io
+            trusted-public-keys = cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY= hydra.iohk.io:f/Ea+s+dFdN+3Y/G+FDgSq+a5NEWhJGzdjvKNGv0/EQ=
+            keep-env-derivations = true
+            keep-outputs = true
+            accept-flake-config = true
+
+      - name: Restore and save Nix store
+        uses: nix-community/cache-nix-action@v7
+        with:
+          primary-key: nix-${{ runner.os }}-${{ hashFiles('**/*.nix', '**/flake.lock', '**/*.cabal', '**/cabal.project') }}
+          restore-prefixes-first-match: nix-${{ runner.os }}-
+          purge: true
+          purge-prefixes: nix-${{ runner.os }}-
+          purge-created: 0
+          purge-last-accessed: P1DT12H
+          purge-primary-key: never
+
+      - name: Cache Cabal artifacts
+        uses: actions/cache@v6.1.0
+        with:
+          path: |
+            ~/.config/cabal
+            ~/.cache/cabal
+            ~/.local/state/cabal
+            ~/.cabal/packages
+            ~/.cabal/store
+            dist-newstyle
+          key: ${{ runner.os }}-cabal-${{ hashFiles('**/*.cabal', '**/cabal.project', '**/cabal.project.freeze') }}
+          restore-keys: |
+            ${{ runner.os }}-cabal-
+
+      - name: Load CI dev shell
+        run: nix print-dev-env .#ci > "$RUNNER_TEMP/ci-env.sh"
+
+      # Builds the binaries once; each script then reuses them.
+      - name: Build
+        env:
+          BUILDBUDDY_API_KEY: ${{ secrets.BUILDBUDDY_API_KEY }}
+          UPLOAD_CACHE: false
+        shell: bash -e {0}
+        run: |
+          source "$RUNNER_TEMP/ci-env.sh"
+          ./scripts/setup-testnet-env.sh devnet-env
+
+      - name: Run the scripts
+        id: run
+        env:
+          PC_LOG_LEVEL: info
+          SCRIPTS: ${{ needs.prepare.outputs.scripts }}
+        shell: bash {0}
+        run: |
+          source "$RUNNER_TEMP/ci-env.sh"
+          if [ "$SCRIPTS" = all ]; then
+            SCRIPTS=$(for f in nickel/scripts/*.ncl; do basename "$f" .ncl; done)
+          fi
+          failed=()
+          table="| Script | Outcome |"$'\n'"|---|---|"
+          for s in $SCRIPTS; do
+            echo "::group::$s"
+            timeout 25m ./scripts/ci-run-script.sh "$s" || failed+=("$s")
+            echo "::endgroup::"
+            outcome=$(jq -r .outcome "ci-results/$s/script-report.json" 2>/dev/null || echo ERROR)
+            table+=$'\n'"| \`$s\` | $outcome |"
+          done
+          {
+            echo "results<<EOF_RESULTS"
+            echo "$table"
+            echo "EOF_RESULTS"
+          } >> "$GITHUB_OUTPUT"
+          if [ "${#failed[@]}" -gt 0 ]; then
+            echo "Failed: ${failed[*]}"
+            exit 1
+          fi
+
+      - name: Upload the logs
+        if: ${{ !cancelled() && hashFiles('ci-results/**') != '' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: e2e-results
+          path: ci-results/
+          retention-days: 14
+
+  # For a comment: the commit status and a reply with the results.
+  report:
+    needs: [prepare, scenarios]
+    if: ${{ always() && github.event_name == 'issue_comment' && needs.prepare.result == 'success' }}
+    runs-on: ubuntu-26.04
+    permissions:
+      pull-requests: write
+      issues: write
+      statuses: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ needs.prepare.outputs.pr }}
+          SHA: ${{ needs.prepare.outputs.sha }}
+          SCRIPTS: ${{ needs.prepare.outputs.scripts }}
+          RESULT: ${{ needs.scenarios.result }}
+          RESULTS: ${{ needs.scenarios.outputs.results }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$RESULT" in
+            success) state=success; headline="passed" ;;
+            cancelled) state=""; headline="was cancelled" ;;
+            *) state=failure; headline="failed" ;;
+          esac
+          # A run cancelled by a newer /e2e leaves the status to that one.
+          if [ -n "$state" ]; then
+            gh api "repos/$REPO/statuses/$SHA" -f state="$state" -f context="E2E scenarios" \
+              -f description="$SCRIPTS: $headline" -f target_url="$RUN_URL" >/dev/null
+          fi
+          body="E2E scenarios ($SCRIPTS) on ${SHA:0:10} $headline: [run]($RUN_URL)"
+          if [ -n "$RESULTS" ]; then
+            body+=$'\n\n'"$RESULTS"$'\n\n'"INCONCLUSIVE: a precondition that is likely but random (e.g. a leader election) did not hold."
+          fi
+          gh api "repos/$REPO/issues/$PR/comments" -f body="$body" >/dev/null

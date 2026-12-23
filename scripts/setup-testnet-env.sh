@@ -140,11 +140,15 @@ fi
 
 dijkstraGenesisHash=$($CARDANO_CLI hash genesis-file --genesis "$DEVENV_PATH/dijkstra-genesis.json")
 shelleyGenesisHash=$($CARDANO_CLI hash genesis-file --genesis "$DEVENV_PATH/shelley-genesis.json")
+# The Byron genesis changed too (protocolConsts.k), and its hash is the one of
+# its canonical JSON.
+byronGenesisHash=$($CARDANO_CLI byron genesis print-genesis-hash --genesis-json "$byronGenesisFile")
 
 jq --argjson trace_options "$trace_options" \
   '.Configuration.HermodTracing.TraceOptions = $trace_options |
   .Configuration.Testing.DijkstraGenesisHash = "'$dijkstraGenesisHash'" |
   .Configuration.Protocol.ShelleyGenesisHash = "'$shelleyGenesisHash'" |
+  .Configuration.Protocol.ByronGenesisHash = "'$byronGenesisHash'" |
   .Configuration.Peras.PerasEnabled = true |
   .Configuration.HermodTracing.TraceOptionForwarder = { queueSize: 512 }' $configurationFile | sponge $configurationFile
 

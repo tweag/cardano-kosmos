@@ -33,6 +33,12 @@ in {
   genesis = {
     max_lovelace_supply = 100000020000000,
     num_dreps = count_dreps topology.nodes,
+    # VR-3 votes for a block between L (min_candidate_block_age_slots) and
+    # M = k/f slots old. With k = 5, M - L is 70 slots, which has no block in
+    # ~3% of rounds, enough to put Peras in a cooldown on its own. k = 10
+    # makes M - L 170 slots. The epoch must stay longer than 3k/f = 600.
+    security_param_k = 10,
+    epoch_length_slots = 720,
     peras_params = {
       target_committee_size = 4,
     },

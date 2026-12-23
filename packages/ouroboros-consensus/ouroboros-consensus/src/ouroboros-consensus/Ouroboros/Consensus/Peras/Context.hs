@@ -31,6 +31,7 @@ module Ouroboros.Consensus.Peras.Context
   , perasEpochContextResolverBounds
   , PerasEpochContextResolverHandle (..)
   , mockPerasEpochContextResolverHandle
+  , perasEpochContextResolverAtRound
   , resolveRoundNoWithHandle
   , verifyPerasVoteWithHandle
   , verifyPerasCertWithHandle
@@ -67,6 +68,7 @@ import Cardano.Binary
 import Cardano.Ledger.Slot (Duration (Duration), (+*))
 import Cardano.Prelude (maybeToEither)
 import Control.Exception (Exception)
+import Control.Monad (guard)
 import Control.Monad.Class.MonadSTM (STM)
 import Data.Bifunctor (Bifunctor (..))
 import qualified Data.ByteString.Char8 as ByteString
@@ -106,6 +108,7 @@ import Ouroboros.Consensus.HardFork.History.Qry
   , Qry
   , epochToPerasRoundInfo
   , epochToSlot'
+  , perasRoundNoToSlot
   , runQuery
   , runQueryEraIndexed
   , slotToEpoch'
@@ -442,9 +445,16 @@ perasEpochContextResolverBounds = \case
 
 -- | A handle to a 'PerasEpochContextResolver' that can be used in 'STM' to
 -- resolve round numbers into their corresponding 'PerasEpochContext's.
-newtype PerasEpochContextResolverHandle m blk
+data PerasEpochContextResolverHandle m blk
   = PerasEpochContextResolverHandle
-  { getPerasEpochContextResolver :: STM m (PerasEpochContextResolver blk)
+  { getPerasEpochContextResolver :: !(STM m (PerasEpochContextResolver blk))
+  -- ^ The resolver of the state this handle is based on (in the node, the
+  -- one of the immutable tip).
+  , getPerasEpochContextResolverAtRound ::
+      !(PerasRoundNo ->
+      STM m (Maybe (PerasEpochContextResolver blk)))
+  -- ^ The same resolver, ticked to the start of the given round, if that is
+  -- needed to resolve it and possible. See 'perasEpochContextResolverAtRound'.
   }
   deriving
     NoThunks
@@ -462,12 +472,21 @@ mockPerasEpochContextResolverHandle context = do
           NoPerasEnabled
           (PerasEnabled (BoundedPerasEpochContext minBound maxBound context))
           SNothing
-   in PerasEpochContextResolverHandle (pure resolver)
+   in PerasEpochContextResolverHandle
+        { getPerasEpochContextResolver = pure resolver
+        , getPerasEpochContextResolverAtRound = \_ -> pure Nothing
+        }
 
 -- | Resolve the epoch context for a given round number using a
 -- 'PerasEpochContextResolverHandle'. Returns either an error indicating that
 -- the context could not be found for the round, or the resolved
 -- 'PerasEpochContext'.
+--
+-- If the resolver itself does not cover the round, it is ticked to the start
+-- of the round (see 'getPerasEpochContextResolverAtRound').
+--
+-- If both the resolver itself and the ticked resolver do not cover the round,
+-- the original error is reported.
 resolveRoundNoWithHandle ::
   MonadSTM m =>
   PerasEpochContextResolverHandle m blk ->
@@ -475,7 +494,18 @@ resolveRoundNoWithHandle ::
   STM m (Either PerasEpochContextNotFoundForRound (PerasEpochContext blk))
 resolveRoundNoWithHandle handle roundNo = do
   resolver <- getPerasEpochContextResolver handle
-  pure $ resolveRoundNo resolver roundNo
+  case resolveRoundNo resolver roundNo of
+    Right context -> pure (Right context)
+    Left err -> do
+      -- The resolver does not cover this round: maybe it is just lagging
+      -- behind, so try again on the resolver ticked to the round.
+      mbTickedResolver <- getPerasEpochContextResolverAtRound handle roundNo
+      pure $! case mbTickedResolver of
+        Nothing -> Left err
+        Just tickedResolver ->
+          -- Report the original error: it is the one about the resolver of
+          -- the state the handle is based on.
+          first (const err) (resolveRoundNo tickedResolver roundNo)
 
 -- | Like 'verifyPerasVote', but using a 'PerasEpochContextResolverHandle' to
 -- resolve the epoch context for the round number of the given vote.
@@ -1073,6 +1103,78 @@ preparePerasEpochContextForNextEpochIfWithinStabWin
                   -- one after stabilisation iff the candidate nonce is no
                   -- longer evolving at its slot.
                   not (stillEvolvingAt slot)
+
+-- | Tick a 'PerasEpochContextResolver' to the first slot of a 'PerasRoundNo',
+-- using the (unticked) ledger and header states the resolver comes from.
+--
+-- This is meant for resolvers of states lagging behind the present, such as the
+-- one of the immutable tip: it lets them resolve the rounds of an epoch that
+-- started after the state, without waiting for the state to catch up with it.
+-- The result only depends on the given states, so it is as stable as they are.
+--
+-- Returns 'Nothing' if the resolver cannot be ticked to the round safely, i.e.
+-- if
+--
+-- * the state is at the origin, or not older than the start of the round;
+--
+-- * the start of the round cannot be resolved, or is too far ahead of the
+--   state: the horizon has to include the first slot of the epoch following
+--   the round's one. 
+--
+-- * ticking the resolver leaves it in an error state.
+perasEpochContextResolverAtRound ::
+  forall blk mk.
+  ( LedgerSupportsProtocol blk
+  , StateSupportsPerasEpochContext blk
+  ) =>
+  TopLevelConfig blk ->
+  LedgerState blk mk ->
+  HeaderState blk ->
+  PerasEpochContextResolver blk ->
+  PerasRoundNo ->
+  Maybe (PerasEpochContextResolver blk)
+perasEpochContextResolverAtRound cfg ledgerState headerState resolver roundNo = do
+  tipSlot <- case headerStateTip headerState of
+    Origin -> Nothing
+    NotOrigin tip -> Just (annTipSlotNo tip)
+  roundStartSlot <-
+    rightToMaybe (runQueryWithContext timeResolutionContext (perasRoundNoToSlot roundNo))
+      >>= fmap fst . perasEnabledToMaybe
+  guard (tipSlot < roundStartSlot)
+  -- Ticking the ledger needs the first slot of the epoch following the one of
+  -- the target slot (see @getTheSlotOfNoReturn@).
+  _ <-
+    rightToMaybe . runQueryWithContext timeResolutionContext $ do
+      (EpochNo rawEpochNo, _) <- slotToEpoch' roundStartSlot
+      epochToSlot' (EpochNo (rawEpochNo + 1))
+  case tickResolverTo roundStartSlot of
+    PerasEpochContextResolverError{} -> Nothing
+    tickedResolver -> Just tickedResolver
+ where
+  timeResolutionContext = TimeResolutionContext (configLedger cfg) ledgerState
+
+  rightToMaybe = either (const Nothing) Just
+
+  tickResolverTo targetSlot =
+    let tickedLedger :: Ticked LedgerState blk DiffMK
+        tickedLedger =
+          applyChainTick
+            OmitLedgerEvents
+            (configLedger cfg)
+            targetSlot
+            (forgetLedgerTables ledgerState)
+
+        tickedHeader :: Ticked (HeaderState blk)
+        tickedHeader =
+          tickHeaderState
+            (configConsensus cfg)
+            (protocolLedgerView (configLedger cfg) tickedLedger)
+            targetSlot
+            headerState
+     in tickPerasEpochContextResolver
+          (configLedger cfg)
+          (resolver, forgetLedgerTables ledgerState, headerState)
+          (targetSlot, forgetLedgerTables tickedLedger, tickedHeader)
 
 -- * Time resolution
 

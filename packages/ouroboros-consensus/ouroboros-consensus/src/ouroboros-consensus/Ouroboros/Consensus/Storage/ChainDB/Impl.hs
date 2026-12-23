@@ -58,13 +58,15 @@ import NoThunks.Class
 import Ouroboros.Consensus.Block
 import Ouroboros.Consensus.Config
 import Ouroboros.Consensus.HeaderValidation (HeaderWithTime (..))
-import Ouroboros.Consensus.Ledger.Extended (ExtLedgerState (perasState))
+import Ouroboros.Consensus.Ledger.Abstract (ledgerTipPoint)
+import Ouroboros.Consensus.Ledger.Extended (ExtLedgerState (headerState, ledgerState, perasState))
 import Ouroboros.Consensus.Ledger.Inspect
 import Ouroboros.Consensus.Ledger.Peras (PerasState (perasEpochContextResolver))
 import Ouroboros.Consensus.Ledger.SupportsProtocol
 import Ouroboros.Consensus.Peras.Context
   ( PerasEpochContextResolverHandle (..)
   , StateSupportsPerasEpochContext
+  , perasEpochContextResolverAtRound
   , TimeResolutionContextHandle (..)
   )
 import Ouroboros.Consensus.Storage.ChainDB.API
@@ -240,9 +242,23 @@ openDBInternal args launchBgTasks = runWithTempRegistry $ do
   lift $ do
     traceWith tracer $ TraceOpenEvent OpenedLgrDB
 
-    let resolverHandle =
-          PerasEpochContextResolverHandle $
-            (perasEpochContextResolver . perasState) <$> LedgerDB.getImmutableTip lgrDB
+    let resolverAtRound roundNo = do
+          immutableTip <- LedgerDB.getImmutableTip lgrDB
+          let tipPoint = ledgerTipPoint (ledgerState immutableTip)
+          let resolver =
+                perasEpochContextResolverAtRound
+                  (Args.cdbsTopLevelConfig cdbSpecificArgs)
+                  (ledgerState immutableTip)
+                  (headerState immutableTip)
+                  (perasEpochContextResolver (perasState immutableTip))
+                  roundNo
+          pure resolver
+        resolverHandle =
+          PerasEpochContextResolverHandle
+            { getPerasEpochContextResolver =
+                (perasEpochContextResolver . perasState) <$> LedgerDB.getImmutableTip lgrDB
+            , getPerasEpochContextResolverAtRound = resolverAtRound
+            }
     perasCertDB <- PerasCertDB.createDB argsPerasCertDB
     perasVoteDB <- PerasVoteDB.createDB argsPerasVoteDB resolverHandle
 

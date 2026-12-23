@@ -109,7 +109,7 @@ import Ouroboros.Consensus.BlockchainTime (WithArrivalTime)
 import Ouroboros.Consensus.Peras.Context
   ( PerasEpochContextNotFoundForRound
   , PerasEpochContextResolverHandle (..)
-  , resolveRoundNo
+  , resolveRoundNoWithHandle
   )
 
 {-------------------------------------------------------------------------------
@@ -248,11 +248,9 @@ freshRoundVoteState ::
   PerasRoundNo ->
   PerasEpochContextResolverHandle m blk ->
   STM m (Either (UpdateRoundVoteStateError blk) (PerasRoundVoteState blk))
-freshRoundVoteState roundNo resolverHandle = do
-  resolver <- getPerasEpochContextResolver resolverHandle
-  pure $
-    bimap RoundVoteStateEpochContextNotFound mkFreshRoundVoteState $
-      resolveRoundNo resolver roundNo
+freshRoundVoteState roundNo resolverHandle =
+  bimap RoundVoteStateEpochContextNotFound mkFreshRoundVoteState
+    <$> resolveRoundNoWithHandle resolverHandle roundNo
  where
   mkFreshRoundVoteState context =
     PerasRoundVoteState

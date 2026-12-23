@@ -1115,6 +1115,14 @@ lockstep model@Model{..} cmd (At resp) =
 atOrigin :: HasHeader blk => DBModel blk -> Bool
 atOrigin dbModel = Model.tipPoint dbModel == GenesisPoint
 
+-- | Whether the immutable chain of the model is still empty. The SUT's Peras
+-- epoch context resolver reads the ledger state at the immutable tip, and
+-- 'perasEpochContextResolverAtRound' can only tick it forward from a non-origin
+-- tip. While the immutable chain is empty, the SUT cannot resolve any round.
+immutableAtOrigin :: TestConstraints blk => SecurityParam -> DBModel blk -> Bool
+immutableAtOrigin secParam dbModel =
+  Chain.null (Model.immutableChain secParam dbModel)
+
 -- | Generate a 'Cmd'
 --
 -- NOTE: the frequencies for generating blocks and Peras certificates are
@@ -1160,7 +1168,7 @@ generator loe genBlock genPerasBlock m@Model{..} =
                 -- resolve a valid Peras context, so the SUT would reject Peras
                 -- actions. Only generate them once the header state has
                 -- advanced past Origin.
-                if atOrigin dbModel then 0 else 500
+                if immutableAtOrigin (configSecurityParam (unOpaque modelConfig)) dbModel then 0 else 500
               -- The LoE does not yet support Peras.
               LoEEnabled () -> 0
          in (freq, genAddPerasVote)
@@ -1563,8 +1571,11 @@ precondition Model{..} (At cmd) =
       -- In addition, we also make sure that the Peras round number is within
       -- the supported bounds of the current context resolver because forging
       -- a cert from validated votes requires access to a Peras epoch context.
+      --
+      -- The SUT resolves rounds from the immutable tip (ticked forward to the
+      -- round start if needed), so the immutable chain must be non-empty too.
       AddPerasVote watValVote _ ->
-        (Not (Boolean (atOrigin dbModel)))
+        (Not (Boolean (immutableAtOrigin secParam dbModel)))
           :&& (Boolean (withinContextBounds (getPerasVoteRound watValVote)))
       GetBlockComponent pt -> Not $ garbageCollectable pt
       GetGCedBlockComponent pt -> garbageCollectable pt

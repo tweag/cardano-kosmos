@@ -957,7 +957,7 @@ preparePerasEpochContextForNextEpoch
           (forgetLedgerTables tickedLedger) -- TODO: are we allowed to forget the ledger tables here?
           tickedHeader
           nextEpochToPerasRoundInfo of
-          Left err -> PerasEpochContextResolverError err
+          Left _ -> resolver
           Right nextPEBoundedContext -> PerasEpochContextResolver prevEpochContext currEpochContext (SJust nextPEBoundedContext)
    where
     -- Tick the ledger and header states to the first slot of the next epoch,

@@ -40,7 +40,11 @@ in {
   },
   genesis = {
     max_lovelace_supply = 100000020000000,
-    num_dreps = count_dreps topology.nodes
+    num_dreps = count_dreps topology.nodes,
+    # See nickel/scenarios/leader.ncl: with k = 5, Peras falls into a
+    # cooldown on its own in ~3% of rounds.
+    security_param_k = 10,
+    epoch_length_slots = 720,
   },
 } | Scenario
 

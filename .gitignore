@@ -43,3 +43,4 @@ third-party
 
 # python
 __pycache__
+ci-results/

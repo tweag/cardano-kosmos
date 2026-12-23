@@ -34,6 +34,12 @@ in
       severity = 'Info,
       backends = [ 'EKGBackend, 'Forwarder ],
     },
+    # Leadership and forged blocks: read by scripts/sidecar.sh (AdoptedBlock)
+    # and by the testing-sidecar scripts.
+    "Forge.Loop" = {
+      severity = 'Info,
+      backends = [ 'EKGBackend, 'Forwarder ],
+    },
     "ChainDB.PerasCertDbEvent" = {
       severity = 'Debug,
       backends = [ 'EKGBackend, 'Forwarder ],

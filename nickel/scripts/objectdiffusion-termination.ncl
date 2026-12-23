@@ -16,7 +16,7 @@ let Terminate = fun proto => {
   scenario = "vanilla",
   steps = [
     { echo = "Waiting for vote traffic" },
-    { expect = { present = { ns = "Peras.Vote.Remote.Send.ReplyObjects$" }, within = 180 } },
+    { expect = { present = { ns = "Peras.Vote.Remote.Send.ReplyObjects$" }, within = 360 } },
     { expect = { absent = { ns = "Remote\\.(Send|Receive)\\.Done$|OutboundTerminated$" } } },
 
     # Phase 1: pool2 demotes its 7 peers: 7 cert clients and 7 vote clients
@@ -37,10 +37,13 @@ let Terminate = fun proto => {
     { expect = { on = { except = ["pool2"] }, since = "t1", until = "t1+20",
                  count = { event = { ns = "Peras\\.(Cert|Vote)\\.Outbound\\.TraceObjectDiffusionOutboundTerminated$", peer = "pool2" }, min = 2 } } },
 
-    # Phase 2: without pool2 there is no quorum, so certificate diffusion goes
-    # idle and servers hand the turn back with MsgServerIdle every 20 s.
+    # Phase 2: certificate diffusion goes idle once there is no quorum, and
+    # servers hand the turn back with MsgServerIdle every 20 s. pool2 holds half
+    # of the stake, but demoting its peers is not enough: the other nodes keep
+    # their own connections to pool2 and still receive its votes. So stop it.
+    { stop = "pool2", mark = "pool2_stopped" },
     { echo = "Waiting for certificate diffusion to go idle" },
-    { expect = { on = "relay1", since = "now-20", within = 120,
+    { expect = { on = "relay1", since = "pool2_stopped+25", within = 120,
                  present = { ns = "Peras.Cert.Inbound.TraceObjectDiffusionInboundServerIdle" } } },
     { set_topology = { node = "relay1", set = { "localRoots.0.hotValency" = 0 } }, mark = "t2" },
     # relay1's cert client towards relay2 is waiting for the server

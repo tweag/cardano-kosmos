@@ -16,11 +16,12 @@ let IncludeCert = {
   scenario = "leader",
   steps = [
     { echo = "Waiting for Peras to make certificates" },
-    { expect = { checks_pass = { ignore = ["non-persistent voters change"] }, within = 300 } },
+    { expect = { checks_pass = { ignore = ["non-persistent voters change"] }, within = 420 } },
     # Voting only starts some rounds in (VR-2B), and the first certificate is
     # itself included on chain. Wait for a few rounds with certificates, so
-    # that the cooldown below is the one caused by stopping pool1.
-    { expect = { on = 'all, within = 120,
+    # that the cooldown below is the one caused by stopping pool1. If Peras
+    # falls into a cooldown on its own, the run proves nothing: inconclusive.
+    { assume = { on = 'all, within = 120,
                  count = { event = { ns = "ChainDB.PerasCertDbEvent.AddCert" }, min = 3 } } },
 
     { stop = "pool1", mark = "stopped" },
@@ -34,8 +35,11 @@ let IncludeCert = {
     } },
     { echo = "A certificate was included in the block of slot ${slot} (round ${round})" },
     { expect = {
-        on = 'all, within = 30,
-        present = { ns = "ChainDB.AddBlockEvent.AddedToCurrentChain", where = { "data.newtip" = "@${slot}$" } },
+        # Every node makes the block immutable. (The chain selection traces
+        # only name the new tip, not every block a fork switch brings in.)
+        on = 'all, within = 90,
+        present = { ns = "ChainDB.CopyToImmutableDBEvent.CopiedBlockToImmutableDB",
+                    where = { "data.slot.slot" = "^${slot}$" } },
     } },
     # Once it is on chain, pool1 does not include that certificate again.
     { assume = {

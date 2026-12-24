@@ -2,7 +2,6 @@
 {-# LANGUAGE FlexibleInstances #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE RecordWildCards #-}
-{-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TypeApplications #-}
 {-# LANGUAGE TypeFamilies #-}
@@ -23,7 +22,6 @@ import Data.Aeson (Object, ToJSON, Value (Object, String), object, toJSON, (.=))
 import qualified Data.ByteString.Base16 as B16
 import Data.Int (Int64)
 import qualified Data.List.NonEmpty as NonEmpty
-import Data.Functor ((<&>))
 import Data.SOP (All, K (..), hcmap, hcollapse)
 import Data.Text (Text)
 import qualified Data.Text as Text
@@ -2065,10 +2063,20 @@ instance MetaTrace (PerasVoteDB.TraceEvent blk) where
   documentFor (Namespace _ ["AddVote"]) = Just "AddVote"
   documentFor (Namespace _ ["GarbageCollected"]) = Just "GarbageCollected"
   documentFor _ = Nothing
+
   metricsDocFor (Namespace _ ["AddVote"]) =
-    [ ("perasVoteAlreadyInDB","number of occurences when Peras vote was already in DB")
-    , ("perasVotesAdded", "number of occurences when Peras vote was added")
-    , ("perasCertGenerated", "number of occurences when a new Peras certificate was generated after adding a vote")
+    [
+      ( "perasVoteAlreadyInDB"
+      , "number of occurences when Peras vote was already in DB"
+      )
+    ,
+      ( "perasVotesAdded"
+      , "number of occurences when Peras vote was added"
+      )
+    ,
+      ( "perasCertGenerated"
+      , "number of occurences when a new Peras certificate was generated after adding a vote"
+      )
     ]
   metricsDocFor _ = []
 
@@ -2100,12 +2108,13 @@ instance
       [ "kind" .= String "GarbageCollected"
       , "slot" .= String (Text.pack $ show slotNo)
       ]
+
   asMetrics (PerasVoteDB.AddVote _voteId _vote result) =
     case result of
       PerasVoteDB.PerasVoteAlreadyInDB ->
-        [ CounterM "perasVoteAlreadyInDB" (Just 1)]
+        [CounterM "perasVoteAlreadyInDB" (Just 1)]
       PerasVoteDB.AddedPerasVoteButDidntGenerateNewCert ->
-        [ CounterM "perasVoteAdded" (Just 1)]
+        [CounterM "perasVoteAdded" (Just 1)]
       PerasVoteDB.AddedPerasVoteAndGeneratedNewCert _ ->
         [ CounterM "perasVoteAdded" (Just 1)
         , CounterM "perasCertGenerated" (Just 1)
@@ -2127,9 +2136,16 @@ instance MetaTrace (PerasCertDB.TraceEvent blk) where
   documentFor (Namespace _ ["AddCert"]) = Just "AddCert"
   documentFor (Namespace _ ["GarbageCollected"]) = Just "GarbageCollected"
   documentFor _ = Nothing
+
   metricsDocFor (Namespace _ ["AddCert"]) =
-    [ ("perasCertAdded", "Number of occurences when a Peras certificate was added")
-    , ("perasCertAlreadyInDB", "Number of occurences when the Peras certificate was already in the DB")
+    [
+      ( "perasCertAdded"
+      , "Number of occurences when a Peras certificate was added"
+      )
+    ,
+      ( "perasCertAlreadyInDB"
+      , "Number of occurences when the Peras certificate was already in the DB"
+      )
     ]
   metricsDocFor _ = []
 
@@ -2154,18 +2170,18 @@ instance
       , "cert" .= String (Text.pack $ show cert)
       , "result" .= String (Text.pack $ show result)
       ]
-  forMachine _dtal (PerasCertDB.GarbageCollected (SlotNo slotNo)) =
+  forMachine _dtal (PerasCertDB.GarbageCollected slotNo) =
     mconcat
       [ "kind" .= String "GarbageCollected"
-      , "slot" .= String (Text.pack $ show slotNo)
+      , "slot" .= String (Text.pack $ show $ unSlotNo slotNo)
       ]
 
   asMetrics (PerasCertDB.AddCert _roundNo _cert result) =
     case result of
       PerasCertDB.AddedPerasCertToDB ->
-        [ CounterM "perasCertAddedToDB" (Just 1)]
+        [CounterM "perasCertAddedToDB" (Just 1)]
       PerasCertDB.PerasCertAlreadyInDB ->
-        [ CounterM "perasCertAlreadyInDB" (Just 1)]
+        [CounterM "perasCertAlreadyInDB" (Just 1)]
   asMetrics (PerasCertDB.GarbageCollected _slotNo) = []
 
 -- --------------------------------------------------------------------------------
@@ -3835,14 +3851,14 @@ instance MetaTrace (ChainDB.TraceAddPerasCertEvent blk) where
   namespaceFor (ChainDB.PerasCertBoostsBlockNotYetReceived _ _) = Namespace [] ["PerasCertBoostsBlockNotYetReceived"]
   namespaceFor (ChainDB.ChainSelectionForBoostedBlock _ _) = Namespace [] ["ChainSelectionForBoostedBlock"]
 
-  severityFor _ msg = msg <&> \case
-    ChainDB.AddedPerasCertToQueue{} -> Debug
-    ChainDB.PoppedPerasCertFromQueue{} -> Debug
-    ChainDB.IgnorePerasCertTooOld{} -> Info
-    ChainDB.PerasCertBoostsCurrentChain{} -> Info
-    ChainDB.PerasCertBoostsBlockNotYetReceived{} -> Info
-    ChainDB.ChainSelectionForBoostedBlock{} -> Info
-    ChainDB.PerasCertBoostsGenesis{} -> Info
+  severityFor (Namespace _ ["AddedPerasCertToQueue"]) _ = Just Debug
+  severityFor (Namespace _ ["PoppedPerasCertFromQueue"]) _ = Just Debug
+  severityFor (Namespace _ ["IgnorePerasCertTooOld"]) _ = Just Info
+  severityFor (Namespace _ ["PerasCertBoostsCurrentChain"]) _ = Just Info
+  severityFor (Namespace _ ["PerasCertBoostsGenesis"]) _ = Just Info
+  severityFor (Namespace _ ["PerasCertBoostsBlockNotYetReceived"]) _ = Just Info
+  severityFor (Namespace _ ["ChainSelectionForBoostedBlock"]) _ = Just Info
+  severityFor _ _ = Nothing
 
   privacyFor (Namespace _ ["AddedPerasCertToQueue"]) _ = Just Public
   privacyFor (Namespace _ ["PoppedPerasCertFromQueue"]) _ = Just Public

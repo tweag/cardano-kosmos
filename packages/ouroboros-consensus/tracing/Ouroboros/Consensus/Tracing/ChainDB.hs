@@ -3852,15 +3852,14 @@ instance MetaTrace (ChainDB.TraceAddPerasCertEvent blk) where
   namespaceFor (ChainDB.PerasCertBoostsBlockNotYetReceived _ _) = Namespace [] ["PerasCertBoostsBlockNotYetReceived"]
   namespaceFor (ChainDB.ChainSelectionForBoostedBlock _ _) = Namespace [] ["ChainSelectionForBoostedBlock"]
 
-  severityFor _ = \case
-    Just ChainDB.AddedPerasCertToQueue{} -> Just Debug
-    Just ChainDB.PoppedPerasCertFromQueue{} -> Just Debug
-    Just ChainDB.IgnorePerasCertTooOld{} -> Just Info
-    Just ChainDB.PerasCertBoostsCurrentChain{} -> Just Info
-    Just ChainDB.PerasCertBoostsBlockNotYetReceived{} -> Just Info
-    Just ChainDB.ChainSelectionForBoostedBlock{} -> Just Info
-    Just ChainDB.PerasCertBoostsGenesis{} -> Just Info
-    Nothing -> Nothing
+  severityFor (Namespace _ ["AddedPerasCertToQueue"]) _ = Just Debug
+  severityFor (Namespace _ ["PoppedPerasCertFromQueue"]) _ = Just Debug
+  severityFor (Namespace _ ["IgnorePerasCertTooOld"]) _ = Just Info
+  severityFor (Namespace _ ["PerasCertBoostsCurrentChain"]) _ = Just Info
+  severityFor (Namespace _ ["PerasCertBoostsGenesis"]) _ = Just Info
+  severityFor (Namespace _ ["PerasCertBoostsBlockNotYetReceived"]) _ = Just Info
+  severityFor (Namespace _ ["ChainSelectionForBoostedBlock"]) _ = Just Info
+  severityFor _ _ = Nothing
 
   privacyFor (Namespace _ ["AddedPerasCertToQueue"]) _ = Just Public
   privacyFor (Namespace _ ["PoppedPerasCertFromQueue"]) _ = Just Public

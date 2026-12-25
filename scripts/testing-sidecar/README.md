@@ -92,3 +92,4 @@ captures a field of the first matched event, used later as `"${block}"`.
 | `late-join` | vanilla | A node that joins late catches up with blocks and certificates, then votes |
 | `epoch-boundary` | vanilla | Voting goes on across epoch boundaries, where the committee changes |
 | `expired-cert` | leader | An expired certificate is not included: no node forges an invalid block |
+| `killswitch-off` | leader | Peras comes back after the kill switch is turned off again |

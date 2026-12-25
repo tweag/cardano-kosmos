@@ -83,4 +83,4 @@ jobs:
         shell: bash -e {0}
         run: |
           source "$RUNNER_TEMP/ci-env.sh"
-          ./scripts/wait-until-peras.sh 420 # voting starts after 12 rounds, and non-persistent voter rotation takes some time
+          ./scripts/wait-until-peras.sh 300 # non-persistent voter rotation takes some time

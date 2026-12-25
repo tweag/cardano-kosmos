@@ -86,7 +86,7 @@ let export = {
 
   Genesis = {
     epoch_length_slots | Number | default = 360,
-    slot_length_seconds | Number | default = 0.2,
+    slot_length_seconds | Number | default = 0.1,
     security_param_k | Number | default = 5,
     active_slot_coeff_f | Number | default = 0.05,
     num_dreps | Number,
@@ -100,7 +100,11 @@ let export = {
       min_candidate_block_age_slots | Number | default = 30,
       target_committee_size | Number | default = 5,
       quorum_threshold_safety_margin | Number | default = 0.02,
-      bootstrap_round | Number | default = 0,
+      # The first round to vote in. Round 0 starts too early for there to be a
+      # block of min_candidate_block_age_slots to vote for, and missing
+      # it means waiting for a whole cooldown (12 rounds with k = 10). By
+      # round 2 there almost certainly is one.
+      bootstrap_round | Number | default = 2,
     } | default = {},
   },
 

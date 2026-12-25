@@ -25,12 +25,12 @@ Sources of the properties:
 | A node with the kill switch on makes no votes and includes no certificates | `killswitch`, `killswitch-cert-inclusion` | M1.4 |
 | ObjectDiffusion clients terminate gracefully, also from an idle server | `objectdiffusion-termination` | M1.4 |
 | After a cooldown, all pools resume voting in the same round | `cooldown-recovery` | VR-2A, VR-2B |
+| Voting goes on when less than 23% of the stake is offline | `minority-offline` | quorum of 3/4 + 2% |
 
 ## To do
 
 | # | Property | Script | Source |
 |---|---|---|---|
-| 2 | Voting goes on when less than 23% of the stake is offline | `minority-offline` | quorum of 3/4 + 2% |
 | 3 | A restarted node gets the certificates it missed, follows the same chain and votes again | `node-restart` | cardano-peras#343 |
 | 4 | A node that joins late catches up with blocks and certificates, then votes | `late-join` | cardano-peras#266 |
 | 5 | Voting goes on across epoch boundaries, where the committee changes | `epoch-boundary` | design 2.2.5 |

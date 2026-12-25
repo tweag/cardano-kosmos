@@ -88,3 +88,4 @@ captures a field of the first matched event, used later as `"${block}"`.
 | `killswitch` | vanilla | M1.4 kill switch on every node |
 | `cooldown-recovery` | leader | After a cooldown, all pools resume voting in the same round |
 | `minority-offline` | vanilla | Voting goes on when less than 23% of the stake is offline |
+| `node-restart` | vanilla | A restarted node gets the certificates it missed, follows the same chain and votes again |

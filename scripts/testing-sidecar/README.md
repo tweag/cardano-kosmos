@@ -89,3 +89,4 @@ captures a field of the first matched event, used later as `"${block}"`.
 | `cooldown-recovery` | leader | After a cooldown, all pools resume voting in the same round |
 | `minority-offline` | vanilla | Voting goes on when less than 23% of the stake is offline |
 | `node-restart` | vanilla | A restarted node gets the certificates it missed, follows the same chain and votes again |
+| `late-join` | vanilla | A node that joins late catches up with blocks and certificates, then votes |

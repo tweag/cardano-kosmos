@@ -80,9 +80,10 @@ captures a field of the first matched event, used later as `"${block}"`.
 
 ## Scripts
 
-| Script | Scenario | Reproduces |
+| Script | Scenario | Checks |
 |---|---|---|
 | `killswitch-cert-inclusion` | leader | M1.4 Annex 2, DoNotIncludeCert |
 | `cert-inclusion` | leader | M1.4 Annex 2, IncludeCert |
 | `objectdiffusion-termination` | vanilla | M1.4 Annex 1 |
 | `killswitch` | vanilla | M1.4 kill switch on every node |
+| `cooldown-recovery` | leader | After a cooldown, all pools resume voting in the same round |

@@ -30,12 +30,12 @@ Sources of the properties:
 | A node that joins late catches up with blocks and certificates, then votes | `late-join` | cardano-peras#266 |
 | Voting goes on across epoch boundaries, where the committee changes | `epoch-boundary` | design 2.2.5 |
 | An expired certificate is not included: no node forges an invalid block | `expired-cert` | block creation, rule 2 |
+| Peras comes back after the kill switch is turned off again | `killswitch-off` | cardano-peras#263 |
 
 ## To do
 
 | # | Property | Script | Source |
 |---|---|---|---|
-| 7 | Peras comes back after the kill switch is turned off again | `killswitch-off` | cardano-peras#263 |
 | 8 | After a partition, a boosted chain wins over a longer one | `partition` | design 2.7 |
 | 9 | Voting starts after a hard fork into Dijkstra | `hard-fork` | cardano-peras#92, #270 |
 

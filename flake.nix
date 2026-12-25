@@ -284,15 +284,20 @@
           "ripgrep"
           "envoy-bin"
         ];
+        ci = with-buck2.overrideAttrs (attrs: {
+          nativeBuildInputs =
+            lib.filter (d: !(lib.elem (lib.getName d) devOnlyTools))
+            attrs.nativeBuildInputs;
+        });
       in
         {
           default = extendedShell;
           inherit with-buck2;
-          ci = with-buck2.overrideAttrs (attrs: {
-            nativeBuildInputs =
-              lib.filter (d: !(lib.elem (lib.getName d) devOnlyTools))
-              attrs.nativeBuildInputs;
-          });
+          inherit ci;
+          # For CI jobs that run a testnet with binaries another job built
+          # (CARDANO_BINARIES_DIR): the same tools, so that the Nix store cache
+          # of `ci` has them all, but without preparing a Buck2 build.
+          ci-testnet = ci.overrideAttrs (_: {shellHook = "";});
           profiled = project.profiled.shell;
         };
 

@@ -17,8 +17,8 @@ let nodes = ["pool2", "pool4", "pool8", "pool16", "pool32_1", "pool32_2", "relay
     @ [
       { mark = "disabled" },
       # Long enough for Peras to have voted with Peras enabled: voting starts
-      # after the bootstrap cooldown, 12 rounds (216 s) with k = 10.
-      { wait = 300 },
+      # in round 2 (18 s), and this is 10 rounds.
+      { wait = 90 },
       { expect = { since = "disabled", absent = { ns = "Peras.Vote.Forging.ForgedVote" } } },
       { expect = { since = "disabled", absent = { ns = "ChainDB.PerasCertDbEvent.AddCert" } } },
       # Traced once, when the vote forging starts.

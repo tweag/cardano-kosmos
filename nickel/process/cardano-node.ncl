@@ -14,8 +14,8 @@ let spo_params = if role == "spo" then "--shelley-kes-key %{dir}/pools-keys/pool
     exec = {
       command = "[ -S %{socket_path} ]",
     },
-    initial_delay_seconds = 15,
-    period_seconds = 5,
-    failure_threshold = 5,
+    initial_delay_seconds = 1,
+    period_seconds = 1,
+    failure_threshold = 60,
   },
 }

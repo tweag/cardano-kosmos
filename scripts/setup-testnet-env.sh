@@ -2,9 +2,22 @@
 
 set -e
 
-echo "Building cardano packages..."
-
-if command -v buck2 >/dev/null 2>&1; then
+# CARDANO_BINARIES_DIR: use the binaries in this directory instead of building
+# them.
+if [ -n "${CARDANO_BINARIES_DIR:-}" ]; then
+  echo "Using the cardano binaries in $CARDANO_BINARIES_DIR"
+  CARDANO_CLI="$CARDANO_BINARIES_DIR/cardano-cli"
+  CARDANO_TESTNET="$CARDANO_BINARIES_DIR/cardano-testnet"
+  CARDANO_NODE_CHAIRMAN="$CARDANO_BINARIES_DIR/cardano-node-chairman"
+  CARDANO_NODE="$CARDANO_BINARIES_DIR/cardano-node"
+  CARDANO_TRACER="$CARDANO_BINARIES_DIR/cardano-tracer"
+  for binary in "$CARDANO_CLI" "$CARDANO_TESTNET" "$CARDANO_NODE_CHAIRMAN" "$CARDANO_NODE" "$CARDANO_TRACER"; do
+    if [ ! -x "$binary" ]; then
+      echo "No executable $binary" >&2
+      exit 1
+    fi
+  done
+elif echo "Building cardano packages..." && command -v buck2 >/dev/null 2>&1; then
   CARDANO_CLI=$(buck2 build root//packages/cardano-cli/cardano-cli:cardano-cli-exe -m static --show-full-simple-output)
   CARDANO_TESTNET=$(buck2 build root//packages/cardano-node/cardano-testnet:cardano-testnet-exe -m static --show-full-simple-output)
   CARDANO_NODE_CHAIRMAN=$(buck2 build root//packages/cardano-node/cardano-node-chairman:cardano-node-chairman -m static --show-full-simple-output)

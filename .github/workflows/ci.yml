@@ -22,6 +22,18 @@ jobs:
           fetch-depth: 0
       - run: scripts/dude check --base origin/${{ github.base_ref }}
 
+  nickel:
+    # Scenarios and scripts that no other job runs would otherwise break
+    # unnoticed.
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: nixbuild/nix-quick-install-action@v35
+        with:
+          nix_conf: |
+            accept-flake-config = true
+      - run: nix shell --inputs-from . freshNixpkgs#nickel --command ./scripts/check-nickel.sh
+
   check:
     runs-on: ubuntu-26.04
     steps:
@@ -65,11 +77,14 @@ jobs:
       - name: Load CI dev shell
         run: nix print-dev-env .#ci > "$RUNNER_TEMP/ci-env.sh"
 
+      # Pull requests upload what they build to the Buck2 cache too, so that
+      # their next push only rebuilds what it changes. Not those from forks,
+      # which don't get the key.
       - name: Setup testnet
         env:
           PC_LOG_LEVEL: info 
           BUILDBUDDY_API_KEY: ${{ secrets.BUILDBUDDY_API_KEY }}
-          UPLOAD_CACHE: ${{ github.ref == 'refs/heads/main' }}
+          UPLOAD_CACHE: ${{ github.ref == 'refs/heads/main' || github.event.pull_request.head.repo.full_name == github.repository }}
         shell: bash -e {0}
         run: |
           source "$RUNNER_TEMP/ci-env.sh"
@@ -79,7 +94,7 @@ jobs:
         env:
           PC_LOG_LEVEL: info 
           BUILDBUDDY_API_KEY: ${{ secrets.BUILDBUDDY_API_KEY }}
-          UPLOAD_CACHE: ${{ github.ref == 'refs/heads/main' }}
+          UPLOAD_CACHE: ${{ github.ref == 'refs/heads/main' || github.event.pull_request.head.repo.full_name == github.repository }}
         shell: bash -e {0}
         run: |
           source "$RUNNER_TEMP/ci-env.sh"

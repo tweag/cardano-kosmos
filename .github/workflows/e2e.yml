@@ -1,5 +1,6 @@
 # End-to-end scenarios: the testing-sidecar scripts of nickel/scripts/, each on
-# a fresh testnet. They take a few minutes each, so they only run on demand.
+# a fresh testnet. One job builds the binaries, then each script runs in a job
+# of its own. They take a few minutes each, so they only run on demand.
 #
 # On a pull request, comment (needs write access to the repository; pull
 # requests from forks are not supported):
@@ -16,8 +17,9 @@
 #
 # or from the Actions tab: "E2E scenarios" > "Run workflow".
 #
-# GitHub only picks up the version of this file on the default branch for both
-# triggers. The scripts themselves come from the tested commit.
+# A comment runs the version of this file on the default branch, whatever the
+# pull request changes in it; `--ref` runs the branch's own version. The scripts
+# themselves come from the tested commit.
 name: E2E scenarios
 
 on:
@@ -48,7 +50,10 @@ jobs:
       statuses: write
     outputs:
       sha: ${{ steps.target.outputs.sha }}
+      # What was asked for, to show: 'all' or names.
       scripts: ${{ steps.target.outputs.scripts }}
+      # The names, as a JSON array.
+      matrix: ${{ steps.target.outputs.matrix }}
       pr: ${{ steps.target.outputs.pr }}
     steps:
       - name: Find the commit and the scripts
@@ -69,7 +74,7 @@ jobs:
           set -euo pipefail
           if [ "$EVENT" = workflow_dispatch ]; then
             scripts="$INPUT_SCRIPTS"
-            echo "sha=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+            sha="$GITHUB_SHA"
           else
             # Only `/e2e` followed by nothing or by script names.
             first_line=$(printf '%s\n' "$COMMENT" | head -1 | tr -d '\r')
@@ -90,35 +95,48 @@ jobs:
             fi
             sha=$(jq -r .head.sha <<<"$pr_json")
             scripts=$(sed -E 's|^/e2e[[:space:]]*||' <<<"$first_line")
-            for s in $scripts; do
-              if ! gh api "repos/$REPO/contents/nickel/scripts/$s.ncl?ref=$sha" --silent 2>/dev/null; then
-                available=$(gh api "repos/$REPO/contents/nickel/scripts?ref=$sha" \
-                  --jq '[.[].name | select(endswith(".ncl")) | rtrimstr(".ncl")] | join(", ")')
+          fi
+          scripts="${scripts:-all}"
+
+          available=$(gh api "repos/$REPO/contents/nickel/scripts?ref=$sha" \
+            --jq '[.[].name | select(endswith(".ncl")) | rtrimstr(".ncl")]')
+          if [ "$scripts" = all ]; then
+            matrix="$available"
+          else
+            matrix=$(jq -cn --arg s "$scripts" '[$s | splits("\\s+") | select(. != "")] | unique')
+            unknown=$(jq -rn --argjson m "$matrix" --argjson a "$available" '$m - $a | join(", ")')
+            if [ -n "$unknown" ]; then
+              if [ "$EVENT" = issue_comment ]; then
                 gh api "repos/$REPO/issues/$PR/comments" \
-                  -f body="/e2e: no script \`$s\` in nickel/scripts/ at ${sha:0:10}. Available: $available." >/dev/null
-                echo "::error::Unknown script $s"
-                exit 1
+                  -f body="/e2e: not in nickel/scripts/ at ${sha:0:10}: $unknown. Available: $(jq -r 'join(", ")' <<<"$available")." >/dev/null
               fi
-            done
-            echo "sha=$sha" >> "$GITHUB_OUTPUT"
+              echo "::error::Unknown scripts: $unknown"
+              exit 1
+            fi
+            scripts=$(jq -r 'join(" ")' <<<"$matrix")
+          fi
+
+          {
+            echo "sha=$sha"
+            echo "scripts=$scripts"
+            echo "matrix=$(jq -c . <<<"$matrix")"
+          } >> "$GITHUB_OUTPUT"
+          if [ "$EVENT" = issue_comment ]; then
             echo "pr=$PR" >> "$GITHUB_OUTPUT"
             gh api "repos/$REPO/issues/comments/$COMMENT_ID/reactions" -f content=eyes >/dev/null
             gh api "repos/$REPO/statuses/$sha" -f state=pending -f context="E2E scenarios" \
-              -f description="Running: ${scripts:-all}" -f target_url="$RUN_URL" >/dev/null
+              -f description="Running: $scripts" -f target_url="$RUN_URL" >/dev/null
           fi
-          echo "scripts=${scripts:-all}" >> "$GITHUB_OUTPUT"
 
-  scenarios:
+  build:
     needs: prepare
     runs-on: ubuntu-26.04
-    timeout-minutes: 150
+    timeout-minutes: 90
     # Per pull request (or branch): a new /e2e replaces a running one. Set
     # here, not on the workflow, since every comment starts a (skipped) run.
     concurrency:
-      group: e2e-${{ needs.prepare.outputs.pr || github.ref }}
+      group: e2e-build-${{ needs.prepare.outputs.pr || github.ref }}
       cancel-in-progress: true
-    outputs:
-      results: ${{ steps.run.outputs.results }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -160,7 +178,7 @@ jobs:
       - name: Load CI dev shell
         run: nix print-dev-env .#ci > "$RUNNER_TEMP/ci-env.sh"
 
-      # Builds the binaries once; each script then reuses them.
+      # Sets up a testnet too, but only the binaries are used.
       - name: Build
         env:
           BUILDBUDDY_API_KEY: ${{ secrets.BUILDBUDDY_API_KEY }}
@@ -170,48 +188,87 @@ jobs:
           source "$RUNNER_TEMP/ci-env.sh"
           ./scripts/setup-testnet-env.sh devnet-env
 
-      - name: Run the scripts
-        id: run
+      # In a tarball, since artifacts lose the executable bit. The Nickel files
+      # import plan.json.
+      - name: Pack the binaries
+        shell: bash
+        run: |
+          mkdir binaries
+          jq -r '.[]' devnet-env/cardano_binaries.json | xargs -d '\n' cp -L -t binaries/
+          tar -c --zstd -f binaries.tar.zst binaries dist-newstyle/cache/plan.json
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: e2e-binaries
+          path: binaries.tar.zst
+          compression-level: 0
+          retention-days: 1
+
+  scenario:
+    name: ${{ matrix.script }}
+    needs: [prepare, build]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        script: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    concurrency:
+      group: e2e-${{ matrix.script }}-${{ needs.prepare.outputs.pr || github.ref }}
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+      - uses: nixbuild/nix-quick-install-action@v35
+        with:
+          nix_conf: |
+            substituters = https://cache.nixos.org/ https://cache.iog.io
+            trusted-public-keys = cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY= hydra.iohk.io:f/Ea+s+dFdN+3Y/G+FDgSq+a5NEWhJGzdjvKNGv0/EQ=
+            keep-env-derivations = true
+            keep-outputs = true
+            accept-flake-config = true
+
+      # The build job saves it. The binaries need its libraries.
+      - name: Restore Nix store
+        uses: nix-community/cache-nix-action@v7
+        with:
+          primary-key: nix-${{ runner.os }}-${{ hashFiles('**/*.nix', '**/flake.lock', '**/*.cabal', '**/cabal.project') }}
+          restore-prefixes-first-match: nix-${{ runner.os }}-
+          save: false
+
+      - name: Load CI dev shell
+        run: nix print-dev-env .#ci-testnet > "$RUNNER_TEMP/ci-env.sh"
+
+      - uses: actions/download-artifact@v7
+        with:
+          name: e2e-binaries
+
+      - name: Unpack the binaries
+        run: tar -x --zstd -f binaries.tar.zst
+
+      - name: Run the script
         env:
           PC_LOG_LEVEL: info
-          SCRIPTS: ${{ needs.prepare.outputs.scripts }}
+          SCRIPT: ${{ matrix.script }}
         shell: bash {0}
         run: |
           source "$RUNNER_TEMP/ci-env.sh"
-          if [ "$SCRIPTS" = all ]; then
-            SCRIPTS=$(for f in nickel/scripts/*.ncl; do basename "$f" .ncl; done)
-          fi
-          failed=()
-          table="| Script | Outcome |"$'\n'"|---|---|"
-          for s in $SCRIPTS; do
-            echo "::group::$s"
-            timeout 25m ./scripts/ci-run-script.sh "$s" || failed+=("$s")
-            echo "::endgroup::"
-            outcome=$(jq -r .outcome "ci-results/$s/script-report.json" 2>/dev/null || echo ERROR)
-            table+=$'\n'"| \`$s\` | $outcome |"
-          done
-          {
-            echo "results<<EOF_RESULTS"
-            echo "$table"
-            echo "EOF_RESULTS"
-          } >> "$GITHUB_OUTPUT"
-          if [ "${#failed[@]}" -gt 0 ]; then
-            echo "Failed: ${failed[*]}"
-            exit 1
-          fi
+          export CARDANO_BINARIES_DIR="$PWD/binaries"
+          timeout 25m ./scripts/ci-run-script.sh "$SCRIPT"
 
       - name: Upload the logs
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7
         with:
-          name: e2e-results
+          name: e2e-results-${{ matrix.script }}
           path: ci-results/
           if-no-files-found: ignore
           retention-days: 14
 
   # For a comment: the commit status and a reply with the results.
   report:
-    needs: [prepare, scenarios]
+    needs: [prepare, build, scenario]
     if: ${{ always() && github.event_name == 'issue_comment' && needs.prepare.result == 'success' }}
     runs-on: ubuntu-26.04
     permissions:
@@ -219,30 +276,46 @@ jobs:
       issues: write
       statuses: write
     steps:
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: e2e-results-*
+          path: ci-results
+          merge-multiple: true
+
       - env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           PR: ${{ needs.prepare.outputs.pr }}
           SHA: ${{ needs.prepare.outputs.sha }}
           SCRIPTS: ${{ needs.prepare.outputs.scripts }}
-          RESULT: ${{ needs.scenarios.result }}
-          RESULTS: ${{ needs.scenarios.outputs.results }}
+          MATRIX: ${{ needs.prepare.outputs.matrix }}
+          BUILD: ${{ needs.build.result }}
+          RESULT: ${{ needs.scenario.result }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         shell: bash
         run: |
           set -euo pipefail
+          # Without a build, the scenarios are skipped.
+          if [ "$BUILD" != success ]; then RESULT="$BUILD"; fi
           case "$RESULT" in
             success) state=success; headline="passed" ;;
             cancelled) state=""; headline="was cancelled" ;;
             *) state=failure; headline="failed" ;;
           esac
+          results="| Script | Outcome |"$'\n'"|---|---|"
+          for s in $(jq -r '.[]' <<<"$MATRIX"); do
+            outcome=$(jq -r .outcome "ci-results/$s/script-report.json" 2>/dev/null || echo ERROR)
+            results+=$'\n'"| \`$s\` | $outcome |"
+          done
           # A run cancelled by a newer /e2e leaves the status to that one.
           if [ -n "$state" ]; then
             gh api "repos/$REPO/statuses/$SHA" -f state="$state" -f context="E2E scenarios" \
               -f description="$SCRIPTS: $headline" -f target_url="$RUN_URL" >/dev/null
           fi
           body="E2E scenarios ($SCRIPTS) on ${SHA:0:10} $headline: [run]($RUN_URL)"
-          if [ -n "$RESULTS" ]; then
-            body+=$'\n\n'"$RESULTS"$'\n\n'"INCONCLUSIVE: a precondition that is likely but random (e.g. a leader election) did not hold."
+          if [ "$BUILD" != success ]; then
+            body+=$'\n\n'"The build did not finish, so no script ran."
+          elif [ -n "$state" ]; then
+            body+=$'\n\n'"$results"$'\n\n'"INCONCLUSIVE: a precondition that is likely but random (e.g. a leader election) did not hold."
           fi
           gh api "repos/$REPO/issues/$PR/comments" -f body="$body" >/dev/null

@@ -151,7 +151,11 @@ if [ "$start_directly_in_dijkstra" = true ]; then
       .Configuration.Testing.ExperimentalHardForksEnabled = true" $configurationFile | sponge $configurationFile
 else
   # cardano-testnet writes TestDijkstraHardForkAtEpoch = 0 on its own.
-  jq "del(.Configuration.Testing.TestDijkstraHardForkAtEpoch)" $configurationFile | sponge $configurationFile
+  dijkstra_epoch=$(echo $testnet_config | jq '.genesis.dijkstra_hard_fork_epoch')
+  jq --argjson epoch "$dijkstra_epoch" \
+    'if $epoch == null then del(.Configuration.Testing.TestDijkstraHardForkAtEpoch)
+     else .Configuration.Testing.TestDijkstraHardForkAtEpoch = $epoch end' \
+    $configurationFile | sponge $configurationFile
 fi
 
 dijkstraGenesisHash=$($CARDANO_CLI hash genesis-file --genesis "$DEVENV_PATH/dijkstra-genesis.json")

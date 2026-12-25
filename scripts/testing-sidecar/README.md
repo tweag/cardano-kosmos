@@ -93,3 +93,4 @@ captures a field of the first matched event, used later as `"${block}"`.
 | `epoch-boundary` | vanilla | Voting goes on across epoch boundaries, where the committee changes |
 | `expired-cert` | leader | An expired certificate is not included: no node forges an invalid block |
 | `killswitch-off` | leader | Peras comes back after the kill switch is turned off again |
+| `hard-fork` | hard-fork | Voting starts after a hard fork into Dijkstra |

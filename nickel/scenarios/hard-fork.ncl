@@ -1,0 +1,52 @@
+let { Scenario, count_dreps, mk_complete_links, .. } = import "../schemas/scenario.ncl"
+in {
+  name = "hard-fork",
+  description = "Like vanilla, but starts in Conway and forks into Dijkstra at epoch 1",
+  topology = {
+    magic = 42,
+    nodes = [
+      { name = "pool2",
+        role = 'spo,
+        stake = 1/2,
+      },
+      { name = "pool4",
+        role = 'spo,
+        stake = 1/4,
+      },
+      { name = "pool8",
+        role = 'spo,
+        stake = 1/8,
+      },
+      { name = "pool16",
+        role = 'spo,
+        stake = 1/16,
+      },
+      { name = "pool32_1",
+        role = 'spo,
+        stake = 1/32,
+      },
+      { name = "pool32_2",
+        role = 'spo,
+        stake = 1/32,
+      },
+      { name = "relay1",
+        role = 'relay,
+      },
+      { name = "relay2",
+        role = 'relay,
+      },
+    ],
+    links = mk_complete_links nodes,
+  },
+  genesis = {
+    max_lovelace_supply = 100000020000000,
+    num_dreps = count_dreps topology.nodes,
+    # See nickel/scenarios/leader.ncl: with k = 5, Peras falls into a
+    # cooldown on its own in ~3% of rounds.
+    security_param_k = 10,
+    epoch_length_slots = 720,
+    start_directly_in_dijkstra = false,
+    dijkstra_hard_fork_epoch = 1,
+  },
+} | Scenario
+

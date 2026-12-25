@@ -151,7 +151,11 @@ if [ "$start_directly_in_dijkstra" = true ]; then
       .Configuration.Testing.ExperimentalHardForksEnabled = true" $configurationFile | sponge $configurationFile
 else
   # cardano-testnet writes TestDijkstraHardForkAtEpoch = 0 on its own.
-  jq "del(.Configuration.Testing.TestDijkstraHardForkAtEpoch)" $configurationFile | sponge $configurationFile
+  dijkstra_epoch=$(echo $testnet_config | jq '.genesis.dijkstra_hard_fork_epoch')
+  jq --argjson epoch "$dijkstra_epoch" \
+    'if $epoch == null then del(.Configuration.Testing.TestDijkstraHardForkAtEpoch)
+     else .Configuration.Testing.TestDijkstraHardForkAtEpoch = $epoch end' \
+    $configurationFile | sponge $configurationFile
 fi
 
 dijkstraGenesisHash=$($CARDANO_CLI hash genesis-file --genesis "$DEVENV_PATH/dijkstra-genesis.json")
@@ -167,6 +171,9 @@ jq --argjson trace_options "$trace_options" \
   .Configuration.Protocol.ByronGenesisHash = "'$byronGenesisHash'" |
   .Configuration.Peras.PerasEnabled = true |
   .Configuration.HermodTracing.TraceOptionForwarder = { queueSize: 512 }' $configurationFile | sponge $configurationFile
+
+echo $testnet_config | jq '{ Configuration: .node_config }' > "$DEVENV_PATH/node-config-overrides.json"
+jq -s '.[0] * .[1]' "$configurationFile" "$DEVENV_PATH/node-config-overrides.json" | sponge "$configurationFile"
 
 num_of_nodes=$(find "$DEVENV_PATH/node-data/" -mindepth 1 -type d | wc -l)
 

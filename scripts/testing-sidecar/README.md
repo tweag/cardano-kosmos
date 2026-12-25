@@ -59,6 +59,7 @@ documents every field. A script is a list of steps. Each step has one action:
 | `signal` | `HUP` (re-read topology), `STOP`/`CONT` (freeze/thaw), `TERM`, `KILL` |
 | `set_config` | change the node's own `node-data/nodeN/configuration.yaml`, for its next start |
 | `set_topology` | change the node's `topology.json`, then `SIGHUP` it |
+| `partition`, `heal` | split the network into groups of nodes that cannot reach each other, and undo it. The scenario needs the peer targets of `nickel/scenarios/partition.ncl` |
 | `wait` | seconds |
 | `expect` | a query over the traces; the run FAILs if it does not hold |
 | `assume` | the same, but the run is INCONCLUSIVE instead (for likely-but-random preconditions such as leader election) |
@@ -76,13 +77,24 @@ has one assertion:
 - `checks_pass`: `peras-trace-analyzer/check_peras_logs.py` has no FAIL or PENDING
 
 `within` keeps re-evaluating for that many seconds. `bind = { block = "data.block" }`
-captures a field of the first matched event, used later as `"${block}"`.
+captures a field of the first matched event (the last one with `bind_last = true`),
+used later as `"${block}"`. In `where`, `"> 5"` and `"< 5"` compare numbers, and
+anything else is a regular expression.
 
 ## Scripts
 
-| Script | Scenario | Reproduces |
+| Script | Scenario | Checks |
 |---|---|---|
 | `killswitch-cert-inclusion` | leader | M1.4 Annex 2, DoNotIncludeCert |
 | `cert-inclusion` | leader | M1.4 Annex 2, IncludeCert |
 | `objectdiffusion-termination` | vanilla | M1.4 Annex 1 |
 | `killswitch` | vanilla | M1.4 kill switch on every node |
+| `cooldown-recovery` | leader | After a cooldown, all pools resume voting in the same round |
+| `minority-offline` | vanilla | Voting goes on when less than 23% of the stake is offline |
+| `node-restart` | vanilla | A restarted node gets the certificates it missed, follows the same chain and votes again |
+| `late-join` | vanilla | A node that joins late catches up with blocks and certificates, then votes |
+| `epoch-boundary` | vanilla | Voting goes on across epoch boundaries, where the committee changes |
+| `expired-cert` | leader | An expired certificate is not included: no node forges an invalid block |
+| `killswitch-off` | leader | Peras comes back after the kill switch is turned off again |
+| `hard-fork` | hard-fork | Voting starts after a hard fork into Dijkstra |
+| `partition` | partition | After a partition, a boosted chain wins over a longer one |

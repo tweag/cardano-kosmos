@@ -17,7 +17,8 @@ let mkTestnetConfig | CardanoBinaries -> InputParams -> Scenario -> TestnetConfi
   ip = input.ip,
   node_ports_base = input.node_ports_base,
   trace_options = input.trace_options,
-  cardano_tracer_config = mk_cardano_tracer_config input testnet_magic
+  cardano_tracer_config = mk_cardano_tracer_config input testnet_magic,
+  node_config = s.node_config,
 }
 in mkTestnetConfig
 

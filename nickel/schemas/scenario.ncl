@@ -92,6 +92,9 @@ let export = {
     num_dreps | Number,
     max_lovelace_supply | Number,
     start_directly_in_dijkstra | Bool | default = true,
+    # Without start_directly_in_dijkstra, the network starts in Conway and
+    # forks into Dijkstra at this epoch, or never.
+    dijkstra_hard_fork_epoch | Number | optional,
     # Peras protocol parameters, written to the generated dijkstra-genesis.json.
     # The other Peras parameters are derived from these, k and f.
     peras_params | {
@@ -128,6 +131,8 @@ let export = {
       trace_filters | (Array String),
     } | optional ,
     env | Array String | default = [],
+    # Merged into the `Configuration` of every node.
+    node_config | { _ | Dyn } | default = {},
   },
 }
 in export 

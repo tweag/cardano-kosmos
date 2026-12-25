@@ -133,9 +133,12 @@ jq --argjson peras "$peras_genesis" \
 
 echo "Changing configuration params"
 
-if [ $start_directly_in_dijkstra ]; then
+if [ "$start_directly_in_dijkstra" = true ]; then
   jq ".Configuration.Testing.TestDijkstraHardForkAtEpoch = 0 |
       .Configuration.Testing.ExperimentalHardForksEnabled = true" $configurationFile | sponge $configurationFile
+else
+  # cardano-testnet writes TestDijkstraHardForkAtEpoch = 0 on its own.
+  jq "del(.Configuration.Testing.TestDijkstraHardForkAtEpoch)" $configurationFile | sponge $configurationFile
 fi
 
 dijkstraGenesisHash=$($CARDANO_CLI hash genesis-file --genesis "$DEVENV_PATH/dijkstra-genesis.json")

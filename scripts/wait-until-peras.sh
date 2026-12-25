@@ -21,33 +21,33 @@ elapsed=0
 interval=10
 
 logs_dir="devnet-env/logs"
+result="The checks did not run: no $logs_dir."
 
+# The checker exits with 0 only if nothing is FAIL or PENDING. A FAIL can be
+# transient (e.g. a vote that is still on its way to some node), so it is only
+# final if it is still there at the timeout.
 while [ $elapsed -lt $timeout_seconds ]; do
   if [ -d $logs_dir ]; then
     if result=$(./peras-trace-analyzer/check_peras_logs.py --no-cooldown 2>&1); then
-      if echo "$result" | grep -q "\[FAIL\]"; then
-          echo "A check failed! Stopping."
-          cleanup
-          exit 1
-      fi
-
-      if ! echo "$result" | grep -Eq "\[(PENDING|WARN)\]"; then
-          echo "$result"
-          echo "All checks passed!"
-          break
-      fi
+      echo "$result"
+      echo "All checks passed!"
+      cleanup
+      exit 0
     fi
   fi
 
   if ! kill -0 $testnet_pid 2>/dev/null; then
+    echo "$result"
     echo "The testnet has stopped unexpectedly."
     exit 1
   fi
 
-  sleep $interval 
+  sleep $interval
   elapsed=$((elapsed + interval))
   echo "(${elapsed}s / ${timeout_seconds}s elapsed)"
 done
 
+echo "$result"
+echo "The checks did not pass within ${timeout_seconds}s."
 cleanup
-exit 0
+exit 1

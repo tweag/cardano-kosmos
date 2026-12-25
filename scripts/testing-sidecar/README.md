@@ -97,3 +97,4 @@ anything else is a regular expression.
 | `expired-cert` | leader | An expired certificate is not included: no node forges an invalid block |
 | `killswitch-off` | leader | Peras comes back after the kill switch is turned off again |
 | `hard-fork` | hard-fork | Voting starts after a hard fork into Dijkstra |
+| `partition` | partition | After a partition, a boosted chain wins over a longer one |

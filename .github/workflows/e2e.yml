@@ -201,11 +201,12 @@ jobs:
           fi
 
       - name: Upload the logs
-        if: ${{ !cancelled() && hashFiles('ci-results/**') != '' }}
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7
         with:
           name: e2e-results
           path: ci-results/
+          if-no-files-found: ignore
           retention-days: 14
 
   # For a comment: the commit status and a reply with the results.

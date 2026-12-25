@@ -28,6 +28,9 @@ code=$?
 
 mkdir -p "$results"
 cp -r "$devenv/logs" "$results/" 2>/dev/null
+# cardano-tracer's node.json links are absolute, into $devenv, which the next
+# script recreates. The files they point to are copied next to them.
+find "$results" -type l -delete
 # topologies.json lets `runner.py --dir ci-results/NAME check ...` query them.
 cp "$devenv/script.json" "$devenv/script-report.json" "$devenv/process-compose.yaml" \
    "$devenv/topologies.json" "$results/" 2>/dev/null

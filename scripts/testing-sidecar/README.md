@@ -91,3 +91,4 @@ captures a field of the first matched event, used later as `"${block}"`.
 | `node-restart` | vanilla | A restarted node gets the certificates it missed, follows the same chain and votes again |
 | `late-join` | vanilla | A node that joins late catches up with blocks and certificates, then votes |
 | `epoch-boundary` | vanilla | Voting goes on across epoch boundaries, where the committee changes |
+| `expired-cert` | leader | An expired certificate is not included: no node forges an invalid block |

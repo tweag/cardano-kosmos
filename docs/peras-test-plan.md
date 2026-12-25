@@ -32,12 +32,18 @@ Sources of the properties:
 | An expired certificate is not included: no node forges an invalid block | `expired-cert` | block creation, rule 2 |
 | Peras comes back after the kill switch is turned off again | `killswitch-off` | cardano-peras#263 |
 | Voting starts after a hard fork into Dijkstra | `hard-fork` | cardano-peras#92, #270 |
+| After a partition, a boosted chain wins over a longer one | `partition` | design 2.7 |
 
-## To do
+## Findings
 
-| # | Property | Script | Source |
-|---|---|---|---|
-| 8 | After a partition, a boosted chain wins over a longer one | `partition` | design 2.7 |
+- **A boosted chain with an old tip can halt the network.** After a partition,
+  nodes switch to the side with more weight, even if its last block is more than
+  3k/f slots old. No node can forge on such a chain, since the current slot is
+  past the forecast horizon, so no block is ever made again. Seen in an earlier
+  version of `partition` with k = 20: 20% of the stake kept its own chain alive
+  for 147 s while the certified side was down, and then gave it up for a chain
+  that was past the horizon of 120 s. `partition` now stays within the horizon.
+  To do: assess whether this can happen with mainnet parameters (36 h).
 
 ## Not possible with the current testnet
 

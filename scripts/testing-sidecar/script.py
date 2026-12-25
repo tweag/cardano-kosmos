@@ -11,6 +11,7 @@ from traces import Matcher, interpolate
 
 PASS, FAIL, INCONCLUSIVE, ERROR = "PASS", "FAIL", "INCONCLUSIVE", "ERROR"
 ACTIONS = ("stop", "start", "restart", "signal", "set_config", "set_topology",
+           "partition", "heal",
            "wait", "expect", "assume", "echo")
 ASSERTIONS = ("present", "absent", "count", "sequence", "checks_pass")
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -104,6 +105,12 @@ class Runner:
     def do_set_topology(self, arg):
         self.net.set_topology(self.net.node(arg["node"]), arg["set"], arg.get("reload", True))
 
+    def do_partition(self, groups):
+        self.net.partition(groups)
+
+    def do_heal(self, _):
+        self.net.heal()
+
     def do_wait(self, seconds):
         time.sleep(seconds)
 
@@ -121,7 +128,8 @@ class Runner:
         if not res.ok:
             raise StepFailed(on_failure, res.detail)
         for var, path in (query.get("bind") or {}).items():
-            value = next((v for v in (e.field(path) for e in res.matched) if v is not None), None)
+            events = reversed(res.matched) if query.get("bind_last") else res.matched
+            value = next((v for v in (e.field(path) for e in events) if v is not None), None)
             if value is None:
                 raise StepFailed(on_failure, f"no matched event has {path} to bind {var}")
             self.env[var] = value if isinstance(value, str) else json.dumps(value)

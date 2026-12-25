@@ -172,6 +172,9 @@ jq --argjson trace_options "$trace_options" \
   .Configuration.Peras.PerasEnabled = true |
   .Configuration.HermodTracing.TraceOptionForwarder = { queueSize: 512 }' $configurationFile | sponge $configurationFile
 
+echo $testnet_config | jq '{ Configuration: .node_config }' > "$DEVENV_PATH/node-config-overrides.json"
+jq -s '.[0] * .[1]' "$configurationFile" "$DEVENV_PATH/node-config-overrides.json" | sponge "$configurationFile"
+
 num_of_nodes=$(find "$DEVENV_PATH/node-data/" -mindepth 1 -type d | wc -l)
 
 # save the list of ports for later

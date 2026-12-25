@@ -23,6 +23,7 @@ class Node:
         self.role = entry["node"]["role"]
         self.label = entry["label"]
         self.port = entry["port"]
+        self.proxy_port = entry.get("proxy_port")
         # Must match mk_node_name in nickel/mk-process-compose.ncl.
         self.process = f"node{entry['idx']}-{self.role}-{self.name}"
 
@@ -41,6 +42,7 @@ class Testnet:
         except OSError as e:
             raise TestnetError(f"cannot read {path}; is the testnet set up? ({e})")
         self.nodes = [Node(e) for e in entries]
+        self._whole = {}  # topologies from before a partition
         self._by_key = {}
         for n in self.nodes:
             for key in (n.name, n.label, f"node{n.idx}"):
@@ -138,6 +140,58 @@ class Testnet:
         _patch_json(self.topology_path(node), changes)
         if reload:
             self.signal(node, "HUP")
+
+
+    def partition(self, groups):
+        """Split the network: each node only keeps the peers of its own group.
+
+        A node drops a connection once it is no longer among its local roots,
+        whoever opened it, so this has to change every node.
+        """
+        groups = [self.select(g) for g in groups]
+        members = [n for g in groups for n in g]
+        if sorted(n.idx for n in members) != [n.idx for n in self.nodes]:
+            raise TestnetError("a partition puts every node in exactly one group")
+        if self._whole:
+            raise TestnetError("the network is already partitioned")
+        for group in groups:
+            ports = {p for n in group for p in (n.port, n.proxy_port)}
+            for n in group:
+                with open(self.topology_path(n)) as f:
+                    topology = json.load(f)
+                self._whole[n.name] = json.dumps(topology)
+                for root in topology["localRoots"]:
+                    root["accessPoints"] = [a for a in root["accessPoints"] if a["port"] in ports]
+                    for valency in ("hotValency", "warmValency"):
+                        root[valency] = min(root[valency], len(root["accessPoints"]))
+                _write(self.topology_path(n), json.dumps(topology, indent=2))
+        self._reload_topologies()
+        # Chains stop crossing the partition at once, but an ObjectDiffusion
+        # client that waits for the server may still get one more vote or
+        # certificate. It ends at the latest with the next MsgServerIdle, which
+        # servers send every 20 s.
+        time.sleep(22)
+
+    def heal(self):
+        """Undo `partition`."""
+        if not self._whole:
+            raise TestnetError("the network is not partitioned")
+        for n in self.nodes:
+            _write(self.topology_path(n), self._whole[n.name])
+        self._whole = {}
+        self._reload_topologies()
+
+    def _reload_topologies(self):
+        # Nodes that are down read their topology when they start.
+        for n in self.nodes:
+            if self.state(n).get("is_running"):
+                self.signal(n, "HUP")
+
+
+def _write(path, text):
+    with open(path + ".tmp", "w") as f:
+        f.write(text)
+    os.replace(path + ".tmp", path)
 
 
 def _cmdline(pid):

@@ -131,6 +131,8 @@ let export = {
       trace_filters | (Array String),
     } | optional ,
     env | Array String | default = [],
+    # Merged into the `Configuration` of every node.
+    node_config | { _ | Dyn } | default = {},
   },
 }
 in export 

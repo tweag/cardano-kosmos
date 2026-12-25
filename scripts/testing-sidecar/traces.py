@@ -98,13 +98,24 @@ def interpolate(text, env):
     return re.sub(r"\$\{(\w+)\}", lambda m: str(env[m.group(1)]) if m.group(1) in env else m.group(0), text)
 
 
+def value_matcher(pattern):
+    """A test for the value of a field: "> 5" compares numbers, anything else is
+    a regular expression to search for."""
+    m = re.fullmatch(r"([<>])\s*(\d+)", pattern)
+    if m:
+        op, bound = m.group(1), int(m.group(2))
+        return lambda v: isinstance(v, (int, float)) and (v > bound if op == ">" else v < bound)
+    rx = re.compile(pattern)
+    return lambda v: rx.search(v if isinstance(v, str) else json.dumps(v)) is not None
+
+
 class Matcher:
     """A compiled Event spec of the script schema."""
 
     def __init__(self, spec, env, port_of):
         self.spec = spec
         self.ns = re.compile(interpolate(spec["ns"], env)) if "ns" in spec else None
-        self.where = [(path, re.compile(interpolate(rx, env)))
+        self.where = [(path, value_matcher(interpolate(rx, env)))
                       for path, rx in (spec.get("where") or {}).items()]
         self.peer = None
         if "peer" in spec:
@@ -113,11 +124,11 @@ class Matcher:
     def __call__(self, ev):
         if self.ns and not self.ns.search(ev.ns):
             return False
-        for path, rx in self.where:
+        for path, ok in self.where:
             v = ev.field(path)
             if v is None:
                 return False
-            if not rx.search(v if isinstance(v, str) else json.dumps(v)):
+            if not ok(v):
                 return False
         if self.peer:
             data = ev.raw.get("data") or {}

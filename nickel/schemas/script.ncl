@@ -12,6 +12,7 @@
 # Steps have exactly one action, except a step that only sets a mark.
 let actions = [
   "stop", "start", "restart", "signal", "set_config", "set_topology",
+  "partition", "heal",
   "wait", "expect", "assume", "echo",
 ] in
 
@@ -39,6 +40,7 @@ let export = {
     # Regular expressions searched in fields of the event, by dotted path, e.g.
     # { "data.decision" = "^IncludeCert" }. Non-string values are matched on
     # their JSON rendering. "${var}" is replaced by a variable bound earlier.
+    # "> 5" and "< 5" compare a number instead.
     where | { _ | String } | optional,
     # The event concerns the connection with this node.
     peer | String | optional,
@@ -72,6 +74,8 @@ let export = {
     # Bind variables to fields of the first matched event, e.g.
     # { block = "data.block" }, to use them later as "${block}".
     bind | { _ | String } | optional,
+    # Bind them to the last matched event instead.
+    bind_last | Bool | optional,
   },
 
   Step = std.contract.Sequence [
@@ -93,6 +97,15 @@ let export = {
       # arrays), e.g. { "localRoots.0.hotValency" = 0 }, then sends it SIGHUP
       # unless `reload = false`.
       set_topology | { node | String, set | { _ | Dyn }, reload | Bool | default = true } | optional,
+      # Splits the network into groups of nodes that cannot reach each other,
+      # by changing the topology of every node. Each node is in one group,
+      # e.g. [["pool1", "relay1"], { except = ["pool1", "relay1"] }]. The
+      # scenario needs the peer targets of nickel/scenarios/partition.ncl:
+      # otherwise the nodes reconnect after about 30 s. Takes 22 s, until votes
+      # and certificates have stopped crossing.
+      partition | Array Dyn | optional,
+      # Undoes the partition.
+      heal | Bool | optional,
       wait | Number | optional,
       # The run fails if the query does not hold.
       expect | Query | optional,

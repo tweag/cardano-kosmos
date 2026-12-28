@@ -31,7 +31,7 @@ in {
     # leaves time for the longer one to grow: nodes cannot forge on a chain
     # whose tip is more than 3k/f = 2400 slots (240 s) old.
     security_param_k = 40,
-    # Longer than the whole script. The nonce of the next epoch, and with it
+    # Longer than the partition lasts (it ends within 260 s). The nonce of the next epoch, and with it
     # the committee, would differ between the two sides of a partition.
     epoch_length_slots = 2700,
     peras_params = {

@@ -40,7 +40,8 @@ let export = {
     # Regular expressions searched in fields of the event, by dotted path, e.g.
     # { "data.decision" = "^IncludeCert" }. Non-string values are matched on
     # their JSON rendering. "${var}" is replaced by a variable bound earlier.
-    # "> 5" and "< 5" compare a number instead.
+    # "> 5" and "< -0.5" compare a number instead; a regular expression cannot
+    # start with < or > (write "^<").
     where | { _ | String } | optional,
     # The event concerns the connection with this node.
     peer | String | optional,

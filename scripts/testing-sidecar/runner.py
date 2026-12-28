@@ -163,6 +163,29 @@ class Repl(cmd.Cmd):
         if step:
             self._step(step)
 
+    def do_partition(self, rest):
+        """partition NODE,NODE... NODE,NODE... [as MARK]: split the network into these groups.
+        e.g. partition pool1,relay1 pool2,relay2"""
+        words, mark = self._mark(rest)
+        if len(words) < 2:
+            print("usage: partition NODE,NODE... NODE,NODE... [as MARK]")
+            return
+        step = {"partition": [w.split(",") for w in words]}
+        if mark:
+            step["mark"] = mark
+        self._step(step)
+
+    def do_heal(self, rest):
+        """heal [as MARK]: undo a partition, also one that a script left behind."""
+        words, mark = self._mark(rest)
+        if words:
+            print("usage: heal [as MARK]")
+            return
+        step = {"heal": True}
+        if mark:
+            step["mark"] = mark
+        self._step(step)
+
     def do_mark(self, rest):
         """mark NAME: record the current time as NAME."""
         if not rest.strip():

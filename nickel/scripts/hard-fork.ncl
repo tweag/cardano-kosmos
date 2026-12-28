@@ -19,6 +19,6 @@ let CertOfRound = fun r => {
     { expect = { on = 'all, absent = { ns = "Peras.Vote.Forging.ForgedVote|ChainDB.PerasCertDbEvent.AddCert" } } },
     { echo = "Waiting for the hard fork" },
     { expect = { on = 'all, within = 150, sequence = [2, 3, 4, 5] |> std.array.map CertOfRound } },
-    { expect = { on = 'all, absent = { ns = "Forge.Loop.ForgedInvalidBlock" } } },
+    { expect = { on = 'all, absent = { ns = "Peras.Vote.Forging.ViewError|Forge.Loop.ForgedInvalidBlock" } } },
   ],
 } | Script

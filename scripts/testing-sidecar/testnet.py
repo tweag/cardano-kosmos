@@ -42,7 +42,6 @@ class Testnet:
         except OSError as e:
             raise TestnetError(f"cannot read {path}; is the testnet set up? ({e})")
         self.nodes = [Node(e) for e in entries]
-        self._whole = {}  # topologies from before a partition
         self._by_key = {}
         for n in self.nodes:
             for key in (n.name, n.label, f"node{n.idx}"):
@@ -133,6 +132,11 @@ class Testnet:
     def topology_path(self, node):
         return os.path.join(self.dir, "node-data", f"node{node.idx}", "topology.json")
 
+    def whole_path(self, node):
+        """The topology from before a partition. It is a file, so that another
+        process can heal the network."""
+        return self.topology_path(node) + ".whole"
+
     def set_config(self, node, changes):
         _patch_json(self.config_path(node), changes)
 
@@ -140,7 +144,6 @@ class Testnet:
         _patch_json(self.topology_path(node), changes)
         if reload:
             self.signal(node, "HUP")
-
 
     def partition(self, groups):
         """Split the network: each node only keeps the peers of its own group.
@@ -152,14 +155,16 @@ class Testnet:
         members = [n for g in groups for n in g]
         if sorted(n.idx for n in members) != [n.idx for n in self.nodes]:
             raise TestnetError("a partition puts every node in exactly one group")
-        if self._whole:
+        if any(os.path.exists(self.whole_path(n)) for n in self.nodes):
             raise TestnetError("the network is already partitioned")
+        for n in self.nodes:
+            with open(self.topology_path(n)) as f:
+                _write(self.whole_path(n), f.read())
         for group in groups:
             ports = {p for n in group for p in (n.port, n.proxy_port)}
             for n in group:
                 with open(self.topology_path(n)) as f:
                     topology = json.load(f)
-                self._whole[n.name] = json.dumps(topology)
                 for root in topology["localRoots"]:
                     root["accessPoints"] = [a for a in root["accessPoints"] if a["port"] in ports]
                     for valency in ("hotValency", "warmValency"):
@@ -174,11 +179,11 @@ class Testnet:
 
     def heal(self):
         """Undo `partition`."""
-        if not self._whole:
+        split = [n for n in self.nodes if os.path.exists(self.whole_path(n))]
+        if not split:
             raise TestnetError("the network is not partitioned")
-        for n in self.nodes:
-            _write(self.topology_path(n), self._whole[n.name])
-        self._whole = {}
+        for n in split:
+            os.replace(self.whole_path(n), self.topology_path(n))
         self._reload_topologies()
 
     def _reload_topologies(self):

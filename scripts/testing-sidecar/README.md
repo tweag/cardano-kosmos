@@ -41,7 +41,8 @@ kosmos> expect {"on": "pool1", "since": "restart", "absent": {"ns": "Peras.Cert.
 kosmos> topology relay1 localRoots.0.hotValency=0 as t2
 ```
 
-`help` lists the commands. One expectation can also be evaluated against the
+`help` lists the commands. If a script fails between `partition` and `heal` on a
+testnet that stays up, `heal` here undoes the partition. One expectation can also be evaluated against the
 logs without a running testnet:
 
 ```sh
@@ -78,8 +79,9 @@ has one assertion:
 
 `within` keeps re-evaluating for that many seconds. `bind = { block = "data.block" }`
 captures a field of the first matched event (the last one with `bind_last = true`),
-used later as `"${block}"`. In `where`, `"> 5"` and `"< 5"` compare numbers, and
-anything else is a regular expression.
+used later as `"${block}"`. In `where`, `"> 5"` and `"< -0.5"` compare numbers, and
+anything else is a regular expression. One that starts with `<` or `>` is an error
+if no number follows; write `"^<"` to match the character.
 
 ## Scripts
 

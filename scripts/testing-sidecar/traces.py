@@ -11,6 +11,8 @@ import os
 import re
 from datetime import datetime, timezone
 
+from testnet import TestnetError
+
 
 def parse_time(at):
     """'2026-12-14T06:27:47.082572479Z' -> seconds since the epoch."""
@@ -99,11 +101,15 @@ def interpolate(text, env):
 
 
 def value_matcher(pattern):
-    """A test for the value of a field: "> 5" compares numbers, anything else is
-    a regular expression to search for."""
-    m = re.fullmatch(r"([<>])\s*(\d+)", pattern)
-    if m:
-        op, bound = m.group(1), int(m.group(2))
+    """A test for the value of a field: "> 5" or "< -0.5" compares numbers,
+    anything else is a regular expression to search for. One that starts with a
+    literal < or > is written "^<", so that a bad comparison is an error."""
+    if pattern[:1] in ("<", ">"):
+        m = re.fullmatch(r"([<>])\s*(-?\d+(?:\.\d+)?)", pattern)
+        if not m:
+            raise TestnetError(f"bad comparison {pattern!r}: expected < or > and a number")
+        op, number = m.groups()
+        bound = float(number) if "." in number else int(number)
         return lambda v: isinstance(v, (int, float)) and (v > bound if op == ">" else v < bound)
     rx = re.compile(pattern)
     return lambda v: rx.search(v if isinstance(v, str) else json.dumps(v)) is not None

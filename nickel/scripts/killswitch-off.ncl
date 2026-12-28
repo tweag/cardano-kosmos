@@ -5,6 +5,8 @@
 # network enters a cooldown, while pool1 keeps forging blocks.
 let { Script, .. } = import "../schemas/script.ncl" in
 let AddCert = { ns = "ChainDB.PerasCertDbEvent.AddCert" } in
+# Without the duplicates that a node gets from several peers.
+let NewCert = AddCert & { where = { "data.result" = "^AddedPerasCertToDB$" } } in
 let set_peras = fun enabled =>
   { set_config = { node = "pool1", set = { "Configuration.Peras.PerasEnabled" = enabled } } } in
 {
@@ -13,7 +15,7 @@ let set_peras = fun enabled =>
   scenario = "leader",
   steps = [
     { echo = "Waiting for Peras to make certificates" },
-    { expect = { on = 'all, within = 120, count = { event = AddCert, min = 3 } } },
+    { expect = { on = 'all, within = 120, count = { event = NewCert, min = 3 } } },
 
     set_peras false,
     { restart = "pool1", mark = "disabled" },

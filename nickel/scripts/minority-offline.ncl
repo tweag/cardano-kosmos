@@ -8,6 +8,8 @@ let { Script, .. } = import "../schemas/script.ncl" in
 let offline = ["pool8", "pool32_1", "pool32_2"] in
 let online = { except = offline } in
 let AddCert = { ns = "ChainDB.PerasCertDbEvent.AddCert" } in
+# Without the duplicates that a node gets from several peers.
+let NewCert = AddCert & { where = { "data.result" = "^AddedPerasCertToDB$" } } in
 {
   name = "minority-offline",
   description = "Certificates are made in every round with 18.75% of the stake offline",
@@ -15,7 +17,7 @@ let AddCert = { ns = "ChainDB.PerasCertDbEvent.AddCert" } in
   steps =
     [
       { echo = "Waiting for Peras to make certificates" },
-      { expect = { on = 'all, within = 120, count = { event = AddCert, min = 2 } } },
+      { expect = { on = 'all, within = 120, count = { event = NewCert, min = 2 } } },
     ]
     @ (offline |> std.array.map (fun n => { stop = n }))
     @ [

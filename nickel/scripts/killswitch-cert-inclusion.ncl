@@ -18,7 +18,12 @@ let { Script, .. } = import "../schemas/script.ncl" in
     # that the cooldown below is the one caused by stopping pool1. If Peras
     # falls into a cooldown on its own, the run proves nothing: inconclusive.
     { assume = { on = 'all, within = 120,
-                 count = { event = { ns = "ChainDB.PerasCertDbEvent.AddCert" }, min = 3 } } },
+                 count = {
+                   # Without the duplicates that a node gets from several peers.
+                   event = { ns = "ChainDB.PerasCertDbEvent.AddCert",
+                             where = { "data.result" = "^AddedPerasCertToDB$" } },
+                   min = 3,
+                 } } },
 
     { stop = "pool1", mark = "stopped" },
     { wait = 30 },

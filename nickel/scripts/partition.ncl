@@ -7,6 +7,11 @@
 # longer than relay1's, but by less than the boost.
 let { Script, .. } = import "../schemas/script.ncl" in
 let AddCert = { ns = "ChainDB.PerasCertDbEvent.AddCert" } in
+# Without the duplicates that a node gets from several peers.
+let NewCert = AddCert & { where = { "data.result" = "^AddedPerasCertToDB$" } } in
+# `block` is the name of a variable bound by an earlier step: Nickel turns
+# "${%{block}}" into e.g. "${tip}", which the testing sidecar replaces by the
+# block's hash when it runs the step.
 let Immutable = fun block => {
   ns = "ChainDB.CopyToImmutableDBEvent.CopiedBlockToImmutableDB",
   where = { "data.slot.headerHash" = "^${%{block}}$" },
@@ -17,7 +22,7 @@ let Immutable = fun block => {
   scenario = "partition",
   steps = [
     { echo = "Waiting for Peras to make certificates" },
-    { expect = { on = 'all, within = 120, count = { event = AddCert, min = 2 } } },
+    { expect = { on = 'all, within = 120, count = { event = NewCert, min = 2 } } },
     { partition = [["pool1", "relay1"], ["pool2", "relay2"]], mark = "split" },
 
     # The chains split about 22 s before the partition is complete, so this
@@ -41,8 +46,13 @@ let Immutable = fun block => {
     # pool2 makes a block every 10 s on average, so this may take too long:
     # past 240 s, no node could extend relay1's chain any more.
     { echo = "Waiting for pool2's chain to grow beyond block ${height}" },
+    # That it makes blocks at all is certain, though.
+    { expect = {
+        on = "pool2", since = "split", until = "stopped+200",
+        present = { ns = "Forge.Loop.ForgedBlock" },
+    } },
     { assume = {
-        on = "pool2", since = "split", within = 200,
+        on = "pool2", since = "split", until = "stopped+200",
         present = { ns = "Forge.Loop.ForgedBlock", where = { "data.blockNo" = "> ${height}" } },
         bind = { longer = "data.block" },
     } },

@@ -19,6 +19,8 @@ let CertOfRound = fun r => {
     { echo = "Waiting for the second epoch boundary" },
     { expect = { on = 'all, within = 120, sequence = [14, 15, 16, 17, 18] |> std.array.map CertOfRound } },
     # Neither the voting nor the forging of blocks lacks an epoch context.
-    { expect = { on = 'all, absent = { ns = "Peras.Cert.Inclusion.*Error|Forge.Loop.ForgedInvalidBlock" } } },
+    { expect = { on = 'all, absent = {
+        ns = "Peras.Vote.Forging.ViewError|Peras.Cert.Inclusion.(.*Error|PastHorizonException)|Forge.Loop.ForgedInvalidBlock",
+    } } },
   ],
 } | Script

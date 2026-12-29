@@ -23,7 +23,6 @@ import Data.Aeson (Object, ToJSON, Value (Object, String), object, toJSON, (.=))
 import qualified Data.ByteString.Base16 as B16
 import Data.Int (Int64)
 import qualified Data.List.NonEmpty as NonEmpty
-import Data.Functor ((<&>))
 import Data.SOP (All, K (..), hcmap, hcollapse)
 import Data.Text (Text)
 import qualified Data.Text as Text
@@ -3835,14 +3834,14 @@ instance MetaTrace (ChainDB.TraceAddPerasCertEvent blk) where
   namespaceFor (ChainDB.PerasCertBoostsBlockNotYetReceived _ _) = Namespace [] ["PerasCertBoostsBlockNotYetReceived"]
   namespaceFor (ChainDB.ChainSelectionForBoostedBlock _ _) = Namespace [] ["ChainSelectionForBoostedBlock"]
 
-  severityFor _ msg = msg <&> \case
-    ChainDB.AddedPerasCertToQueue{} -> Debug
-    ChainDB.PoppedPerasCertFromQueue{} -> Debug
-    ChainDB.IgnorePerasCertTooOld{} -> Info
-    ChainDB.PerasCertBoostsCurrentChain{} -> Info
-    ChainDB.PerasCertBoostsBlockNotYetReceived{} -> Info
-    ChainDB.ChainSelectionForBoostedBlock{} -> Info
-    ChainDB.PerasCertBoostsGenesis{} -> Info
+  severityFor (Namespace _ ["AddedPerasCertToQueue"]) _ = Just Debug
+  severityFor (Namespace _ ["PoppedPerasCertFromQueue"]) _ = Just Debug
+  severityFor (Namespace _ ["IgnorePerasCertTooOld"]) _ = Just Info
+  severityFor (Namespace _ ["PerasCertBoostsCurrentChain"]) _ = Just Info
+  severityFor (Namespace _ ["PerasCertBoostsGenesis"]) _ = Just Info
+  severityFor (Namespace _ ["PerasCertBoostsBlockNotYetReceived"]) _ = Just Info
+  severityFor (Namespace _ ["ChainSelectionForBoostedBlock"]) _ = Just Info
+  severityFor _ _ = Nothing
 
   privacyFor (Namespace _ ["AddedPerasCertToQueue"]) _ = Just Public
   privacyFor (Namespace _ ["PoppedPerasCertFromQueue"]) _ = Just Public

@@ -89,6 +89,23 @@ class ReplayTest(unittest.TestCase):
         restart = pt.NodeEvent(1, 16.0, pt.NodeStarted())
         self.assertEqual(replay(*RUN[:-1], restart, decision(2, False, 14)), ([], [], []))
 
+    def after_restart(self, *events):
+        r = Replay(sorted(events, key=lambda e: e.t))
+        self.assertEqual((r.decisions, r.inputs), ([], []))
+        return [str(p) for p in r.after_restart]
+
+    def test_a_vote_that_only_a_restart_allows(self):
+        # The certificates of rounds 2 and 3 are not on chain, so with K = 3 round 4 is
+        # one to resume in, but R = 2 rounds have not passed since that of round 3.
+        start, restart = pt.NodeEvent(1, 0.0, pt.NodeStarted()), pt.NodeEvent(1, 36.0, pt.NodeStarted())
+        run = [start, *RUN[:-1], forged(25, 13 + 1), tip(25)]
+        early = decision(4, True, 25)
+        self.assertEqual(self.after_restart(*run, restart, early), [])  # had seen round 1
+        fork = pt.NodeEvent(1, 31.0, pt.CertDbAddCert(3, "AddedPerasCertToDB", f"{h(99)}@24"))
+        self.assertIn("round 3 before it restarted", self.after_restart(*run, fork, restart, early)[0])
+        # VR-1 allows it if the candidate extends the block of that certificate.
+        self.assertEqual(self.after_restart(*run, cert(3, 14, 31), restart, early), [])
+
     def test_a_block_that_arrives_during_the_decision(self):
         # Selected in slot 14, traced just after the decision of round 2
         late = [e for e in RUN if e is not RUN[5]] + [tip(14, delay=6.3)]

@@ -173,13 +173,14 @@ before the certificates are back. One such vote does no harm. It takes nodes
 with a quorum that restart together, e.g. after a power failure or an upgrade, to
 certify a block without the healing period. That was not tried out.
 
-`check_peras_logs.py --safety` does not report it. It evaluates the rules as the node
-does, so it also forgets the certificates at a restart.
+`check_peras_logs.py --safety` reports such votes in every scenario, by comparing them
+with the certificates seen before the restart. `restart-in-cooldown` lists that check in
+`known_gaps`, so that it does not fail.
 
 The draft [#2564](https://github.com/IntersectMBO/ouroboros-consensus/pull/2564)
 stores certificates on disk and, by its description, restores the latest one seen.
 That should close the gap. `restart-in-cooldown` then fails, and has to expect
-`NoVote`.
+`NoVote`, without `known_gaps`.
 
 Seen on testnets on 2026-12-29, one restart each in `cooldown-recovery`,
 `node-restart` and `partition`: the node had the latest certificate again within

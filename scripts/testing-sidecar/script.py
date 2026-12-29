@@ -49,6 +49,7 @@ class Runner:
     # Running a script
 
     def run(self, script):
+        self.known_gaps = script.get("known_gaps", [])
         self.say(f"script {script['name']}: {script['description']}")
         outcome, detail = PASS, ""
         for i, step in enumerate(script["steps"], 1):
@@ -281,7 +282,7 @@ class Runner:
         """What the safety checks over all nodes report, or None if they hold."""
         proc = subprocess.run(
             [sys.executable, os.path.join(REPO, "peras-trace-analyzer", "check_peras_logs.py"),
-             self.net.dir, "--safety"], capture_output=True, text=True)
+             self.net.dir, "--safety", *(f"--known-gap={g}" for g in self.known_gaps)], capture_output=True, text=True)
         return None if proc.returncode == 0 else (proc.stdout + proc.stderr).strip()
 
     def _checks_pass(self, arg):

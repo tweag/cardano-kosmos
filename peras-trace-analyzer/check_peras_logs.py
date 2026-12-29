@@ -17,7 +17,8 @@ testnet.
 With --safety only the safety properties are checked: at most one certified block
 per round, and at most one vote per seat and round, over all nodes; and that the
 decisions to vote and to include certificates follow from the rules (replay.py).
-These hold in every scenario, also when the other checks do not apply.
+These hold in every scenario, also when the other checks do not apply. If one of them
+fails because of a bug that is known, --known-gap turns that failure into a warning.
 
 With --no-cooldown options script do not perform checks for cooldowns tests, because running
 those tests requires introduction of the failure state.
@@ -314,13 +315,21 @@ test_certs_in_blocks = replay_check("S5: certificates in blocks are new and not 
     # A run without a cooldown has no such blocks.
     lambda r: r.certs_in_blocks, ["inclusion decisions", "blocks with a certificate"])
 
+# G4 in docs/peras-verification-plan.md
+def test_votes_after_restart(run, add_report):
+    r = run.replay
+    bad = r.after_restart
+    add_report("S3: votes heed the certificates seen before a restart", FAIL if bad else PASS,
+        "; ".join(map(str, bad[:4])) if bad else f"{r.checked['votes after a restart']} votes after a restart")
+
 def test_params_agree(run, add_report):
     r = run.replay
     add_report("nodes agree on the parameters of Peras", FAIL if len(r.params) > 1 else (PASS if r.params else PENDING),
         "; ".join(sorted(r.params)) if r.params else f"{r.without_view} decisions without their inputs, from an older node")
 
 SAFETY_CHECKS = [test_one_cert_per_round, test_one_vote_per_seat, test_traces_readable,
-    test_decisions_follow_rules, test_inputs_match_traces, test_certs_in_blocks, test_params_agree]
+    test_decisions_follow_rules, test_inputs_match_traces, test_certs_in_blocks,
+    test_votes_after_restart, test_params_agree]
 
 def checks(run, test_list):
     out = []
@@ -441,6 +450,8 @@ def main():
     ap.add_argument("--wait", type=float, default=0, help="keep re-checking up to this many seconds")
     ap.add_argument("--poll", type=float, default=15)
     ap.add_argument("--safety", action="store_true", help="only check the safety properties")
+    ap.add_argument("--known-gap", action="append", default=[], metavar="CHECK",
+                    help="with --safety: only warn if this check fails (its full name; repeatable)")
     ap.add_argument("--no-cooldown", action="store_true", help="skip cooldown checks")
     a = ap.parse_args()
     deadline = time.time() + a.wait
@@ -459,6 +470,11 @@ def main():
         out = []
         for test in SAFETY_CHECKS:
             test(run, lambda *r: out.append(r))
+        unknown = set(a.known_gap) - {name for name, _, _ in out}
+        if unknown:
+            ap.error(f"no such check: {', '.join(sorted(unknown))}")
+        out = [(name, WARN, f"known gap: {detail}") if st == FAIL and name in a.known_gap else (name, st, detail)
+               for name, st, detail in out]
         report(out)
         sys.exit(1 if any(c[1] == FAIL for c in out) else 0)
     if not a.no_cooldown:

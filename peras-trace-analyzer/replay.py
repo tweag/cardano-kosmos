@@ -5,7 +5,9 @@ A node traces each decision with the inputs of the rules. This module checks
 - the decision: that the rules, evaluated again on these inputs, give the same;
 - the inputs: that they agree with what the nodes traced before, i.e. the blocks
   they forged, the chains they selected and the certificates they added;
-- blocks: that a certificate in a block is new on its chain and has not expired.
+- blocks: that a certificate in a block is new on its chain and has not expired;
+- votes after a restart: that the rules also allow them with the certificates that
+  the node had seen before it. The node itself forgets these.
 
 An event is traced a little after what it reports, so inputs only have to agree with
 some state within TOLERANCE_S of the decision.
@@ -82,6 +84,11 @@ class History:
         first = max(0, bisect.bisect_right(self.times, t - TOLERANCE_S) - 1)
         return self.values[first:bisect.bisect_right(self.times, t + TOLERANCE_S)]
 
+    def last(self, t: float):
+        """The value at a time, if any."""
+        i = bisect.bisect_right(self.times, t)
+        return self.values[i - 1] if i else None
+
     def next(self, t: float):
         """The first value after those of `around`, if any."""
         i = bisect.bisect_right(self.times, t + TOLERANCE_S)
@@ -112,6 +119,7 @@ class Replay:
         self.decisions: List[Problem] = []
         self.inputs: List[Problem] = []
         self.certs_in_blocks: List[str] = []
+        self.after_restart: List[Problem] = []
         self.checked = collections.Counter()
         self.without_view = 0
         self.params: Set[str] = set()
@@ -122,6 +130,8 @@ class Replay:
         self.tips: Dict[int, History] = collections.defaultdict(History)
         # The rounds of the certificates that a node has added since it started
         self.certs: Dict[int, History] = collections.defaultdict(History)
+        # The latest certificate that it had added before that
+        self.before_restart: Dict[int, History] = collections.defaultdict(History)
         self._collect_states(events)
         voted = {(ne.node, ne.event.round): ne.event.boosted_block
                  for ne in events if isinstance(ne.event, pt.ForgedVote)}
@@ -151,14 +161,19 @@ class Replay:
 
     def _collect_states(self, events: List[pt.NodeEvent]) -> None:
         certs: Dict[int, Set[int]] = collections.defaultdict(set)
+        latest: Dict[int, pt.CertDbAddCert] = {}
         for ne in events:
             ev = ne.event
             if isinstance(ev, pt.NodeStarted):
                 certs[ne.node] = set()
                 self.certs[ne.node].set(ne.t, frozenset())
+                if ne.node in latest:
+                    self.before_restart[ne.node].set(ne.t, latest[ne.node])
             elif isinstance(ev, pt.CertDbAddCert):
                 certs[ne.node].add(ev.round)
                 self.certs[ne.node].set(ne.t, frozenset(certs[ne.node]))
+                if ne.node not in latest or ev.round > latest[ne.node].round:
+                    latest[ne.node] = ev
             elif isinstance(ev, pt.ChainTip):
                 self.tips[ne.node].set(ne.t, ev.tip)
 
@@ -199,6 +214,9 @@ class Replay:
         if voted is not None and voted != cand:
             self.decisions.append(Problem(ne.node, ev.round, f"voted for {voted}, but decided on {cand}"))
 
+        if ev.is_vote:
+            self._vote_after_restart(ne, view, p)
+
         chains = self._chains(ne)
         prefixes = [[b for b in c if slot_of(b.name) + p.block_min_slots < start] for c in chains]
         if start >= p.block_min_slots:  # otherwise there is no candidate
@@ -207,6 +225,26 @@ class Replay:
         if seen:
             self._input(ne, "whether the candidate extends the certified block", seen["extendedByCandidate"],
                         [seen["block"] in [GENESIS] + [b.name for b in c] for c in prefixes])
+
+    def _vote_after_restart(self, ne: pt.NodeEvent, view: dict, p: rules.Params) -> None:
+        """A restart must not allow a vote that the rules forbade before it."""
+        old = self.before_restart[ne.node].last(ne.t)
+        if old is None:
+            return
+        self.checked["votes after a restart"] += 1
+        rnd, seen = ne.event.round, view["latestCertSeen"]
+        if seen and seen["round"] >= old.round:
+            return  # the node knows it, or a later one, again
+        # VR-1, given the benefit of the doubt: when the certificate arrived is not
+        # checked, nor what the candidate extends if some block is unknown.
+        chain = self.blocks.chain(view["candidate"])
+        extends = (chain is None or old.boosted_block is None
+                   or old.boosted_block in [GENESIS] + [b.name for b in chain])
+        if (rnd == old.round + 1 and extends) or rnd >= old.round + p.ignorance_rounds:
+            return
+        self.after_restart.append(Problem(ne.node, rnd,
+            f"voted, knowing {'the certificate of round %d' % seen['round'] if seen else 'no certificate'}, but had "
+            f"seen that of round {old.round} before it restarted, and R = {p.ignorance_rounds}"))
 
     def _inclusion(self, ne: pt.NodeEvent, ev: pt.CertInclusionDecision) -> None:
         view, p = ev.view, params_of(ev.view)

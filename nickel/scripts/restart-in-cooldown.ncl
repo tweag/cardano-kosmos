@@ -25,6 +25,7 @@ let Decision = fun round decision => {
   name = "restart-in-cooldown",
   description = "A pool that restarts in a cooldown without peers votes too early (known gap G4)",
   scenario = "vanilla",
+  known_gaps = ["S3: votes heed the certificates seen before a restart"],
   steps = [
     { echo = "Waiting for the certificate of round 12" },
     { expect = { on = 'all, within = 180, present = AddCert "12" } },
@@ -52,7 +53,7 @@ let Decision = fun round decision => {
     { assume = { on = "pool8", since = "restart", present = Decision "15" "VR2A := Bool True" } },
     # What the node does now. By the design it is NoVote: pool8 had seen the
     # certificate of round 12, and 12 + R > 15. If this fails, G4 may be fixed:
-    # then expect "^NoVote" here and update the plan.
+    # then expect "^NoVote" here, remove `known_gaps` and update the plan.
     { expect = { on = "pool8", since = "restart", present = Decision "15" "^Vote .*VR2A" } },
 
     # The network recovers from it.

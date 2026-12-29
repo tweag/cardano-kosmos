@@ -8,7 +8,7 @@ The [test plan](peras-test-plan.md) covers what the testnet scripts check. This
 document covers what tests alone cannot show.
 
 Status: draft. The gaps come from reading the code, not from running it. No
-proof or model exists yet.
+usable proof exists yet, see [Existing formal work](#existing-formal-work).
 
 ## Approach
 
@@ -153,6 +153,11 @@ running with the same key, can produce two votes for different blocks.
 One version has to be made normative before anything is proved against it. The
 value `U/3` is a placeholder for `Δ` (cardano-peras#358).
 
+[peras-design#249](https://github.com/input-output-hk/peras-design/pull/249), our
+draft, adds the deadline to the Agda rule: the certificate must arrive in
+`[start, start + Δ]`, both ends included. The code has no lower bound, so it
+accepts a certificate that arrives before its round starts.
+
 ### G7: a node can override consensus parameters
 
 `orUnsafeEnv` (`Peras/Params.hs:390`) reads `K`, `R`, `A`, `B`, the quorum and
@@ -181,14 +186,17 @@ can happen. A bounded model finds errors, it does not prove their absence.
 
 ### 3. Prove the core
 
-In Agda or Lean, for all parameters that meet stated conditions:
+In Agda or Lean, for all parameters that meet stated conditions. The definitions
+in `SmallStep.lagda.md` are a starting point, but the proofs have to be written
+from scratch: `main` of `peras-design` has none for these.
 
-- S1, from the weight inequality and S2.
+- S1, from the weight inequality and S2. Done in general form in peras-design#249;
+  to do: connect it to the certificates of the model.
 - Inequalities between parameters: `K > R`, and the shortcut in VR-1B that a
   boosted block older than the immutable tip is on our chain
   (`Peras/Voting/View.hs:327`).
 - Agreement on VR-2B: nodes with the same latest certificate on chain resume in
-  the same round.
+  the same round. Done in peras-design#249.
 - Invariants of vote aggregation (`Peras/Vote/Aggregation.hs`): the weight equals
   the sum over distinct seats, and at most one certificate is made per round.
 
@@ -196,8 +204,15 @@ In Agda or Lean, for all parameters that meet stated conditions:
 
 The property test of the voting rules compares the code with a model written in
 Haskell next to it, which mirrors it closely. A misreading shared by both passes.
-Replace the model with an executable version of the formal specification, first for
-the voting and inclusion rules, then for vote aggregation and chain selection.
+Replace the model with an executable version of the formal specification:
+
+- Use `Model.agda` of peras-design#249, which has the voting rules of the code.
+- Compare the voting and inclusion rules first, as pure functions. Vote
+  aggregation and chain selection come next.
+- The external runner of `peras-design` can test a whole node later. It pushes
+  whole chains and votes slot by slot, so it needs an adapter to the
+  mini-protocols.
+- The executable model is the reference. Properties are proved about it directly.
 
 ### 5. Simulate several nodes with an adversary
 
@@ -216,17 +231,91 @@ Extend `peras-trace-analyzer/check_peras_logs.py` to:
 
 ## Existing formal work
 
-- CIP-140 contains a relational specification in Agda. It states properties but
-  proves none in the document itself.
-- [peras-design](https://github.com/input-output-hk/peras-design) has a small-step
-  semantics in Agda and has been in maintenance mode since November 2024. In
-  `SmallStep.lagda.md`, the fields for unique votes and for the absence of
-  equivocation are commented out. S1 and S2 need them.
-- The CIP says that `peras-design` also contains proofs and a scaffold for
-  conformance tests. To do: check what is there before starting step 3 or 4.
+### CIP-140
+
+Contains a relational specification in Agda. It states properties but proves none
+in the document itself. For proofs and conformance tests it refers to
+`peras-design`.
+
+### peras-design
+
+[peras-design](https://github.com/input-output-hk/peras-design) has been in
+maintenance mode since November 2024. Checked at commit `1ea1b655` with
+Agda 2.6.4.3, the version the CIP names, and standard library 2.0.
+
+| Part | State |
+|---|---|
+| `src/Peras/SmallStep.lagda.md`: small-step semantics | Typechecks. Definitions only. The fields for unique votes and no equivocation, which S1 and S2 need, are commented out |
+| `src/Peras/Conformance/Model.agda`: executable model | Typechecks. Translated to Haskell with `agda2hs` |
+| `src/Peras/Conformance/Soundness.agda`: the model follows the semantics | **Does not typecheck**, see below |
+| `peras-simulation`: conformance tests with `quickcheck-dynamic` | Present, with a runner for external nodes over a pipe (JSON). Not run for this document |
+| Safety or liveness of the protocol | No theorem found on `main`. An old branch, `yveshauser/proofs`, postulates chain growth and has common prefix commented out |
+
+The soundness proof is the only large proof, and it cannot be relied on:
+
+- **It has gaps.** Five properties of the block tree are holes: certificates of
+  known chains are known, the preferred chain is valid, optimal and known, and a
+  quorum yields a certificate. Cases are missing for `BadChain`, and for `Tick`
+  whenever the slot is not the first of a round or the node casts no vote.
+- **Its assumptions are contradictory.** `existsTrees` is postulated, and it
+  implies that a clock does not change when it ticks. With it, any state that
+  satisfies the `Invariant` of the proof leads to a contradiction, so the theorem
+  would say nothing even with the gaps filled. The postulates `fetched→[]`,
+  `foldr-step` and `eqList-sound` are false as well. Each was refuted in Agda.
+- **CI does not check it.** The Agda build collects `*.lagda.md` files only, and
+  no file imports this one.
+
+This does not show that the model is wrong, only that nothing proves it right.
+
+The unmerged `yveshauser/*` branches with later or earlier versions of the
+soundness proof have holes too, and those inspected keep `existsTrees`.
+
+The model on `main` also differs from what this repository implements:
+
+| | Model | Code |
+|---|---|---|
+| Quorum | counts votes | sums weights |
+| VR-1A | no deadline for the certificate (added by #249) | arrival deadline |
+| Several certificates for one block | one boost | boosts add up (also in #249) |
+| Maximum block age (VR-3) | none | `perasBlockMaxSlots` |
+| Bootstrap round (VR-2B) | none | `perasBootstrapStatus` |
+| Parties | the tested node and one other, both honest | any |
+
+### peras-design#249
+
+The draft [peras-design#249](https://github.com/input-output-hk/peras-design/pull/249)
+(branch `qnikst/cip-addition` of the tweag fork) brings the specification, the
+executable model and the Haskell prototype closer to the code. With the local
+changes on top of `cba6b69b`, not published yet, it has:
+
+- the VR-1A deadline, the block age limits (VR-3) and the bootstrap round (VR-2B);
+- no genesis certificate: before the first quorum there is none, as in the code;
+- quorums by weight, over at most one vote per party and round;
+- boosts that add up, and chains that are invalid if a certificate has a boost
+  other than `B`.
+
+`Properties.lagda.md` replaces the soundness proof. It has no holes and is checked
+by CI. It proves:
+
+- **S1, in general form**: two quorums for different blocks need `2τ ≤ W + A_w`. Not
+  yet connected to the certificates of the model.
+- Two parties in the same round, with the same parameters and the same latest
+  certificate on chain, agree on VR-2B. This is a part of L3.
+- Without a certificate and a bootstrap round, nobody votes.
+- In every reachable state of the model, a party has at most one vote per round,
+  and every certificate has the boost `B`.
+
+Open points:
+
+- That the model follows the small-step semantics is no longer claimed.
+- The VR-1A deadline has a lower bound in the specification, but not in the code.
+- The code never includes a certificate in rounds 0 and 1, the specification can.
+
+### Other
+
 - [Formalizing Nakamoto-Style Proof of Stake](https://arxiv.org/pdf/2007.12105)
   proves safety and liveness of a related protocol in Coq, for a synchronous
-  network and static corruption.
+  network and static corruption. The semantics in `peras-design` follow it.
 
 ## Assumed, not verified
 

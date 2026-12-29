@@ -29,6 +29,7 @@ Sources of the properties:
 | After a cooldown, all pools resume voting in the same round | `cooldown-recovery` | VR-2A, VR-2B |
 | Voting goes on when less than 23% of the stake is offline | `minority-offline` | quorum of 3/4 + 2% |
 | A restarted node gets the certificates it missed, follows the same chain and votes again | `node-restart` | cardano-peras#343 |
+| Known gap: a node that restarts in a cooldown, without peers, votes too early | `restart-in-cooldown` | G4 of the verification plan |
 | A node that joins late catches up with blocks and certificates, then votes | `late-join` | cardano-peras#266 |
 | Voting goes on across epoch boundaries, where the committee changes | `epoch-boundary` | design 2.2.5 |
 | An expired certificate is not included: no node forges an invalid block | `expired-cert` | block creation, rule 2 |

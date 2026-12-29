@@ -41,6 +41,7 @@ class Runner:
         self.marks = {"start": self.t0}
         self.env = {}
         self.report = []
+        self.frozen = set()  # names of the nodes that got a SIGSTOP
 
     def say(self, msg):
         print(f"[+{time.time() - self.t0:7.1f}s] {msg}", file=self.out, flush=True)
@@ -68,6 +69,7 @@ class Runner:
             if outcome != PASS:
                 self.say(f"  {outcome}: {entry['detail']}")
                 break
+        self.thaw()
         if outcome in (PASS, INCONCLUSIVE):
             # Whatever the script did to the testnet, safety must hold.
             violation = self.safety_violation()
@@ -104,7 +106,22 @@ class Runner:
         self.net.restart(self.net.node(node))
 
     def do_signal(self, arg):
-        self.net.signal(self.net.node(arg["node"]), arg["signal"])
+        node = self.net.node(arg["node"])
+        self.net.signal(node, arg["signal"])
+        if arg["signal"] == "STOP":
+            self.frozen.add(node.name)
+        else:
+            self.frozen.discard(node.name)
+
+    def thaw(self):
+        """Let frozen nodes go on: they would not react when the testnet stops."""
+        for name in sorted(self.frozen):
+            try:
+                self.net.signal(self.net.node(name), "CONT")
+                self.say(f"thawed {name}")
+            except (TestnetError, OSError) as e:
+                self.say(f"cannot thaw {name}: {e}")
+        self.frozen.clear()
 
     def do_set_config(self, arg):
         self.net.set_config(self.net.node(arg["node"]), arg["set"])

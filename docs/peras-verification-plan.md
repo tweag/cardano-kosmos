@@ -161,13 +161,30 @@ heavy but sparse, so a syncing node prefers a dense adversarial chain.
 Affects S3 and S8. The latest certificate seen is held in memory
 (`Storage/PerasCertDB/Impl.hs`). After a restart it is absent, and VR-2A is then
 true (`Peras/Voting/Rules.hs:303`), as for a first bootstrap. Until certificate
-diffusion catches up, the node can satisfy VR-2 when it should not. This may be
-harmless, but no argument is written down.
+diffusion catches up, the node can satisfy VR-2 when it should not.
+
+This happens: in `restart-in-cooldown`, pool8 sees the certificate of round 12,
+restarts in round 14 while the other nodes are frozen, and votes in round 15 through
+VR-2. With `R = 4` it should not vote before round 16.
+
+It needs all of: a cooldown that has begun, a round `c*K` after the certificate on
+chain, less than `R` rounds after the latest certificate, and a start of the round
+before the certificates are back. One such vote does no harm. It takes nodes
+with a quorum that restart together, e.g. after a power failure or an upgrade, to
+certify a block without the healing period. That was not tried out.
+
+`check_peras_logs.py --safety` does not report it. It evaluates the rules as the node
+does, so it also forgets the certificates at a restart.
+
+The draft [#2564](https://github.com/IntersectMBO/ouroboros-consensus/pull/2564)
+stores certificates on disk and, by its description, restores the latest one seen.
+That should close the gap. `restart-in-cooldown` then fails, and has to expect
+`NoVote`.
 
 Seen on testnets on 2026-12-29, one restart each in `cooldown-recovery`,
 `node-restart` and `partition`: the node had the latest certificate again within
 0.1 s, 5 to 6 s before its first decision, and made no vote that the rules forbid.
-This does not cover a restart just before a round starts, or one without peers.
+With peers, the restart has to be that close to the start of a round.
 
 ### G5: one vote per round depends on timing
 

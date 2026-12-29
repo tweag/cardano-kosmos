@@ -62,7 +62,7 @@ documents every field. A script is a list of steps. Each step has one action:
 | Action | Effect |
 |---|---|
 | `stop`, `start`, `restart` | the node's process, through the process-compose API |
-| `signal` | `HUP` (re-read topology), `STOP`/`CONT` (freeze/thaw), `TERM`, `KILL` |
+| `signal` | `HUP` (re-read topology), `STOP`/`CONT` (freeze/thaw), `TERM`, `KILL`. Nodes that are still frozen when the script ends are thawed |
 | `set_config` | change the node's own `node-data/nodeN/configuration.yaml`, for its next start |
 | `set_topology` | change the node's `topology.json`, then `SIGHUP` it |
 | `partition`, `heal` | split the network into groups of nodes that cannot reach each other, and undo it. The scenario needs the peer targets of `nickel/scenarios/partition.ncl` |
@@ -99,6 +99,7 @@ if no number follows; write `"^<"` to match the character.
 | `cooldown-recovery` | leader | After a cooldown, all pools resume voting in the same round |
 | `minority-offline` | vanilla | Voting goes on when less than 23% of the stake is offline |
 | `node-restart` | vanilla | A restarted node gets the certificates it missed, follows the same chain and votes again |
+| `restart-in-cooldown` | vanilla | Known gap G4: a node that restarts in a cooldown, without peers, votes too early |
 | `late-join` | vanilla | A node that joins late catches up with blocks and certificates, then votes |
 | `epoch-boundary` | vanilla | Voting goes on across epoch boundaries, where the committee changes |
 | `expired-cert` | leader | An expired certificate is not included: no node forges an invalid block |

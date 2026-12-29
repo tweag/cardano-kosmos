@@ -164,6 +164,11 @@ true (`Peras/Voting/Rules.hs:303`), as for a first bootstrap. Until certificate
 diffusion catches up, the node can satisfy VR-2 when it should not. This may be
 harmless, but no argument is written down.
 
+Seen on testnets on 2026-12-29, one restart each in `cooldown-recovery`,
+`node-restart` and `partition`: the node had the latest certificate again within
+0.1 s, 5 to 6 s before its first decision, and made no vote that the rules forbid.
+This does not cover a restart just before a round starts, or one without peers.
+
 ### G5: one vote per round depends on timing
 
 Affects S2, and through it S1. A node votes only in the first slot of a round

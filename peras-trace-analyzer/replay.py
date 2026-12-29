@@ -9,6 +9,11 @@ A node traces each decision with the inputs of the rules. This module checks
 
 An event is traced a little after what it reports, so inputs only have to agree with
 some state within TOLERANCE_S of the decision.
+
+Not every adopted block is traced: the node limits AddedToCurrentChain to 1.25 per
+second, so a node that has just caught up skips some. Switches to a fork are not
+limited. If the next traced tip extends the last one, the blocks between them may
+thus have been adopted at any time since they were forged.
 """
 from __future__ import annotations
 
@@ -32,6 +37,7 @@ def slot_of(block: str) -> int:
 class Block:
     name: str  # "hash@slot"
     prev: str  # hash
+    forged_at: float
     # The decision to include a certificate, if the block has one
     included: Optional[pt.CertInclusionDecision] = None
 
@@ -75,6 +81,11 @@ class History:
         """The values at some time within the tolerance."""
         first = max(0, bisect.bisect_right(self.times, t - TOLERANCE_S) - 1)
         return self.values[first:bisect.bisect_right(self.times, t + TOLERANCE_S)]
+
+    def next(self, t: float):
+        """The first value after those of `around`, if any."""
+        i = bisect.bisect_right(self.times, t + TOLERANCE_S)
+        return self.values[i] if i < len(self.values) else None
 
 
 @dataclasses.dataclass
@@ -136,7 +147,7 @@ class Replay:
                 included[ne.node, ev.slot] = ev
             elif isinstance(ev, pt.ForgedBlock):
                 self.blocks.by_hash[ev.block] = Block(
-                    f"{ev.block}@{ev.slot}", ev.prev, included.get((ne.node, ev.slot)))
+                    f"{ev.block}@{ev.slot}", ev.prev, ne.t, included.get((ne.node, ev.slot)))
 
     def _collect_states(self, events: List[pt.NodeEvent]) -> None:
         certs: Dict[int, Set[int]] = collections.defaultdict(set)
@@ -152,8 +163,18 @@ class Replay:
                 self.tips[ne.node].set(ne.t, ev.tip)
 
     def _chains(self, ne: pt.NodeEvent) -> List[List[Block]]:
-        chains = [self.blocks.chain(tip) for tip in self.tips[ne.node].around(ne.t)]
-        return [c for c in chains if c is not None]
+        """The chains that the node may have had selected at the time of an event."""
+        tips = self.tips[ne.node]
+        traced = [self.blocks.chain(tip) for tip in tips.around(ne.t)]
+        chains = [c for c in traced if c is not None]
+        # Adopted without a trace, see the top of this module
+        following = tips.next(ne.t)
+        after = self.blocks.chain(following) if following else None
+        for old, new in zip(traced, traced[1:] + [after]):
+            if old and new and old[0] in new:
+                chains += [new[i:] for i in range(1, new.index(old[0]))
+                           if new[i].forged_at <= ne.t + TOLERANCE_S]
+        return chains
 
     def _input(self, ne: pt.NodeEvent, name: str, got, possible: list) -> None:
         """Compare an input with those that the other traces allow, if they are known."""

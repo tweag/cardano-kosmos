@@ -94,6 +94,23 @@ class ReplayTest(unittest.TestCase):
         late = [e for e in RUN if e is not RUN[5]] + [tip(14, delay=6.3)]
         self.assertEqual(replay(*late), ([], [], []))
 
+    def test_a_block_adopted_without_a_trace(self):
+        # The limiter of the node dropped the trace of slot 14, but not of slot 25.
+        dropped = [e for e in RUN if e is not RUN[5]]
+        self.assertEqual(len(replay(*dropped)[1]), 1)
+        self.assertEqual(replay(*dropped, forged(25, 14), tip(25)), ([], [], []))
+
+    def test_a_dropped_trace_does_not_excuse_other_candidates(self):
+        dropped = [e for e in RUN[:-1] if e is not RUN[5]]
+        after = [forged(25, 14), tip(25)]
+        # A block that is on no chain of the node
+        _, inputs, _ = replay(*dropped, *after, forged(13, 5), decision(2, True, 13, seen=(1, 5, 11)))
+        self.assertIn("the candidate", inputs[0])
+        # The next tip is on a fork, which is always traced.
+        _, inputs, _ = replay(*dropped, forged(13, 5), forged(25, 13), tip(25),
+                              decision(2, True, 14, seen=(1, 5, 11)))
+        self.assertIn("the candidate", inputs[0])
+
     def test_certificates_in_blocks(self):
         # No certificate from round 2: that of round 1 is included in round 4, once.
         ok = [inclusion(42, True, 1), forged(42, 14), tip(42)]

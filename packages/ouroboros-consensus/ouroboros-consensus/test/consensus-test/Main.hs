@@ -27,6 +27,7 @@ import qualified Test.Consensus.MiniProtocol.ObjectDiffusion.Smoke (tests)
 import qualified Test.Consensus.Peras.Cert.Inclusion (tests)
 import qualified Test.Consensus.Peras.Cert.V1 (tests)
 import qualified Test.Consensus.Peras.Serialisation (tests)
+import qualified Test.Consensus.Peras.SpecConformance (tests)
 import qualified Test.Consensus.Peras.Voting.Adapter (tests)
 import qualified Test.Consensus.Peras.Voting.Rules (tests)
 import qualified Test.Consensus.Peras.Voting.V1 (tests)
@@ -78,6 +79,7 @@ tests =
     , testGroup
         "Peras"
         [ Test.Consensus.Peras.Cert.Inclusion.tests
+        , Test.Consensus.Peras.SpecConformance.tests
         , Test.Consensus.Peras.Cert.V1.tests
         , Test.Consensus.Peras.Voting.Adapter.tests
         , Test.Consensus.Peras.Voting.Rules.tests

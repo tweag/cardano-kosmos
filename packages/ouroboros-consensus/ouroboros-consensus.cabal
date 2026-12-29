@@ -19,6 +19,10 @@ data-files:
   ouroboros-consensus-cardano/cddl/**/*.cddl
   ouroboros-consensus-cardano/cddl/base.cddl
 
+extra-source-files:
+  -- embedded by the tests
+  ouroboros-consensus/test/consensus-test/data/*.json
+
 extra-doc-files:
   docs/haddocks/*.svg
   ouroboros-consensus-cardano/CHANGELOG.md
@@ -860,6 +864,16 @@ test-suite consensus-test
     Test.Consensus.Peras.Cert.Inclusion
     Test.Consensus.Peras.Cert.V1
     Test.Consensus.Peras.Serialisation
+    Test.Consensus.Peras.Spec.Block
+    Test.Consensus.Peras.Spec.Chain
+    Test.Consensus.Peras.Spec.Crypto
+    Test.Consensus.Peras.Spec.Foreign
+    Test.Consensus.Peras.Spec.Model
+    Test.Consensus.Peras.Spec.Numbering
+    Test.Consensus.Peras.Spec.Orphans
+    Test.Consensus.Peras.Spec.Params
+    Test.Consensus.Peras.Spec.Util
+    Test.Consensus.Peras.SpecConformance
     Test.Consensus.Peras.Voting.Adapter
     Test.Consensus.Peras.Voting.Rules
     Test.Consensus.Peras.Voting.V1

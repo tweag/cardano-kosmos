@@ -39,9 +39,9 @@ and as monitors over logs.
 |---|---|---|---|
 | S1 | At most one block is certified per round | design, votes and certificates (an assumption there) | `check_peras_logs.py --safety`, over the nodes of every testnet run. The vote DB raises `MultipleWinnersInRound`, but only for votes seen by one node |
 | S2 | An honest pool casts at most one vote per round | implicit; S1 depends on it | `check_peras_logs.py --safety`, as for S1 |
-| S3 | Honest nodes vote only if (VR-1A ∧ VR-1B) ∨ (VR-2A ∧ VR-2B), for a block of allowed age | CIP-140, design | Property test against a Haskell model |
+| S3 | Honest nodes vote only if (VR-1A ∧ VR-1B) ∨ (VR-2A ∧ VR-2B), for a block of allowed age | CIP-140, design | `SpecConformance`: comparison with the Agda model, from the chain to the decision. Before it, a property test against a Haskell model |
 | S4 | An accepted certificate is backed by distinct eligible seats of total weight ≥ `τ` | design, certificates | Property tests of the committee and of vote aggregation |
-| S5 | A certificate in a block of round `r` is valid, newer than the last one on chain, and from a round in `[r-A, r]` | design, block body | Forging side only (`needCert` property test, `expired-cert`). See G1 |
+| S5 | A certificate in a block of round `r` is valid, newer than the last one on chain, and from a round in `[r-A, r]` | design, block body | Forging side only (`SpecConformance`, `needCert` property test, `expired-cert`). See G1 |
 | S6 | The selected chain is the heaviest valid candidate, and the immutable tip never recedes | design, weighted chains | ChainDB state machine test, `partition` |
 | S7 | Common prefix: honest nodes never roll back more than weight `k` | CIP-140, Peras paper | None |
 | S8 | A certificate released late cannot overturn the chain after a cooldown | design, attack scenarios | None |
@@ -202,17 +202,25 @@ from scratch: `main` of `peras-design` has none for these.
 
 ### 4. Connect the specification to the Haskell code
 
-The property test of the voting rules compares the code with a model written in
-Haskell next to it, which mirrors it closely. A misreading shared by both passes.
-Replace the model with an executable version of the formal specification:
+Done for the voting and inclusion rules: `Test.Consensus.Peras.SpecConformance` in
+the tests of `ouroboros-consensus` compares each rule with the executable model of
+peras-design#249, which is translated from Agda. It starts from a chain, so it also
+covers how the inputs of the rules are computed (`Peras/Voting/View.hs`), which no
+test did before. CI runs it.
 
-- Use `Model.agda` of peras-design#249, which has the voting rules of the code.
-- Compare the voting and inclusion rules first, as pure functions. Vote
-  aggregation and chain selection come next.
+`scripts/vendor-peras-spec.sh` copies the model from a checkout of `peras-design`.
+Run it again when the model changes.
+
+The test stays within assumptions that are listed at the top of the module. Two of
+them are differences that are still open: the lower bound for the arrival of a
+certificate (G6), and certificates in rounds 0 and 1.
+
+To do:
+
+- Compare vote aggregation and chain selection.
 - The external runner of `peras-design` can test a whole node later. It pushes
   whole chains and votes slot by slot, so it needs an adapter to the
   mini-protocols.
-- The executable model is the reference. Properties are proved about it directly.
 
 ### 5. Simulate several nodes with an adversary
 

@@ -21,6 +21,7 @@ Sources of the properties:
 | Property | Script | Source |
 |---|---|---|
 | At most one block is certified per round, and a seat votes for at most one block per round, over all nodes | `check_peras_logs.py --safety`, run by CI and after every script | S1 and S2 of the [verification plan](peras-verification-plan.md) |
+| Votes and included certificates follow from the rules, evaluated again on inputs that agree with the other traces | `check_peras_logs.py --safety` (`replay.py`) | S3 and S5 of the verification plan |
 | Eligible pools vote, votes reach every node, a quorum makes one certificate per round, which reaches every node | `check_peras_logs.py`, run by CI and by the leader scripts | CIP-140, voting |
 | Without a quorum, a forger includes the latest certificate, once | `cert-inclusion` | CIP-140, block creation |
 | A node with the kill switch on makes no votes and includes no certificates | `killswitch`, `killswitch-cert-inclusion` | M1.4 |

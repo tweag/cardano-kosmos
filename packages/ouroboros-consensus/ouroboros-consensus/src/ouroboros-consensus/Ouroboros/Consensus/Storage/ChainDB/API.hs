@@ -730,6 +730,7 @@ newtype PerasVotingViewHandle m blk
           )
       )
 
+-- | Evaluate the voting rules, and also return the view they were evaluated on.
 isPerasVotingAllowedWithHandle ::
   (IsPerasCert (WithArrivalTime (ValidatedPerasCert blk)) blk, MonadSTM m) =>
   PerasVotingViewHandle m blk ->
@@ -738,10 +739,12 @@ isPerasVotingAllowedWithHandle ::
     m
     ( Either
         PerasVotingViewError
-        (PerasVotingRulesDecision blk)
+        ( PerasVotingView (WithArrivalTime (ValidatedPerasCert blk)) blk
+        , PerasVotingRulesDecision blk
+        )
     )
 isPerasVotingAllowedWithHandle (PerasVotingViewHandle getPerasVotingView) =
-  fmap (fmap isPerasVotingAllowed) . getPerasVotingView
+  fmap (fmap (\view -> (view, isPerasVotingAllowed view))) . getPerasVotingView
 
 -- | Errors that can occur when constructing a Peras certificate inclusion view.
 data PerasCertInclusionViewError
@@ -761,7 +764,8 @@ newtype PerasCertInclusionViewHandle m blk
           )
       )
 
--- | Query the Peras certificate inclusion rules via STM.
+-- | Query the Peras certificate inclusion rules via STM, and also return the view
+-- they were evaluated on.
 needCertWithHandle ::
   MonadSTM m =>
   PerasCertInclusionViewHandle m blk ->
@@ -770,10 +774,14 @@ needCertWithHandle ::
     m
     ( Either
         PerasCertInclusionViewError
-        (Maybe (PerasCertInclusionRulesDecision (WithArrivalTime (ValidatedPerasCert blk))))
+        ( Maybe
+            ( PerasCertInclusionView (WithArrivalTime (ValidatedPerasCert blk)) blk
+            , PerasCertInclusionRulesDecision (WithArrivalTime (ValidatedPerasCert blk))
+            )
+        )
     )
 needCertWithHandle (PerasCertInclusionViewHandle getPerasCertInclusionView) =
-  fmap (fmap (fmap needCert)) . getPerasCertInclusionView
+  fmap (fmap (fmap (\view -> (view, needCert view)))) . getPerasCertInclusionView
 
 {-------------------------------------------------------------------------------
   Serialised block/header with its point

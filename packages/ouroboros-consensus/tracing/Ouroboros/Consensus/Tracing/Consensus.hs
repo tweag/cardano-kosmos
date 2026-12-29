@@ -107,6 +107,10 @@ import Ouroboros.Consensus.Tracing.ConsensusStartupException ()
 import Ouroboros.Consensus.Tracing.ConvertTxId (ConvertTxId (..))
 import Ouroboros.Consensus.Tracing.Formatting ()
 import Ouroboros.Consensus.Tracing.KESInfo (HasKESInfo (..))
+import Ouroboros.Consensus.Tracing.Peras
+  ( perasCertInclusionViewToJSON
+  , perasVotingViewToJSON
+  )
 import Ouroboros.Consensus.Tracing.Render
 import Ouroboros.Consensus.Util.Enclose
 import Ouroboros.Consensus.Util.TimeBoundedLoop (DoneType (EndReached, TimeoutReached))
@@ -3102,7 +3106,10 @@ instance MetaTrace (TraceObjectDiffusionOutbound PerasVoteId object) where
 --------------------------------------------------------------------------------
 
 instance
-  Show (PerasCert blk) =>
+  ( ConvertRawHash blk
+  , IsPerasCert (PerasCert blk) blk
+  , Show (PerasCert blk)
+  ) =>
   LogFormatting (TracePerasCertInclusionEvent blk)
   where
   forMachine _dtal = \case
@@ -3111,11 +3118,12 @@ instance
         [ "kind" .= String "TracePerasCertInclusionNoCertToInclude"
         , "slot" .= unSlotNo slotNo
         ]
-    TracePerasCertInclusionRulesDecision slotNo roundNo decision ->
+    TracePerasCertInclusionRulesDecision slotNo roundNo view decision ->
       mconcat
         [ "kind" .= String "TracePerasCertInclusionRulesDecision"
         , "slot" .= unSlotNo slotNo
         , "round" .= unPerasRoundNo roundNo
+        , "view" .= perasCertInclusionViewToJSON view
         , "decision" .= String (showT decision)
         ]
     TracePerasCertInclusionPerasNotEnabledInEraAtSlot slotNo ->
@@ -3144,7 +3152,7 @@ instance
     TracePerasCertInclusionNoCertToInclude slotNo ->
       "No Peras certificate available to include in slot "
         <> showT (unSlotNo slotNo)
-    TracePerasCertInclusionRulesDecision slotNo roundNo decision ->
+    TracePerasCertInclusionRulesDecision slotNo roundNo _view decision ->
       "Peras certificate inclusion rules decided "
         <> showT decision
         <> " in slot "
@@ -3166,7 +3174,7 @@ instance
         <> showT (unSlotNo slotNo)
         <> ": "
         <> showT err
-  asMetrics (TracePerasCertInclusionRulesDecision _slotNo _roundNo decision) =
+  asMetrics (TracePerasCertInclusionRulesDecision _slotNo _roundNo _view decision) =
     case decision of
       Peras.IncludeCert{} ->
         [ CounterM "perasIncludeCertDecision" (Just 1) ]
@@ -3234,7 +3242,9 @@ instance MetaTrace (TracePerasCertInclusionEvent blk) where
 --------------------------------------------------------------------------------
 
 instance
-  ( StandardHash blk
+  ( ConvertRawHash blk
+  , IsPerasCert (PerasCert blk) blk
+  , StandardHash blk
   , Show (PerasVote blk)
   , Show (PerasCert blk)
   ) =>
@@ -3252,10 +3262,11 @@ instance
         [ "kind" .= String "TracePerasVotingNotAVoterInRound"
         , "round" .= unPerasRoundNo roundNo
         ]
-    TracePerasVotingRulesDecision roundNo decision ->
+    TracePerasVotingRulesDecision roundNo view decision ->
       mconcat
         [ "kind" .= String "TracePerasVotingRulesDecision"
         , "round" .= unPerasRoundNo roundNo
+        , "view" .= perasVotingViewToJSON view
         , "decision" .= String (showT decision)
         ]
     TracePerasVotingForgedVote roundNo vote ->
@@ -3306,7 +3317,7 @@ instance
         <> ")"
     TracePerasVotingNotAVoterInRound roundNo ->
       "Not a voter in Peras round " <> showT (unPerasRoundNo roundNo)
-    TracePerasVotingRulesDecision roundNo decision ->
+    TracePerasVotingRulesDecision roundNo _view decision ->
       "Peras voting rules decided "
         <> showT decision
         <> " in round "
@@ -3338,7 +3349,7 @@ instance
     TracePerasVotingPerasNotEnabledByNode ->
       "Peras is not enabled by this node"
 
-  asMetrics (TracePerasVotingRulesDecision _ decision) =
+  asMetrics (TracePerasVotingRulesDecision _ _ decision) =
     case decision of
       Peras.Vote{} -> [CounterM "perasVotedForBlock" (Just 1)]
       Peras.NoVote{} -> [CounterM "perasNotVotedForBlock" (Just 1)]

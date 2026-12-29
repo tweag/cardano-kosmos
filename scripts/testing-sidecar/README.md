@@ -19,8 +19,9 @@ With `--no-tui`, the testnet stops when the script ends and the exit code is
 the script's outcome: 0 PASS, 1 FAIL, 2 ERROR, 3 INCONCLUSIVE.
 
 A script that passes, or is inconclusive, still fails if the traces of all nodes
-together violate a safety property: two certified blocks in a round, or two votes
-of a seat in a round (`check_peras_logs.py --safety`).
+together violate a safety property (`check_peras_logs.py --safety`): two certified
+blocks in a round, two votes of a seat in a round, or a decision to vote or to
+include a certificate that does not follow from the rules.
 
 A script can also run against a testnet that is already up, from another
 `nix develop` shell:

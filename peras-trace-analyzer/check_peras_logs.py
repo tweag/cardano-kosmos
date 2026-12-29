@@ -15,8 +15,9 @@ not yet recovered from) or the timeout expires, so it can run next to a live
 testnet.
 
 With --safety only the safety properties are checked: at most one certified block
-per round, and at most one vote per seat and round, over all nodes. These hold in
-every scenario, also when the other checks do not apply.
+per round, and at most one vote per seat and round, over all nodes; and that the
+decisions to vote and to include certificates follow from the rules (replay.py).
+These hold in every scenario, also when the other checks do not apply.
 
 With --no-cooldown options script do not perform checks for cooldowns tests, because running
 those tests requires introduction of the failure state.
@@ -27,6 +28,7 @@ import argparse, collections, json, os, re, sys, time
 from fractions import Fraction as F
 
 import peras_tracer as pt
+from replay import Replay
 from safety import Safety, describe
 
 PASS, FAIL, WARN, PENDING = "PASS", "FAIL", "WARN", "PENDING"
@@ -42,6 +44,7 @@ class Run:
         self.root = root
         self.nodes = {}
         self.safety = Safety()
+        events = []
         tracer = pt.PerasTracer()
         for src in pt.filesystem_sources(root):
             tracer.add_source(src)
@@ -52,6 +55,8 @@ class Run:
                 self.nodes[ne.node] = nd
             self._apply_event(nd, ne)
             self.safety.add(ne)
+            events.append(ne)
+        self.replay = Replay(events)
 
     @staticmethod
     def _new_node_state(port: str) -> dict:
@@ -291,7 +296,31 @@ def test_traces_readable(run, add_report):
     add_report("votes and certificates are readable", FAIL if n else PASS,
         f"{n} events without a readable block: S1 and S2 did not see them" if n else "all of them")
 
-SAFETY_CHECKS = [test_one_cert_per_round, test_one_vote_per_seat, test_traces_readable]
+def replay_check(name, problems_of, counters):
+    def check(run, add_report):
+        r = run.replay
+        problems, n = problems_of(r), sum(r.checked[c] for c in counters)
+        detail = "; ".join(f"{r.checked[c]} {c}" for c in counters)
+        add_report(name, FAIL if problems else (PASS if n else PENDING),
+            f"{len(problems)} problems: " + "; ".join(map(str, problems[:4])) if problems else detail)
+    return check
+
+# S3 and S5: the decisions of the nodes follow from the rules, see replay.py
+test_decisions_follow_rules = replay_check("S3: decisions follow from the rules",
+    lambda r: r.decisions, ["voting decisions", "inclusion decisions"])
+test_inputs_match_traces = replay_check("S3: the inputs of the rules match the other traces",
+    lambda r: r.inputs, ["inputs", "inputs that could not be checked"])
+test_certs_in_blocks = replay_check("S5: certificates in blocks are new and not expired",
+    # A run without a cooldown has no such blocks.
+    lambda r: r.certs_in_blocks, ["inclusion decisions", "blocks with a certificate"])
+
+def test_params_agree(run, add_report):
+    r = run.replay
+    add_report("nodes agree on the parameters of Peras", FAIL if len(r.params) > 1 else (PASS if r.params else PENDING),
+        "; ".join(sorted(r.params)) if r.params else f"{r.without_view} decisions without their inputs, from an older node")
+
+SAFETY_CHECKS = [test_one_cert_per_round, test_one_vote_per_seat, test_traces_readable,
+    test_decisions_follow_rules, test_inputs_match_traces, test_certs_in_blocks, test_params_agree]
 
 def checks(run, test_list):
     out = []

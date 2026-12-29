@@ -58,7 +58,7 @@ data LatestCertSeenView cert
   , lcsCertRound :: !PerasRoundNo
   -- ^ Round number of the latest certificate seen by the voter
   }
-  deriving Show
+  deriving (Eq, Generic, Show, NoThunks)
 
 -- | View of the latest certificate present in our preferred chain
 data LatestCertOnChainView cert
@@ -66,7 +66,7 @@ data LatestCertOnChainView cert
   { lcocRoundNo :: !PerasRoundNo
   -- ^ Round number of the latest certificate present in our preferred chain
   }
-  deriving Show
+  deriving (Eq, Generic, Show, NoThunks)
 
 -- | Interface needed to evaluate the Peras cert inclusion rules
 data PerasCertInclusionView cert blk = PerasCertInclusionView
@@ -81,7 +81,7 @@ data PerasCertInclusionView cert blk = PerasCertInclusionView
   , certIds :: !(Set PerasRoundNo)
   -- ^ A snapshot of the certificates we have in our database
   }
-  deriving Show
+  deriving (Eq, Generic, Show, NoThunks)
 
 -- | Construct a 'PerasCertInclusionView' from the given inputs.
 --

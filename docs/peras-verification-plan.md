@@ -39,9 +39,9 @@ and as monitors over logs.
 |---|---|---|---|
 | S1 | At most one block is certified per round | design, votes and certificates (an assumption there) | `check_peras_logs.py --safety`, over the nodes of every testnet run. The vote DB raises `MultipleWinnersInRound`, but only for votes seen by one node |
 | S2 | An honest pool casts at most one vote per round | implicit; S1 depends on it | `check_peras_logs.py --safety`, as for S1 |
-| S3 | Honest nodes vote only if (VR-1A ∧ VR-1B) ∨ (VR-2A ∧ VR-2B), for a block of allowed age | CIP-140, design | `SpecConformance`: comparison with the Agda model, from the chain to the decision. Before it, a property test against a Haskell model |
+| S3 | Honest nodes vote only if (VR-1A ∧ VR-1B) ∨ (VR-2A ∧ VR-2B), for a block of allowed age | CIP-140, design | `SpecConformance`: comparison with the Agda model, from the chain to the decision. Before it, a property test against a Haskell model. On testnets, `replay.py` evaluates every decision again |
 | S4 | An accepted certificate is backed by distinct eligible seats of total weight ≥ `τ` | design, certificates | Property tests of the committee and of vote aggregation |
-| S5 | A certificate in a block of round `r` is valid, newer than the last one on chain, and from a round in `[r-A, r]` | design, block body | Forging side only (`SpecConformance`, `needCert` property test, `expired-cert`). See G1 |
+| S5 | A certificate in a block of round `r` is valid, newer than the last one on chain, and from a round in `[r-A, r]` | design, block body | Forging side only (`SpecConformance`, `needCert` property test, `expired-cert`, `replay.py` for the blocks of testnets). See G1 |
 | S6 | The selected chain is the heaviest valid candidate, and the immutable tip never recedes | design, weighted chains | ChainDB state machine test, `partition` |
 | S7 | Common prefix: honest nodes never roll back more than weight `k` | CIP-140, Peras paper | None |
 | S8 | A certificate released late cannot overturn the chain after a cooldown | design, attack scenarios | None |
@@ -164,6 +164,15 @@ accepts a certificate that arrives before its round starts.
 others from environment variables. Every property above assumes that all nodes
 use the same values. The testnet needs the override, mainnet must not have it.
 
+### G8: the voting deadline of an era transition underflows in short epochs
+
+Not about Peras, but it affects its testnets. `votingDeadline`
+(`ouroboros-consensus-cardano/.../Shelley/Ledger/Ledger.hs`) is the start of the next
+epoch minus two stability windows. With the testnet's `epochLength = 720`, `k = 10`
+and `f = 0.05`, that is 720 - 1200 in the first epoch. A node built with the cabal flag
+`asserts` crashes there. Without it, the number wraps around and is larger than any
+slot. Mainnet is not affected: an epoch has 432000 slots, two windows 259200.
+
 ## Plan
 
 ### 1. Settle the specification
@@ -231,11 +240,16 @@ votes, vote splitting and late certificates.
 
 ### 6. Check testnet logs against the model
 
-Extend `peras-trace-analyzer/check_peras_logs.py` to:
+Done: `check_peras_logs.py --safety`, after every scripted run and in CI.
 
-- check S1 and S2 across all nodes (done), and S5 for every block;
-- replay each node's decisions through the executable specification (S3);
-- compare the measured diffusion delay with `Δ`, the assumption behind L1.
+- S1 and S2 are checked across all nodes.
+- S3 and S5: a node traces the inputs of each decision, in the field `view`.
+  `replay.py` evaluates the rules again on them, and compares the inputs with what
+  the other traces say about the chain and the certificates of the node.
+- The rules in `rules.py` are tested against results of the Agda model.
+- The nodes have to agree on the parameters of Peras, which are traced as well (G7).
+
+To do: compare the measured diffusion delay with `Δ`, the assumption behind L1.
 
 ## Existing formal work
 

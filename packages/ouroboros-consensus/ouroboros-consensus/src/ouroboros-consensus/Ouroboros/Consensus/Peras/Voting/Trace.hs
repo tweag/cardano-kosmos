@@ -17,10 +17,12 @@ import Ouroboros.Consensus.Block
   , PerasVote
   , SlotNo
   , StandardHash
+  , ValidatedPerasCert
   , ValidatedPerasVote
   )
 import Ouroboros.Consensus.BlockchainTime (WithArrivalTime)
 import Ouroboros.Consensus.Peras.Voting.Rules (PerasVotingRulesDecision)
+import Ouroboros.Consensus.Peras.Voting.View (PerasVotingView)
 import Ouroboros.Consensus.Storage.ChainDB
   ( AddPerasCertChainSelOutcome
   , AddPerasVoteResult
@@ -43,6 +45,8 @@ data TracePerasVoteForgingEvent blk
     TracePerasVotingRulesDecision
       -- | The current round number
       PerasRoundNo
+      -- | What the decision is based on
+      (PerasVotingView (WithArrivalTime (ValidatedPerasCert blk)) blk)
       -- | The reason to forge or not forge a vote
       (PerasVotingRulesDecision blk)
   | -- | We forged a vote for the current round

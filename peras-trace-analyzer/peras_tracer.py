@@ -162,6 +162,7 @@ class VoteRulesDecision(PerasEvent):
     round: int
     decision: str
     is_vote: bool
+    view: Optional[dict] = dataclasses.field(default=None, hash=False)  # the inputs of the rules
 
 
 @dataclasses.dataclass(frozen=True)
@@ -225,6 +226,22 @@ class CertInclusionDecision(PerasEvent):
     slot: int
     round: int
     decision: str
+    view: Optional[dict] = dataclasses.field(default=None, hash=False)  # the inputs of the rules
+
+    @property
+    def included(self) -> bool:
+        return self.decision.startswith("IncludeCert")
+
+
+@dataclasses.dataclass(frozen=True)
+class NodeStarted(PerasEvent):
+    """The node process has started: what it kept in memory is gone."""
+
+
+@dataclasses.dataclass(frozen=True)
+class ChainTip(PerasEvent):
+    """The node selected a chain with this tip."""
+    tip: str  # "hash@slot"
 
 
 class FileTracer:
@@ -329,7 +346,7 @@ def _parse_forged_block(x: dict) -> Optional[PerasEvent]:
 
 def _parse_vote_rules_decision(x: dict) -> Optional[PerasEvent]:
     dec = x["decision"]
-    return VoteRulesDecision(round=int(x["round"]), decision=dec, is_vote=str(dec).startswith("Vote"))
+    return VoteRulesDecision(round=int(x["round"]), decision=dec, is_vote=str(dec).startswith("Vote"), view=x.get("view"))
 
 
 def _parse_not_a_voter_in_round(x: dict) -> Optional[PerasEvent]:
@@ -389,13 +406,14 @@ def _parse_remote_message(proto: str, way: str) -> Callable[[dict], Optional[Per
 
 
 def _parse_cert_inclusion_rules_decision(x: dict) -> Optional[PerasEvent]:
-    dec = str(x.get("decision", ""))
-    if not dec.startswith("IncludeCert"):
-        return None
-    return CertInclusionDecision(slot=int(x["slot"]), round=int(x["round"]), decision=dec)
+    return CertInclusionDecision(
+        slot=int(x["slot"]), round=int(x["round"]), decision=str(x.get("decision", "")), view=x.get("view"))
 
 
 _EVENT_PARSERS_EXACT: Dict[str, Callable[[dict], Optional[PerasEvent]]] = {
+    "Startup.DiffusionInit.CreatedLocalSocket": lambda _: NodeStarted(),
+    "ChainDB.AddBlockEvent.AddedToCurrentChain": lambda x: ChainTip(x["newtip"]),
+    "ChainDB.AddBlockEvent.SwitchedToAFork": lambda x: ChainTip(x["newtip"]),
     "Forge.Loop.ForgedBlock": _parse_forged_block,
     "Peras.Vote.Forging.CantReadEnv": lambda _: CantReadEnv(),
     # A node given no Peras credentials (the big PR since the PerasVoteForging interface).

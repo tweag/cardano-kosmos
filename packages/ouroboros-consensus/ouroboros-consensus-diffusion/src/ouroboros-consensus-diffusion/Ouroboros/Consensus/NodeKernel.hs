@@ -1290,8 +1290,8 @@ perasCertInclusionCheck certInclusionTracer chainDB currentSlot = do
               pure (Nothing, TracePerasCertInclusionError currentSlot err)
             Right Nothing -> do
               pure (Nothing, TracePerasCertInclusionNoCertToInclude currentSlot)
-            Right (Just decision) -> do
-              let tr = TracePerasCertInclusionRulesDecision currentSlot currentRoundNo decision
+            Right (Just (view, decision)) -> do
+              let tr = TracePerasCertInclusionRulesDecision currentSlot currentRoundNo view decision
               case decision of
                 DoNotIncludeCert _evidence ->
                   pure (Nothing, tr)
@@ -1352,8 +1352,8 @@ perasVoteForgingController
           Left err -> do
             tell [TracePerasVotingViewError roundNo err]
             hoistMaybe Nothing
-          Right decision -> do
-            tell [TracePerasVotingRulesDecision roundNo decision]
+          Right (view, decision) -> do
+            tell [TracePerasVotingRulesDecision roundNo view decision]
             case decision of
               NoVote _evidence -> do
                 hoistMaybe Nothing

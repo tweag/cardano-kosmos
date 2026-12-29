@@ -13,7 +13,10 @@ import NoThunks.Class (NoThunks)
 import Ouroboros.Consensus.Block.Abstract (SlotNo)
 import Ouroboros.Consensus.Block.SupportsPeras (PerasCert, ValidatedPerasCert)
 import Ouroboros.Consensus.BlockchainTime.WallClock.Types (WithArrivalTime)
-import Ouroboros.Consensus.Peras.Cert.Inclusion (PerasCertInclusionRulesDecision)
+import Ouroboros.Consensus.Peras.Cert.Inclusion
+  ( PerasCertInclusionRulesDecision
+  , PerasCertInclusionView
+  )
 import Ouroboros.Consensus.Peras.Types (PerasRoundNo)
 import Ouroboros.Consensus.Storage.ChainDB.API (PerasCertInclusionViewError)
 
@@ -29,6 +32,8 @@ data TracePerasCertInclusionEvent blk
       SlotNo
       -- | The current round number
       PerasRoundNo
+      -- | What the decision is based on
+      (PerasCertInclusionView (WithArrivalTime (ValidatedPerasCert blk)) blk)
       -- | The reason to include or not include a certificate
       (PerasCertInclusionRulesDecision (WithArrivalTime (ValidatedPerasCert blk)))
   | -- | Peras is not enabled for the era containing the current slot

@@ -206,7 +206,7 @@ data LatestCertSeenView cert
   , lcsCandidateBlockExtendsCert :: !Bool
   -- ^ Does the candidate block extend the one boosted by this certificate?
   }
-  deriving Show
+  deriving (Eq, Generic, Show, NoThunks)
 
 data PerasCandidateAge
   = PerasCandidateTooYoung
@@ -256,6 +256,14 @@ data PerasVotingView cert blk = PerasVotingView
   -- ^ Peras protocol parameters
   , currRoundNo :: !PerasRoundNo
   -- ^ The current Peras round number
+  , currRoundStartSlot :: !SlotNo
+  -- ^ Starting slot number of the current round.
+  --
+  -- NOTE: like 'candidateMaxSlots', this is not used by the voting rules, which
+  -- only look at 'pcCandidateAge'. It is needed to understand their decision from
+  -- the traces.
+  , candidateMaxSlots :: !PerasBlockMaxSlots
+  -- ^ Maximum age for a block to be voted on in the current round
   , latestCertSeen :: !(WithOrigin (LatestCertSeenView cert))
   -- ^ The most recent certificate seen by the voter
   , latestCertOnChainRound :: !(WithOrigin PerasRoundNo)
@@ -269,7 +277,7 @@ data PerasVotingView cert blk = PerasVotingView
   -- If the candidate is too young or too old, we want to process that information
   -- in the voting rules, rather than failing to construct the voting view.
   }
-  deriving Show
+  deriving (Eq, Generic, Show, NoThunks)
 
 -- | Construct a 'PerasVotingView'.
 --
@@ -301,10 +309,14 @@ mkPerasVotingView
   latestCertOnChainRound
   chainAtCandidateBlock = do
     latestCertSeenView <- traverse mkLatestCertSeenView latestCertSeen
+    currRoundStartSlot <- perasRoundStart currRoundNo
+    candidateMaxSlots <- perasBlockMaxSlots currRoundNo
     pure $
       PerasVotingView
         { perasParams = perasParams
         , currRoundNo = currRoundNo
+        , currRoundStartSlot = currRoundStartSlot
+        , candidateMaxSlots = candidateMaxSlots
         , latestCertSeen = latestCertSeenView
         , latestCertOnChainRound = latestCertOnChainRound
         , candidateBlock = candidateBlock

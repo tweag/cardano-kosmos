@@ -34,3 +34,4 @@ for module in Block Chain Crypto Numbering Util Conformance/Model Conformance/Pa
   } > "$out"
 done
 echo "vendored $commit"
+echo "Now run peras-trace-analyzer/spec-vectors/generate.sh"

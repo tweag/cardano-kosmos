@@ -116,6 +116,27 @@ it. These blocks are accepted, and the design rejects them:
 The tests fail once such a block is rejected, so that they are updated with the rule.
 Honest nodes do not make such blocks: `replay.py` checks this on every testnet run.
 
+The gap is also upstream, as of 2026-12-29:
+
+- At the tip of the [stack of PRs](https://github.com/IntersectMBO/ouroboros-consensus/stack/2570)
+  (`object_diffusion/gsm`, `d188b52`) the function is the same. `perasCertMaxRounds` is
+  only used to decide what to include, never to validate a block.
+- [#2577](https://github.com/IntersectMBO/ouroboros-consensus/pull/2577) stops
+  resolving rounds of the next epoch, and nothing else.
+- The work in progress that moves the validation to the ledger
+  ([cardano-peras#152](https://github.com/tweag/cardano-peras/issues/152)) mirrors the
+  function, so it has the same gap.
+
+In effect a certificate can be from the epoch of the block or the one before. On
+mainnet that is up to 9600 rounds, while `A` is 484.
+
+An expired certificate may be more than wasted space. `K` is longer than `A` by a
+common prefix window, so that all nodes agree on the latest certificate on chain
+when they resume voting (VR-2B). A certificate that was withheld and is included
+later than `A` rounds changes that round without this window. This follows from the
+design, it was not tried out. A certificate of a later round than the block is no
+concern in practice: it would need the votes of honest nodes before that round.
+
 To do: decide whether the design or the code is right.
 
 ### G2: votes and certificates are accepted without checking block age or future rounds

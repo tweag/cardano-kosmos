@@ -14,6 +14,10 @@ every --poll seconds until none is PENDING (e.g. cooldown not yet entered or
 not yet recovered from) or the timeout expires, so it can run next to a live
 testnet.
 
+With --safety only the safety properties are checked: at most one certified block
+per round, and at most one vote per seat and round, over all nodes. These hold in
+every scenario, also when the other checks do not apply.
+
 With --no-cooldown options script do not perform checks for cooldowns tests, because running
 those tests requires introduction of the failure state.
 
@@ -23,6 +27,7 @@ import argparse, collections, json, os, re, sys, time
 from fractions import Fraction as F
 
 import peras_tracer as pt
+from safety import Safety, describe
 
 PASS, FAIL, WARN, PENDING = "PASS", "FAIL", "WARN", "PENDING"
 
@@ -36,6 +41,7 @@ class Run:
     def __init__(self, root):
         self.root = root
         self.nodes = {}
+        self.safety = Safety()
         tracer = pt.PerasTracer()
         for src in pt.filesystem_sources(root):
             tracer.add_source(src)
@@ -45,6 +51,7 @@ class Run:
                 nd = self._new_node_state(ne.port)
                 self.nodes[ne.node] = nd
             self._apply_event(nd, ne)
+            self.safety.add(ne)
 
     @staticmethod
     def _new_node_state(port: str) -> dict:
@@ -263,6 +270,29 @@ def test_cooldown_and_recovery(run, add_report):
         else:
             add_report("cooldown recovery", PASS, ", ".join(f"node{n}: r{a} -> r{b}" for n, a, b in rec))
 
+# S1. at most one certified block per round
+def test_one_cert_per_round(run, add_report):
+    s = run.safety
+    bad = s.conflicting_certs()
+    add_report("S1: at most one certified block per round", FAIL if bad else (PASS if s.certs else PENDING),
+        "; ".join(f"round {r}: {describe(b)}" for r, b in bad) if bad
+        else f"{len(s.certs)} rounds with a certificate, compared across {len(run.nodes)} nodes")
+
+# S2. at most one vote per seat and round
+def test_one_vote_per_seat(run, add_report):
+    s = run.safety
+    bad = s.conflicting_votes()
+    add_report("S2: at most one vote per seat and round", FAIL if bad else (PASS if s.votes else PENDING),
+        "; ".join(f"round {r}, seat {seat}: {describe(b)}" for (r, seat), b in bad) if bad
+        else f"{len(s.votes)} votes, compared across {len(run.nodes)} nodes")
+
+def test_traces_readable(run, add_report):
+    n = run.safety.unreadable
+    add_report("votes and certificates are readable", FAIL if n else PASS,
+        f"{n} events without a readable block: S1 and S2 did not see them" if n else "all of them")
+
+SAFETY_CHECKS = [test_one_cert_per_round, test_one_vote_per_seat, test_traces_readable]
+
 def checks(run, test_list):
     out = []
 
@@ -381,6 +411,7 @@ def main():
     ap.add_argument("results", nargs="?", default=os.path.join(here, "devnet-env"))
     ap.add_argument("--wait", type=float, default=0, help="keep re-checking up to this many seconds")
     ap.add_argument("--poll", type=float, default=15)
+    ap.add_argument("--safety", action="store_true", help="only check the safety properties")
     ap.add_argument("--no-cooldown", action="store_true", help="skip cooldown checks")
     a = ap.parse_args()
     deadline = time.time() + a.wait
@@ -393,7 +424,14 @@ def main():
         # , test_cert_generated_at_quorum
         , test_no_second_generation
         , test_certs_reach_certdb
-        ]
+        ] + SAFETY_CHECKS
+    if a.safety:
+        run = Run(a.results)
+        out = []
+        for test in SAFETY_CHECKS:
+            test(run, lambda *r: out.append(r))
+        report(out)
+        sys.exit(1 if any(c[1] == FAIL for c in out) else 0)
     if not a.no_cooldown:
         check_list.append(test_cooldown_and_recovery)
     while True:

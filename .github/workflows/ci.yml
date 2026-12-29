@@ -22,6 +22,12 @@ jobs:
           fetch-depth: 0
       - run: scripts/dude check --base origin/${{ github.base_ref }}
 
+  trace-analyzer:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: python3 -m unittest discover -s peras-trace-analyzer
+
   nickel:
     # Scenarios and scripts that no other job runs would otherwise break
     # unnoticed.

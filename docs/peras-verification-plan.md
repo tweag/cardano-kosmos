@@ -37,8 +37,8 @@ and as monitors over logs.
 
 | ID | Property | Source | Evidence today |
 |---|---|---|---|
-| S1 | At most one block is certified per round | design, votes and certificates (an assumption there) | None. The vote DB raises `MultipleWinnersInRound`, but only for votes seen by one node |
-| S2 | An honest pool casts at most one vote per round | implicit; S1 depends on it | None |
+| S1 | At most one block is certified per round | design, votes and certificates (an assumption there) | `check_peras_logs.py --safety`, over the nodes of every testnet run. The vote DB raises `MultipleWinnersInRound`, but only for votes seen by one node |
+| S2 | An honest pool casts at most one vote per round | implicit; S1 depends on it | `check_peras_logs.py --safety`, as for S1 |
 | S3 | Honest nodes vote only if (VR-1A ∧ VR-1B) ∨ (VR-2A ∧ VR-2B), for a block of allowed age | CIP-140, design | Property test against a Haskell model |
 | S4 | An accepted certificate is backed by distinct eligible seats of total weight ≥ `τ` | design, certificates | Property tests of the committee and of vote aggregation |
 | S5 | A certificate in a block of round `r` is valid, newer than the last one on chain, and from a round in `[r-A, r]` | design, block body | Forging side only (`needCert` property test, `expired-cert`). See G1 |
@@ -225,7 +225,7 @@ votes, vote splitting and late certificates.
 
 Extend `peras-trace-analyzer/check_peras_logs.py` to:
 
-- check S1 and S2 across all nodes, and S5 for every block;
+- check S1 and S2 across all nodes (done), and S5 for every block;
 - replay each node's decisions through the executable specification (S3);
 - compare the measured diffusion delay with `Δ`, the assumption behind L1.
 

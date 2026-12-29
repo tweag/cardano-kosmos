@@ -68,6 +68,13 @@ class Runner:
             if outcome != PASS:
                 self.say(f"  {outcome}: {entry['detail']}")
                 break
+        if outcome in (PASS, INCONCLUSIVE):
+            # Whatever the script did to the testnet, safety must hold.
+            violation = self.safety_violation()
+            self.report.append({"what": "safety properties", "outcome": FAIL if violation else PASS,
+                                "detail": violation or ""})
+            if violation:
+                outcome, detail = FAIL, violation
         self.say(f"{outcome} {detail}".rstrip())
         return {"script": script["name"], "outcome": outcome, "detail": detail,
                 "marks": {k: v - self.t0 for k, v in self.marks.items()},
@@ -252,6 +259,13 @@ class Runner:
             listing = ", ".join(f"{ns} x{c}" for ns, c in sorted(seen.items())) or "nothing"
             out.append(f"\n    {n.name} traced under {prefix}: {listing}")
         return "".join(out[:6])
+
+    def safety_violation(self):
+        """What the safety checks over all nodes report, or None if they hold."""
+        proc = subprocess.run(
+            [sys.executable, os.path.join(REPO, "peras-trace-analyzer", "check_peras_logs.py"),
+             self.net.dir, "--safety"], capture_output=True, text=True)
+        return None if proc.returncode == 0 else (proc.stdout + proc.stderr).strip()
 
     def _checks_pass(self, arg):
         ignore = (arg or {}).get("ignore", []) if isinstance(arg, dict) else []

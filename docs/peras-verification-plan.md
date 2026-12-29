@@ -106,8 +106,17 @@ chain. An older certificate is accepted and absorbed with `max`
 - The design relies on increasing rounds to limit an adversary to about one
   certificate per round on chain. That limit does not hold.
 
-To do: decide whether the design or the code is right, then test a block with an
-expired certificate and one with a repeated certificate.
+`Test.Consensus.Peras.Cert.InBlock`, in the tests of `ouroboros-consensus`, confirms
+it. These blocks are accepted, and the design rejects them:
+
+- with a certificate older than `A` rounds,
+- with the certificate that is already on chain, or an older one,
+- with a certificate of a later round than the block.
+
+The tests fail once such a block is rejected, so that they are updated with the rule.
+Honest nodes do not make such blocks: `replay.py` checks this on every testnet run.
+
+To do: decide whether the design or the code is right.
 
 ### G2: votes and certificates are accepted without checking block age or future rounds
 
@@ -349,6 +358,8 @@ Open points:
 
 ## Next steps
 
-1. G1: decide which side is right and add the two block tests.
-2. G6: choose the normative rules.
+1. G1: decide which side is right. If it is the design, check the round of the
+   certificate in `extractAndValidatePerasCertFromBlock`.
+2. G6: choose the normative rules, and the two open differences of step 4.
 3. Step 2: a first model with cooldown, restart and partition.
+4. Step 5: votes and certificates of a misbehaving node.

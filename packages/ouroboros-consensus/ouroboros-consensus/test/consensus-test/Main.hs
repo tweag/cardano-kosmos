@@ -24,6 +24,7 @@ import qualified Test.Consensus.MiniProtocol.LocalStateQuery.Server (tests)
 import qualified Test.Consensus.MiniProtocol.ObjectDiffusion.PerasCert.Smoke (tests)
 import qualified Test.Consensus.MiniProtocol.ObjectDiffusion.PerasVote.Smoke (tests)
 import qualified Test.Consensus.MiniProtocol.ObjectDiffusion.Smoke (tests)
+import qualified Test.Consensus.Peras.Cert.InBlock (tests)
 import qualified Test.Consensus.Peras.Cert.Inclusion (tests)
 import qualified Test.Consensus.Peras.Cert.V1 (tests)
 import qualified Test.Consensus.Peras.Serialisation (tests)
@@ -79,6 +80,7 @@ tests =
     , testGroup
         "Peras"
         [ Test.Consensus.Peras.Cert.Inclusion.tests
+        , Test.Consensus.Peras.Cert.InBlock.tests
         , Test.Consensus.Peras.SpecConformance.tests
         , Test.Consensus.Peras.Cert.V1.tests
         , Test.Consensus.Peras.Voting.Adapter.tests

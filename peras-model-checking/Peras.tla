@@ -26,28 +26,26 @@
         the latest certificate seen: gap G4. So does not taking them from
         blocks, with CertsFromBlocks = FALSE: gap G9. Requires History = TRUE.
   - S5: a certificate in a block is valid, newer than the last one on
-        chain, and from a round in [r-A, r] (invariant S5, honest nodes
-        only; the adversary can forge bad blocks when AllowAdversaryBlocks
-        is TRUE).
-  - L3, L5, S8: not checked yet, see README.md ("Next steps").
+        chain, and from a round in [r-A, r] (invariant S5, for the blocks
+        that honest nodes have; the adversary forges no invalid blocks, as
+        they would have no effect).
+  - S8: a certificate released late cannot overturn the chain that a node
+        votes for when it leaves a cooldown (invariant S8, History = TRUE).
+  - L3, L5: bounded versions, for Synchronous = TRUE (invariants
+        L3bounded, L5notHalted).
 
   Abstractions, to keep the state space finite and small:
   - one global slot, shared by all nodes, as in the Agda model;
   - blocks are identified by numbers; signatures and hashes are abstracted
-    away (the adversary cannot forge signatures or certificates);
-  - a node stores the certificates it has seen as a set, plus the latest
-    one with its arrival slot, as the code's certificate DB does;
-  - messages travel over FIFO channels, one per ordered pair of nodes:
-    they can be delayed and reordered across channels, but not within
-    one channel; withholding is never sending; duplication is a no-op
-    in this model (votes deduplicate per seat and round, certificates
-    and blocks are sets), so it is not modeled;
-  - blocks diffuse one at a time; a block whose parent is not known yet
-    waits at the head of its channel, an invalid block is dropped;
-  - received certificates are not gossiped again; certificates also spread
-    inside blocks;
-  - the partition is a wall between the nodes in Isolated and the rest;
-    messages queue up on blocked channels and flow after a heal.
+    away (the adversary cannot forge those of honest nodes);
+  - there are no messages: a node takes a vote, certificate or block from
+    any node that has it and can be reached, as diffusion pulls them. Any
+    delay is possible, unless Synchronous is TRUE. Items are thus relayed,
+    arrive in any order, and a restarted node can get them again. A block
+    waits for its parent;
+  - the adversarial nodes work together, see everything at once, and give
+    an item to whom and when they like, across a partition as well;
+  - the partition is a wall between the nodes in Isolated and the rest.
 *)
 EXTENDS Integers, Sequences, FiniteSets
 
@@ -67,11 +65,19 @@ CONSTANTS
   Rboot,                \* bootstrap round; -1 for none
   MaxSlot,              \* bound on slots (state space bound)
   MaxBlock,             \* bound on blocks (state space bound)
+  MaxAdvBlock,          \* bound on the blocks of the adversary
+  MaxCooldown,          \* L3bounded: rounds without a new certificate
   Horizon,              \* forecast horizon, in slots; a node cannot forge
                         \* on a chain whose tip is older than this
   AllowCrash,           \* BOOLEAN: crash and restart actions are enabled
+  PersistCerts,         \* BOOLEAN: certificates seen survive a restart (as in
+                        \* the draft ouroboros-consensus#2564) or not (code)
+  PersistVotes,         \* BOOLEAN: votes survive a restart or not (code)
+  MaxFaults,            \* bound on crashes and partitions together
   AllowPartition,       \* BOOLEAN: wall actions are enabled
-  AllowAdversaryBlocks, \* BOOLEAN: the adversary may forge arbitrary blocks
+  Synchronous,          \* BOOLEAN: honest nodes that reach each other have the
+                        \* same items before the slot ends, and vote and
+                        \* forge whenever they should. Needed for L3 and L5
   Isolated,             \* subset of Node; the wall separates Isolated from
                         \* the rest (a partition into two camps)
   VR1ALowerBound,       \* BOOLEAN: VR-1A lower arrival bound (design) or
@@ -89,6 +95,9 @@ CONSTANTS
 \* a certificate can never be included during a cooldown, see NeedCert.
 ASSUME K > R /\ K > A /\ Delta < U
 
+\* With too few blocks the chain would stop for no reason.
+ASSUME Synchronous => MaxBlock >= MaxSlot + 1 + MaxAdvBlock
+
 Node == 1..N
 Adversary == Node \ Honest
 Genesis == 0
@@ -101,90 +110,66 @@ NoCert == [round |-> -1, block |-> Genesis]
 Cert == [round: 0..MaxRound, block: BlockId]
 Vote == [round: 0..MaxRound, voter: Node, block: BlockId]
 
-Weight(n) == IF n \in Adversary THEN AdvW ELSE 1
 Leader(s) == (s % N) + 1
 Round(s) == s \div U
 RoundStart(r) == r * U
 Max2(a, b) == IF a >= b THEN a ELSE b
 
-\* A message is a record with a type and a body; the sender and the
-\* recipient are the channel indices, not fields of the message.
-Msg == [type: {"vote", "cert", "block"}, body: Vote \cup Cert \cup BlockId]
-
-\* Append a message to the channels from f to every other node.
-Broadcast(chan, f, msg) ==
-  [g \in Node |-> [t \in Node |->
-    IF g = f /\ t # f THEN Append(chan[g][t], msg) ELSE chan[g][t]]]
-
-\* Append a message to the single channel from f to t.
-SendTo(chan, f, t, msg) ==
-  [chan EXCEPT ![f] = [chan[f] EXCEPT ![t] = Append(@, msg)]]
-
-\* Remove the head of the channel from f to m.
-Pop(chan, f, m) ==
-  [chan EXCEPT ![f] = [chan[f] EXCEPT ![m] = Tail(@)]]
-
 VARIABLES
   slot,         \* the global slot; all nodes share it
-  blockInfo,    \* BlockId -> [slot, creator, parent, cert];
+  blockInfo,    \* BlockId -> [slot, creator, parent, cert, path];
                 \* DOMAIN blockInfo is the set of blocks forged so far
   nextBlock,    \* the next fresh block id
   known,        \* Node -> SUBSET BlockId; each node's block tree,
                 \* parent-closed, persisted across restarts
   seenVotes,    \* Node -> SUBSET Vote; at most one vote per (voter, round),
                 \* as the VoteDB deduplicates; in memory only.
-                \* A node's own votes are the ones it cast itself.
   seenCerts,    \* Node -> SUBSET Cert; certificates seen since the last
                 \* restart; in memory only (gap G4)
   latestSeen,   \* Node -> Cert; the latest certificate seen (max by
                 \* round, then block), NoCert if none; in memory only
   latestSeenAt, \* Node -> Slot; when latestSeen was first seen
   crashed,      \* Node -> BOOLEAN
-  chan,         \* Node -> Node -> Seq(Msg); FIFO channels, one per
-                \* ordered pair; chan[f][m] holds the messages from f
-                \* not yet delivered to m
+  faults,       \* how many crashes and partitions there were
   wallUp,       \* BOOLEAN; the partition wall
   formedCerts,  \* SUBSET Cert; every certificate formed anywhere (history)
-  castHistory,  \* Node -> SUBSET [round, block, ok]; monitor, never wiped
+  castHistory,  \* Node -> SUBSET [round, block, ok, s8]; the votes ever cast
+                \* by honest nodes with two monitors, never wiped
   everLatest,   \* Node -> Cert; the latest certificate EVER seen (monitor
                 \* behind S3everSeen, gap G4); never wiped
   everLatestAt  \* Node -> Slot; when everLatest was first seen
 
 vars == <<slot, blockInfo, nextBlock, known, seenVotes, seenCerts,
-          latestSeen, latestSeenAt, crashed, chan, wallUp, formedCerts,
+          latestSeen, latestSeenAt, crashed, faults, wallUp, formedCerts,
           castHistory, everLatest, everLatestAt>>
 
-\* Whether a message can travel from f to t: the wall blocks the channels
-\* between Isolated and the rest, in both directions.
-CanDeliver(f, t) == ~wallUp \/ (f \in Isolated <=> t \in Isolated)
-
-\* The messages from f that are not yet delivered to t.
-InTransit(f, t) == {chan[f][t][i] : i \in 1..Len(chan[f][t])}
+\* Whether an item can travel between f and t.
+Reach(f, t) == ~wallUp \/ (f \in Isolated <=> t \in Isolated)
 
 Blocks == DOMAIN blockInfo
 SeenCerts(n) == seenCerts[n]
 LatestCertSeen(n) == latestSeen[n]
+Up == {n \in Honest : ~crashed[n]}
 
-\* The blocks on the path from the genesis to b, including b and Genesis.
-RECURSIVE PathBlocks(_)
-PathBlocks(b) ==
-  IF b = Genesis THEN {Genesis} ELSE {b} \cup PathBlocks(blockInfo[b].parent)
+\* The blocks on the path from the genesis to b, including b and, for
+\* PathBlocks, Genesis. Every block stores its path, which saves TLC a lot
+\* of time. It follows from the parents, so there are no more states.
+RealPath(b) == IF b = Genesis THEN {} ELSE blockInfo[b].path
+PathBlocks(b) == RealPath(b) \cup {Genesis}
 
-RealPath(b) == PathBlocks(b) \ {Genesis}
-
-\* The weight of the chain to b, as seen by n: one per block, plus the
-\* boost of every certificate seen by n whose block is on the chain.
+\* The weight of the chain to b with the certificates cs: one per block,
+\* plus the boost of every certificate whose block is on the chain.
 \* As in the Agda model (chainWeight over allSeenCerts) and in the code
 \* (the weight snapshot of the certificate DB).
-ChainWeight(n, b) ==
-  Cardinality(RealPath(b))
-    + B * Cardinality({c \in SeenCerts(n) : c.block \in RealPath(b)})
+ChainWeight(cs, b) ==
+  LET path == RealPath(b) IN
+  Cardinality(path) + B * Cardinality({c \in cs : c.block \in path})
 
 \* Preference between two tips: weight, then tip slot, creator, id.
 \* As compareChains/compareTip of the Agda model.
-TipLE(n, b1, b2) ==
-  LET w1 == ChainWeight(n, b1) IN
-  LET w2 == ChainWeight(n, b2) IN
+TipLE(cs, b1, b2) ==
+  LET w1 == ChainWeight(cs, b1) IN
+  LET w2 == ChainWeight(cs, b2) IN
   LET s1 == blockInfo[b1].slot IN
   LET s2 == blockInfo[b2].slot IN
   LET c1 == blockInfo[b1].creator IN
@@ -193,9 +178,13 @@ TipLE(n, b1, b2) ==
     \/ (w1 = w2 /\ (s1 < s2
       \/ (s1 = s2 /\ (c1 < c2 \/ (c1 = c2 /\ b1 <= b2)))))
 
-PrefTip(n) ==
-  IF known[n] = {} THEN Genesis
-  ELSE CHOOSE b \in known[n] : \A b2 \in known[n] : TipLE(n, b2, b)
+\* Only the ends of chains can be preferred: every block adds weight.
+BestTip(cs, bs) ==
+  LET ends == bs \ {blockInfo[b].parent : b \in bs} IN
+  IF bs = {} THEN Genesis
+  ELSE CHOOSE b \in ends : \A b2 \in ends : TipLE(cs, b2, b)
+
+PrefTip(n) == BestTip(SeenCerts(n), known[n])
 
 TipSlot(n) == IF PrefTip(n) = Genesis THEN 0 ELSE blockInfo[PrefTip(n)].slot
 
@@ -266,28 +255,50 @@ NeedCert(n) ==
 \* Quorum and certificate formation, after newQuora of the Agda model:
 \* the votes of distinct voters for one (round, block) reach Tau.
 
-RECURSIVE SetSumW(_)
-SetSumW(S) ==
-  IF S = {} THEN 0
-  ELSE LET x == CHOOSE y \in S : TRUE IN Weight(x) + SetSumW(S \ {x})
+SumW(S) == Cardinality(S \cap Honest) + AdvW * Cardinality(S \cap Adversary)
 
-Quorum(n, c) ==
-  SetSumW({v.voter : v \in {w \in seenVotes[n] :
-             w.round = c.round /\ w.block = c.block}}) >= Tau
+Voters(vs, c) ==
+  {v.voter : v \in {w \in vs : w.round = c.round /\ w.block = c.block}}
 
-Formable(n) ==
-  {c \in Cert : c.round <= Round(slot) /\ Quorum(n, c) /\ c \notin SeenCerts(n)}
+\* The certificate that the vote v completes among the votes vs, if any.
+QuorumCert(vs, v) ==
+  LET c == [round |-> v.round, block |-> v.block] IN
+  IF SumW(Voters(vs, c)) >= Tau THEN {c} ELSE {}
+
+\* What the adversary has or can make: every certificate that was formed,
+\* and those that the votes of honest nodes, all of which it has seen,
+\* complete with its own votes, for as many blocks as it likes.
+AdversaryCertSet ==
+  IF Adversary = {} THEN {}
+  ELSE LET own == SumW(Adversary) IN
+       LET targets ==
+             IF own >= Tau
+             THEN [round: 0..Round(slot),
+                   block: {b \in Blocks : blockInfo[b].slot <= slot}]
+             ELSE UNION {{[round |-> h.round, block |-> h.block] :
+                          h \in castHistory[n]} : n \in Honest} IN
+       LET voters(c) == {n \in Honest :
+             \E h \in castHistory[n] : h.round = c.round /\ h.block = c.block} IN
+       formedCerts \cup {c \in targets : SumW(voters(c)) + own >= Tau}
 
 InsertVote(vs, v) ==
   IF \E w \in vs : w.voter = v.voter /\ w.round = v.round
   THEN vs ELSE vs \cup {v}
 
-\* The new latest certificate after seeing c: the maximum by round, then
-\* block, keeping the arrival slot of the previous latest otherwise.
-NewLatest(latest, c) ==
-  IF latest # c /\ CertLE(latest, c) THEN c ELSE latest
-NewLatestAt(latest, latestAt, c) ==
-  IF latest # c /\ CertLE(latest, c) THEN slot ELSE latestAt
+\* n has the votes vs from now on, and learns the certificates cs. The
+\* monitor learns ever. The latest certificate is the maximum by round,
+\* then block, and keeps its arrival slot until there is a later one.
+Learn(n, vs, cs, ever) ==
+  LET latest == MaxCert(cs \cup {latestSeen[n]}) IN
+  LET latestEver == MaxCert(ever \cup {everLatest[n]}) IN
+  /\ seenVotes' = [seenVotes EXCEPT ![n] = vs]
+  /\ seenCerts' = [seenCerts EXCEPT ![n] = @ \cup cs]
+  /\ latestSeen' = [latestSeen EXCEPT ![n] = latest]
+  /\ latestSeenAt' = [latestSeenAt EXCEPT ![n] =
+       IF latest = latestSeen[n] THEN @ ELSE slot]
+  /\ everLatest' = [everLatest EXCEPT ![n] = IF History THEN latestEver ELSE @]
+  /\ everLatestAt' = [everLatestAt EXCEPT ![n] =
+       IF ~History \/ latestEver = everLatest[n] THEN @ ELSE slot]
 
 \* Extend a function with a fresh key. EXCEPT does not extend the domain
 \* in TLC, so blockInfo is extended explicitly.
@@ -313,13 +324,21 @@ Justified(n, r, b) ==
        LET vr2a == r >= c.round + R IN
        ((vr1a /\ vr1b) \/ (vr2a /\ vr2b)) /\ vr3
 
+\* The monitor behind S8: whatever certificates of earlier rounds exist or
+\* can still be made, n keeps the block b on its chain, also if it gets
+\* every block there is.
+LateSafe(n, b) ==
+  LET late == {c \in formedCerts \cup AdversaryCertSet : c.round < Round(slot)} IN
+  b \in PathBlocks(BestTip(SeenCerts(n) \cup late, Blocks))
+
 \*-------------------------------------------------------------------------*)
 \* Initial state.
 
 Init ==
   /\ slot = 0
   /\ blockInfo = [b \in {} |->
-       [slot |-> 0, creator |-> 1, parent |-> Genesis, cert |-> NoCert]]
+       [slot |-> 0, creator |-> 1, parent |-> Genesis, cert |-> NoCert,
+        path |-> {}]]
   /\ nextBlock = 1
   /\ known = [n \in Node |-> {}]
   /\ seenVotes = [n \in Node |-> {}]
@@ -327,8 +346,8 @@ Init ==
   /\ latestSeen = [n \in Node |-> NoCert]
   /\ latestSeenAt = [n \in Node |-> 0]
   /\ crashed = [n \in Node |-> FALSE]
-  /\ chan = [f \in Node |-> [t \in Node |-> <<>>]]
   /\ wallUp = FALSE
+  /\ faults = 0
   /\ formedCerts = {}
   /\ castHistory = [n \in Node |-> {}]
   /\ everLatest = [n \in Node |-> NoCert]
@@ -342,232 +361,139 @@ Tick ==
   /\ slot < MaxSlot
   /\ slot' = slot + 1
   /\ UNCHANGED <<blockInfo, nextBlock, known, seenVotes, seenCerts,
-                 latestSeen, latestSeenAt, crashed, chan, wallUp,
+                 latestSeen, latestSeenAt, crashed, faults, wallUp,
                  formedCerts, castHistory, everLatest, everLatestAt>>
 
 \* An honest node votes in the first slot of a round, if it has not voted
 \* in this round yet (its memory of past votes is in memory only, gap G5)
 \* and the voting rules pass.
-CastVote(n) ==
-  /\ n \in Honest
-  /\ ~crashed[n]
+VoteDue(n) ==
+  /\ n \in Up
   /\ slot % U = 0
   /\ \A v \in seenVotes[n] : ~(v.voter = n /\ v.round = Round(slot))
   /\ VoteAllowed(n)
-  /\ Candidate(n) # Genesis
+
+CastVote(n) ==
+  /\ VoteDue(n)
   /\ LET cand == Candidate(n) IN
      LET v == [round |-> Round(slot), voter |-> n, block |-> cand] IN
-     /\ seenVotes' = [seenVotes EXCEPT ![n] = InsertVote(@, v)]
+     LET vs == InsertVote(seenVotes[n], v) IN
+     LET cs == QuorumCert(vs, v) IN
+     LET again == ~(VR1A(n) /\ VR1B(n)) /\ Round(slot) > Rboot IN
+     /\ Learn(n, vs, cs, cs)
+     /\ formedCerts' = formedCerts \cup cs
      /\ castHistory' = [castHistory EXCEPT ![n] = @ \cup
           {[round |-> Round(slot), block |-> cand,
-            ok |-> IF History THEN Justified(n, Round(slot), cand) ELSE TRUE]}]
-     /\ chan' = Broadcast(chan, n, [type |-> "vote", body |-> v])
-     /\ UNCHANGED <<slot, blockInfo, nextBlock, known, seenCerts,
-                    latestSeen, latestSeenAt, crashed, wallUp, formedCerts,
-                    everLatest, everLatestAt>>
+            ok |-> IF History THEN Justified(n, Round(slot), cand) ELSE TRUE,
+            s8 |-> IF History /\ again THEN LateSafe(n, cand) ELSE TRUE]}]
+     /\ UNCHANGED <<slot, blockInfo, nextBlock, known, crashed, faults, wallUp>>
 
-\* The adversary votes for any block it knows, in any past or current
-\* round, at any time: equivocation, vote splitting (selective delivery)
-\* and withholding (never sending) are all expressible. It does not send a
-\* vote that the recipient would ignore because one of the same round is
-\* there or on its way. Without this, the channels grow without bound.
-AdversaryVote(n, r, b, t) ==
-  /\ n \in Adversary
-  /\ ~crashed[n]
-  /\ r \in 0..Round(slot)
-  /\ b \in known[n]
-  /\ t \in Node \ {n}
-  /\ \A w \in seenVotes[t] : ~(w.voter = n /\ w.round = r)
-  /\ \A m \in InTransit(n, t) : ~(m.type = "vote" /\ m.body.round = r)
-  /\ LET v == [round |-> r, voter |-> n, block |-> b] IN
-     /\ seenVotes' = [seenVotes EXCEPT ![n] = InsertVote(@, v)]
-     /\ chan' = SendTo(chan, n, t, [type |-> "vote", body |-> v])
-     /\ UNCHANGED <<slot, blockInfo, nextBlock, known, seenCerts,
-                    latestSeen, latestSeenAt, crashed, wallUp, formedCerts,
-                    castHistory, everLatest, everLatestAt>>
-
-\* A node forms a certificate when its seen votes reach a quorum.
-\* An honest node diffuses it at once; the adversary diffuses it only
-\* when it chooses (SendCert), so it can withhold a certificate and
-\* release it late.
-FormCert(n, c) ==
-  /\ ~crashed[n]
-  /\ c \in Formable(n)
-  /\ seenCerts' = [seenCerts EXCEPT ![n] = @ \cup {c}]
-  /\ latestSeen' = [latestSeen EXCEPT ![n] = NewLatest(@, c)]
-  /\ latestSeenAt' = [latestSeenAt EXCEPT ![n] =
-       NewLatestAt(latestSeen[n], @, c)]
-  /\ everLatest' = [everLatest EXCEPT ![n] =
-       IF History THEN NewLatest(@, c) ELSE @]
-  /\ everLatestAt' = [everLatestAt EXCEPT ![n] =
-       IF History THEN NewLatestAt(everLatest[n], @, c) ELSE @]
-  /\ formedCerts' = formedCerts \cup {c}
-  /\ chan' = IF n \in Honest
-              THEN Broadcast(chan, n, [type |-> "cert", body |-> c])
-              ELSE chan
-  /\ UNCHANGED <<slot, blockInfo, nextBlock, known, seenVotes,
-                 crashed, wallUp, castHistory>>
-
-SendCert(n, c, t) ==
-  /\ n \in Adversary
-  /\ ~crashed[n]
-  /\ c \in SeenCerts(n)
-  /\ t \in Node \ {n}
-  /\ c \notin seenCerts[t]
-  /\ [type |-> "cert", body |-> c] \notin InTransit(n, t)
-  /\ chan' = SendTo(chan, n, t, [type |-> "cert", body |-> c])
-  /\ UNCHANGED <<slot, blockInfo, nextBlock, known, seenVotes, seenCerts,
-                 latestSeen, latestSeenAt, crashed, wallUp, formedCerts,
-                 castHistory, everLatest, everLatestAt>>
-
-\* An honest slot leader forges one block per slot on its preferred chain,
-\* including the certificate it must include, and broadcasts the block.
-\* It cannot forge on a chain whose tip is past the forecast horizon.
-Forge(n) ==
-  /\ n \in Honest
-  /\ ~crashed[n]
+\* The honest slot leader forges one block per slot on its preferred chain,
+\* including the certificate it must include. It cannot forge on a chain
+\* whose tip is past the forecast horizon.
+ForgeDue(n) ==
+  /\ n \in Up
   /\ Leader(slot) = n
   /\ nextBlock <= MaxBlock
   /\ \A b \in Blocks : ~(blockInfo[b].slot = slot /\ blockInfo[b].creator = n)
   /\ slot - TipSlot(n) <= Horizon
-  /\ LET parent == PrefTip(n) IN
-     LET cert == NeedCert(n) IN
-     LET b == nextBlock IN
-     /\ blockInfo' = Extend(blockInfo, b,
-          [slot |-> slot, creator |-> n, parent |-> parent, cert |-> cert])
-     /\ nextBlock' = nextBlock + 1
-     /\ known' = [known EXCEPT ![n] = @ \cup {b}]
-     /\ chan' = Broadcast(chan, n, [type |-> "block", body |-> b])
-     /\ UNCHANGED <<slot, seenVotes, seenCerts, latestSeen, latestSeenAt,
-                    crashed, wallUp, formedCerts, castHistory, everLatest,
-                    everLatestAt>>
+  /\ TipSlot(n) < slot \/ PrefTip(n) = Genesis
 
-\* The adversary forges blocks on any chain it knows, with any certificate
-\* it has seen, and chooses when to announce them (SendBlock).
-ForgeBad(n, parent, cert) ==
-  /\ AllowAdversaryBlocks
-  /\ n \in Adversary
-  /\ ~crashed[n]
-  /\ nextBlock <= MaxBlock
-  /\ parent \in known[n] \cup {Genesis}
-  /\ cert \in SeenCerts(n) \cup {NoCert}
+Forge(n) ==
+  /\ ForgeDue(n)
   /\ LET b == nextBlock IN
      /\ blockInfo' = Extend(blockInfo, b,
-          [slot |-> slot, creator |-> n, parent |-> parent, cert |-> cert])
+          [slot |-> slot, creator |-> n, parent |-> PrefTip(n),
+           cert |-> NeedCert(n), path |-> RealPath(PrefTip(n)) \cup {b}])
      /\ nextBlock' = nextBlock + 1
      /\ known' = [known EXCEPT ![n] = @ \cup {b}]
      /\ UNCHANGED <<slot, seenVotes, seenCerts, latestSeen, latestSeenAt,
-                    crashed, chan, wallUp, formedCerts, castHistory,
-                    everLatest, everLatestAt>>
+                    crashed, faults, wallUp, formedCerts, castHistory, everLatest,
+                    everLatestAt>>
 
-SendBlock(n, b, t) ==
-  /\ AllowAdversaryBlocks
+\* A block is valid if its certificate is (property S5 of the verification
+\* plan): from a round in [r-A, r] for a block of round r, and newer than
+\* the previous certificate on its chain. The code in this repository checks
+\* the same, upstream does not (gap G1).
+ValidCert(c, s, parent) ==
+  /\ c.round <= Round(s)
+  /\ c.round >= Round(s) - A
+  /\ \A b \in RealPath(parent) : blockInfo[b].cert.round < c.round
+
+\* The adversary forges in the slots it leads, also later on, and as many
+\* blocks per slot as it likes, on any block and with any certificate. It
+\* gives them to honest nodes when it likes (see GetBlock). Invalid blocks
+\* have no effect and are left out.
+AdversaryForge(n, s, parent, cert) ==
   /\ n \in Adversary
-  /\ ~crashed[n]
-  /\ b \in known[n]
-  /\ t \in Node \ {n}
-  /\ b \notin known[t]
-  /\ [type |-> "block", body |-> b] \notin InTransit(n, t)
-  /\ chan' = SendTo(chan, n, t, [type |-> "block", body |-> b])
-  /\ UNCHANGED <<slot, blockInfo, nextBlock, known, seenVotes, seenCerts,
-                 latestSeen, latestSeenAt, crashed, wallUp, formedCerts,
-                 castHistory, everLatest, everLatestAt>>
+  /\ s <= slot
+  /\ Leader(s) = n
+  /\ nextBlock <= MaxBlock
+  /\ Cardinality({b \in Blocks : blockInfo[b].creator \in Adversary}) < MaxAdvBlock
+  /\ parent \in Blocks \cup {Genesis}
+  /\ IF parent = Genesis THEN TRUE ELSE blockInfo[parent].slot < s
+  /\ IF cert = NoCert THEN TRUE ELSE ValidCert(cert, s, parent)
+  /\ LET info == [slot |-> s, creator |-> n, parent |-> parent, cert |-> cert,
+                  path |-> RealPath(parent) \cup {nextBlock}] IN
+     /\ \A b \in Blocks : ~(/\ blockInfo[b].slot = s
+                            /\ blockInfo[b].creator = n
+                            /\ blockInfo[b].parent = parent
+                            /\ blockInfo[b].cert = cert)
+     /\ blockInfo' = Extend(blockInfo, nextBlock, info)
+  /\ nextBlock' = nextBlock + 1
+  /\ formedCerts' = formedCerts \cup ({cert} \ {NoCert})
+  /\ UNCHANGED <<slot, known, seenVotes, seenCerts, latestSeen, latestSeenAt,
+                 crashed, faults, wallUp, castHistory, everLatest, everLatestAt>>
 
 \*-------------------------------------------------------------------------*)
-\* Delivery. Each channel is FIFO: only its head can be delivered, so
-\* messages are delayed arbitrarily and reordered across channels, but
-\* not within one channel. Delivery pops the head; applying a message is
-\* idempotent (votes deduplicate, certificates and blocks are sets), so
-\* no novelty guards are needed. A block whose parent is not known yet
-\* stays at the head until the parent arrives; an invalid block is
-\* popped and dropped.
+\* Diffusion. An item is new for t if t would take it, and t gets it from
+\* an honest node or from the adversary.
 
-DeliverVote(f, m) ==
-  /\ ~crashed[m]
-  /\ f # m
-  /\ chan[f][m] # <<>>
-  /\ Head(chan[f][m]).type = "vote"
-  /\ CanDeliver(f, m)
-  /\ LET v == Head(chan[f][m]).body IN
-     /\ seenVotes' = [seenVotes EXCEPT ![m] = InsertVote(@, v)]
-     /\ chan' = Pop(chan, f, m)
-     /\ UNCHANGED <<slot, blockInfo, nextBlock, known, seenCerts,
-                    latestSeen, latestSeenAt, crashed, wallUp, formedCerts,
-                    castHistory, everLatest, everLatestAt>>
+NewVote(t, v) ==
+  t \in Up /\ \A w \in seenVotes[t] : ~(w.voter = v.voter /\ w.round = v.round)
+NewBlock(t, b) ==
+  /\ t \in Up
+  /\ b \notin known[t]
+  /\ blockInfo[b].parent \in known[t] \cup {Genesis}
+NewCert(t, c) == t \in Up /\ c \notin seenCerts[t]
 
-DeliverCert(f, m) ==
-  /\ ~crashed[m]
-  /\ f # m
-  /\ chan[f][m] # <<>>
-  /\ Head(chan[f][m]).type = "cert"
-  /\ CanDeliver(f, m)
-  /\ LET c == Head(chan[f][m]).body IN
-     /\ seenCerts' = [seenCerts EXCEPT ![m] = @ \cup {c}]
-     /\ latestSeen' = [latestSeen EXCEPT ![m] = NewLatest(@, c)]
-     /\ latestSeenAt' = [latestSeenAt EXCEPT ![m] =
-          NewLatestAt(latestSeen[m], @, c)]
-     /\ everLatest' = [everLatest EXCEPT ![m] =
-          IF History THEN NewLatest(@, c) ELSE @]
-     /\ everLatestAt' = [everLatestAt EXCEPT ![m] =
-          IF History THEN NewLatestAt(everLatest[m], @, c) ELSE @]
-     /\ chan' = Pop(chan, f, m)
-     /\ UNCHANGED <<slot, blockInfo, nextBlock, known, seenVotes,
-                    crashed, wallUp, formedCerts, castHistory>>
+Peers(t) == {f \in Up \ {t} : Reach(f, t)}
 
-\* A received block must be well formed and its certificate valid
-\* (property S5 of the verification plan): formed, from a round in
-\* [r-A, r] for a block of round r, and newer than the previous
-\* certificate on its chain. The code in this repository checks the same,
-\* upstream does not (gap G1). A block is accepted only
-\* when its parent is already known, as in real block diffusion.
-ValidBlock(b) ==
-  LET info == blockInfo[b] IN
-  LET c == info.cert IN
-  LET p == info.parent IN
-  /\ b \in Blocks
-  /\ info.slot <= slot
-  /\ IF p = Genesis THEN TRUE ELSE blockInfo[p].slot < info.slot
-  /\ c = NoCert \/ (
-       c \in formedCerts
-       /\ c.round <= Round(info.slot)
-       /\ c.round >= Round(info.slot) - A
-       /\ \A b2 \in RealPath(p) :
-            blockInfo[b2].cert = NoCert
-            \/ blockInfo[b2].cert.round < c.round)
+HonestVotes(t) == {v \in UNION {seenVotes[f] : f \in Peers(t)} : NewVote(t, v)}
+HonestCerts(t) == UNION {seenCerts[f] : f \in Peers(t)} \ seenCerts[t]
+HonestBlocks(t) == {b \in UNION {known[f] : f \in Peers(t)} : NewBlock(t, b)}
 
-DeliverBlock(f, m) ==
-  /\ ~crashed[m]
-  /\ f # m
-  /\ chan[f][m] # <<>>
-  /\ Head(chan[f][m]).type = "block"
-  /\ CanDeliver(f, m)
-  /\ LET b == Head(chan[f][m]).body IN
-     /\ b \in Blocks
-     /\ LET valid == ValidBlock(b) IN
-        LET parentKnown == blockInfo[b].parent = Genesis
-                            \/ blockInfo[b].parent \in known[m] IN
-        /\ (valid => parentKnown)
-        /\ chan' = Pop(chan, f, m)
-        /\ known' = IF valid THEN [known EXCEPT ![m] = @ \cup {b}] ELSE known
-        /\ IF valid /\ blockInfo[b].cert # NoCert /\ CertsFromBlocks
-           THEN /\ seenCerts' = [seenCerts EXCEPT ![m] =
-                    @ \cup {blockInfo[b].cert}]
-                /\ latestSeen' = [latestSeen EXCEPT ![m] =
-                     NewLatest(@, blockInfo[b].cert)]
-                /\ latestSeenAt' = [latestSeenAt EXCEPT ![m] =
-                     NewLatestAt(latestSeen[m], @, blockInfo[b].cert)]
-           ELSE UNCHANGED <<seenCerts, latestSeen, latestSeenAt>>
-        \* The monitor follows the specification whatever CertsFromBlocks is,
-        \* so that S3everSeen also shows what gap G9 changes.
-        /\ IF valid /\ blockInfo[b].cert # NoCert
-           THEN /\ everLatest' = [everLatest EXCEPT ![m] =
-                     IF History THEN NewLatest(@, blockInfo[b].cert) ELSE @]
-                /\ everLatestAt' = [everLatestAt EXCEPT ![m] =
-                     IF History THEN NewLatestAt(everLatest[m], @,
-                       blockInfo[b].cert) ELSE @]
-           ELSE UNCHANGED <<everLatest, everLatestAt>>
-        /\ UNCHANGED <<slot, blockInfo, nextBlock, seenVotes,
-                       crashed, wallUp, formedCerts, castHistory>>
+\* The adversary gives certificates, not votes. Its votes matter to an honest
+\* node only when they complete a quorum, and then it can give the
+\* certificate instead, see AdversaryCertSet. That covers equivocation, vote
+\* splitting, and votes that are withheld or late.
+AdversaryCerts(t) ==
+  IF t \notin Up THEN {}
+  ELSE {c \in AdversaryCertSet : NewCert(t, c)}
+AdversaryBlocks(t) ==
+  IF Adversary = {} THEN {} ELSE {b \in Blocks : NewBlock(t, b)}
+
+\* A vote that completes a quorum makes the certificate at once, as in the
+\* vote DB of the code.
+GetVote(t, v) ==
+  LET vs == InsertVote(seenVotes[t], v) IN
+  LET cs == QuorumCert(vs, v) IN
+  /\ Learn(t, vs, cs, cs)
+  /\ formedCerts' = formedCerts \cup cs
+  /\ UNCHANGED <<slot, blockInfo, nextBlock, known, crashed, faults, wallUp, castHistory>>
+
+GetCert(t, c) ==
+  /\ Learn(t, seenVotes[t], {c}, {c})
+  /\ formedCerts' = formedCerts \cup {c}
+  /\ UNCHANGED <<slot, blockInfo, nextBlock, known, crashed, faults, wallUp, castHistory>>
+
+\* The monitor follows the specification whatever CertsFromBlocks is, so
+\* that the S3 invariants also show what gap G9 changes.
+GetBlock(t, b) ==
+  LET cs == {blockInfo[b].cert} \ {NoCert} IN
+  /\ known' = [known EXCEPT ![t] = @ \cup {b}]
+  /\ Learn(t, seenVotes[t], IF CertsFromBlocks THEN cs ELSE {}, cs)
+  /\ UNCHANGED <<slot, blockInfo, nextBlock, crashed, faults, wallUp, formedCerts, castHistory>>
 
 \*-------------------------------------------------------------------------*)
 \* Faults.
@@ -577,40 +503,42 @@ DeliverBlock(f, m) ==
 \* disk and survives. Not all honest nodes can be down at once.
 Crash(n) ==
   /\ AllowCrash
-  /\ ~crashed[n]
-  /\ \E m \in Honest \ {n} : ~crashed[m]
+  /\ faults < MaxFaults
+  /\ n \in Up
+  /\ Up # {n}
   /\ crashed' = [crashed EXCEPT ![n] = TRUE]
-  /\ seenVotes' = [seenVotes EXCEPT ![n] = {}]
-  /\ seenCerts' = [seenCerts EXCEPT ![n] = {}]
-  /\ latestSeen' = [latestSeen EXCEPT ![n] = NoCert]
-  /\ latestSeenAt' = [latestSeenAt EXCEPT ![n] = 0]
-  /\ UNCHANGED <<slot, blockInfo, nextBlock, known, chan, wallUp,
-                 formedCerts, castHistory, everLatest, everLatestAt>>
+  /\ faults' = faults + 1
+  /\ seenVotes' = [seenVotes EXCEPT ![n] = IF PersistVotes THEN @ ELSE {}]
+  /\ seenCerts' = [seenCerts EXCEPT ![n] = IF PersistCerts THEN @ ELSE {}]
+  /\ latestSeen' = [latestSeen EXCEPT ![n] = IF PersistCerts THEN @ ELSE NoCert]
+  /\ latestSeenAt' = [latestSeenAt EXCEPT ![n] = IF PersistCerts THEN @ ELSE 0]
+  /\ UNCHANGED <<slot, blockInfo, nextBlock, known, wallUp, formedCerts,
+                 castHistory, everLatest, everLatestAt>>
 
 Restart(n) ==
-  /\ AllowCrash
   /\ crashed[n]
   /\ crashed' = [crashed EXCEPT ![n] = FALSE]
   /\ UNCHANGED <<slot, blockInfo, nextBlock, known, seenVotes, seenCerts,
-                 latestSeen, latestSeenAt, chan, wallUp, formedCerts,
+                 latestSeen, latestSeenAt, faults, wallUp, formedCerts,
                  castHistory, everLatest, everLatestAt>>
 
 \* The wall separates Isolated from the rest of the nodes, in both
 \* directions. Raising and lowering it models partitions and heals.
 RaiseWall ==
   /\ AllowPartition
+  /\ faults < MaxFaults
   /\ ~wallUp
   /\ wallUp' = TRUE
+  /\ faults' = faults + 1
   /\ UNCHANGED <<slot, blockInfo, nextBlock, known, seenVotes, seenCerts,
-                 latestSeen, latestSeenAt, crashed, chan, formedCerts,
+                 latestSeen, latestSeenAt, crashed, formedCerts,
                  castHistory, everLatest, everLatestAt>>
 
 LowerWall ==
-  /\ AllowPartition
   /\ wallUp
   /\ wallUp' = FALSE
   /\ UNCHANGED <<slot, blockInfo, nextBlock, known, seenVotes, seenCerts,
-                 latestSeen, latestSeenAt, crashed, chan, formedCerts,
+                 latestSeen, latestSeenAt, crashed, faults, formedCerts,
                  castHistory, everLatest, everLatestAt>>
 
 \* Stuttering at the bound, so that reaching MaxSlot is not a deadlock.
@@ -618,25 +546,50 @@ Terminate ==
   /\ slot = MaxSlot
   /\ UNCHANGED vars
 
-Next ==
-  \/ Tick
-  \/ \E n \in Honest : CastVote(n)
-  \/ \E n \in Adversary : \E r \in 0..MaxRound : \E b \in BlockId :
-       \E t \in Node : AdversaryVote(n, r, b, t)
-  \/ \E n \in Node : \E c \in Cert : FormCert(n, c)
-  \/ \E n \in Adversary : \E c \in Cert : \E t \in Node : SendCert(n, c, t)
-  \/ \E n \in Honest : Forge(n)
-  \/ \E n \in Adversary : \E p \in BlockId \cup {Genesis} :
-       \E c \in Cert \cup {NoCert} : ForgeBad(n, p, c)
-  \/ \E n \in Adversary : \E b \in BlockId : \E t \in Node :
-       SendBlock(n, b, t)
-  \/ \E f \in Node : \E m \in Node : DeliverVote(f, m)
-  \/ \E f \in Node : \E m \in Node : DeliverCert(f, m)
-  \/ \E f \in Node : \E m \in Node : DeliverBlock(f, m)
-  \/ \E n \in Node : Crash(n)
-  \/ \E n \in Node : Restart(n)
+\* What the adversary and the environment can do at any time.
+Disturb ==
+  \/ \E t \in Up : \/ \E c \in AdversaryCerts(t) : GetCert(t, c)
+                   \/ \E b \in AdversaryBlocks(t) : GetBlock(t, b)
+  \/ \E n \in Adversary : \E s \in {x \in 0..slot : Leader(x) = n} : \E p \in Blocks \cup {Genesis} :
+       \E c \in AdversaryCertSet \cup {NoCert} : AdversaryForge(n, s, p, c)
+  \/ \E n \in Honest : Crash(n) \/ Restart(n)
   \/ RaiseWall
   \/ LowerWall
+
+HonestStep == \E n \in Honest : CastVote(n) \/ Forge(n)
+
+Asynchronous ==
+  /\ ~Synchronous
+  /\ \/ Tick
+     \/ \E t \in Up : \/ \E v \in HonestVotes(t) : GetVote(t, v)
+                      \/ \E c \in HonestCerts(t) : GetCert(t, c)
+                      \/ \E b \in HonestBlocks(t) : GetBlock(t, b)
+
+\* Honest nodes exchange their items in one fixed order, blocks first, to
+\* save states. Votes, new blocks and disturbances can come in between.
+Exchange ==
+  LET bs == {t \in Up : HonestBlocks(t) # {}} IN
+  LET cs == {t \in Up : HonestCerts(t) # {}} IN
+  LET vs == {t \in Up : HonestVotes(t) # {}} IN
+  IF bs # {} THEN LET t == CHOOSE x \in bs : TRUE IN
+                  GetBlock(t, CHOOSE b \in HonestBlocks(t) : TRUE)
+  ELSE IF cs # {} THEN LET t == CHOOSE x \in cs : TRUE IN
+                       GetCert(t, CHOOSE c \in HonestCerts(t) : TRUE)
+  ELSE /\ vs # {}
+       /\ LET t == CHOOSE x \in vs : TRUE IN
+          GetVote(t, CHOOSE v \in HonestVotes(t) : TRUE)
+
+\* Nothing is left to do for the honest nodes in this slot.
+Settled ==
+  /\ \A t \in Up : HonestBlocks(t) = {} /\ HonestCerts(t) = {} /\ HonestVotes(t) = {}
+  /\ \A n \in Up : ~VoteDue(n) /\ ~ForgeDue(n)
+
+Next ==
+  \/ Disturb
+  \/ HonestStep
+  \/ Asynchronous
+  \/ Synchronous /\ Exchange
+  \/ Synchronous /\ Settled /\ Tick
   \/ Terminate
 
 Spec == Init /\ [][Next]_vars
@@ -680,24 +633,57 @@ S3noEarlyCert ==
   \A c \in formedCerts :
     \E n \in Honest : \E h \in castHistory[n] : h.round = c.round /\ h.ok
 
-\* S5: a certificate in a block of an honest node is formed, from a round
-\* in [r-A, r], and newer than the previous certificate on the chain.
+\* S5: a certificate in a block that an honest node has is formed, from a
+\* round in [r-A, r], and newer than the previous one on the chain.
 S5 ==
   \A n \in Honest : \A b \in known[n] :
-    LET c == blockInfo[b].cert IN
-    c = NoCert \/ (
-      c \in formedCerts
-      /\ c.round <= Round(blockInfo[b].slot)
-      /\ c.round >= Round(blockInfo[b].slot) - A
-      /\ \A b2 \in RealPath(b) \ {b} :
-           blockInfo[b2].cert = NoCert
-           \/ blockInfo[b2].cert.round < c.round)
+    LET info == blockInfo[b] IN
+    info.cert = NoCert
+      \/ (info.cert \in formedCerts /\ ValidCert(info.cert, info.slot, info.parent))
 
-\* L5, bounded: no honest node sits on a chain whose tip is past the
-\* forecast horizon, where it could never forge again. Checked only in
-\* configurations without crashes; see README.md.
-L5Halt ==
-  \A n \in Honest : ~crashed[n] => slot - TipSlot(n) <= Horizon
+\* S8: when a node votes again after a cooldown (VR-2, later than the
+\* bootstrap round), no certificate of an earlier round can take the block off
+\* its chain, see LateSafe. Meaningful only with History = TRUE.
+S8 ==
+  \A n \in Honest : \A h \in castHistory[n] : h.s8
+
+\* L3, bounded: a cooldown does not last longer than MaxCooldown rounds.
+\* Needs Synchronous = TRUE and an honest quorum.
+L3bounded ==
+  LET last == MaxCert(formedCerts).round IN
+  Round(slot) <= Max2(last, Rboot) + MaxCooldown
+
+\* L5, bounded: Peras does not halt a chain that Praos would extend. It is
+\* violated if the tip of every honest node is past the forecast horizon,
+\* while the longest chain of one of them, without boosts, is not. Needs
+\* Synchronous = TRUE.
+L5notHalted ==
+  LET alive(b) == b # Genesis /\ slot - blockInfo[b].slot <= Horizon IN
+  (Settled /\ ~wallUp /\ Up = Honest) =>
+    ((\E n \in Honest : alive(BestTip({}, known[n])))
+      => \E n \in Honest : alive(PrefTip(n)))
+
+\* A state constraint for halt-l5.cfg, not a property. It leads the search to
+\* the scenario seen on a testnet: Isolated is cut off, the other side makes
+\* certificates and then goes down, and comes back late.
+CertifiedSideDown ==
+  /\ slot > 0 => faults > 0
+  /\ slot < 4 => Up = Honest
+  /\ slot \in 5..10 => wallUp /\ Up = Isolated
+
+\* A state constraint for the late-cert configurations: a partition in the
+\* first two rounds, long enough that both sides make their own chain and
+\* one of them votes. At least R rounds are left to heal until the first
+\* vote after the cooldown, in round 5.
+HealedEarly ==
+  /\ slot \in 1..3 => wallUp
+  /\ slot > 4 => ~wallUp
+
+\* A state constraint for the cooldown configurations. It drops the states
+\* from which L3bounded cannot be violated before MaxSlot. That hides no
+\* violation of L3bounded, as formedCerts only grows.
+CooldownCanBeTooLong ==
+  Max2(MaxCert(formedCerts).round, Rboot) + MaxCooldown < MaxRound
 
 \* Not a property, but a check that a configuration is not too small: TLC
 \* has to find a violation. An honest node votes after a cooldown, that is,
@@ -714,12 +700,14 @@ ParentClosed ==
 
 TypeOK ==
   /\ slot \in 0..MaxSlot
+  /\ faults \in 0..MaxFaults
   /\ nextBlock \in 1..MaxBlock + 1
   /\ DOMAIN blockInfo \subseteq BlockId
   /\ \A b \in Blocks :
        blockInfo[b] \in [slot: 0..MaxSlot, creator: Node,
                          parent: BlockId \cup {Genesis},
-                         cert: Cert \cup {NoCert}]
+                         cert: Cert \cup {NoCert},
+                         path: SUBSET BlockId]
   /\ \A n \in Node :
        /\ known[n] \subseteq BlockId
        /\ seenVotes[n] \subseteq Vote
@@ -728,16 +716,10 @@ TypeOK ==
        /\ latestSeenAt[n] \in 0..MaxSlot
        /\ crashed[n] \in BOOLEAN
        /\ castHistory[n] \subseteq [round: 0..MaxRound, block: BlockId,
-                                     ok: BOOLEAN]
+                                     ok: BOOLEAN, s8: BOOLEAN]
        /\ everLatest[n] \in Cert \cup {NoCert}
        /\ everLatestAt[n] \in 0..MaxSlot
   /\ formedCerts \subseteq Cert
   /\ wallUp \in BOOLEAN
-  /\ \A f \in Node : \A t \in Node : \A i \in 1..Len(chan[f][t]) :
-       LET msg == chan[f][t][i] IN
-       /\ msg.type \in {"vote", "cert", "block"}
-       /\ CASE msg.type = "vote" -> msg.body \in Vote
-            [] msg.type = "cert" -> msg.body \in Cert
-            [] msg.type = "block" -> msg.body \in BlockId
 
 =============================================================================

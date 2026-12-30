@@ -7,8 +7,9 @@ order of work.
 The [test plan](peras-test-plan.md) covers what the testnet scripts check. This
 document covers what tests alone cannot show.
 
-Status: draft. The gaps come from reading the code, not from running it. No
-usable proof exists yet, see [Existing formal work](#existing-formal-work).
+Status: draft. Most gaps come from reading the code. A bounded
+[model](../peras-model-checking/README.md) confirms G4, G5 and the halt of L5. No usable
+proof exists yet, see [Existing formal work](#existing-formal-work).
 
 ## Approach
 
@@ -37,14 +38,14 @@ and as monitors over logs.
 
 | ID | Property | Source | Evidence today |
 |---|---|---|---|
-| S1 | At most one block is certified per round | design, votes and certificates (an assumption there) | `check_peras_logs.py --safety`, over the nodes of every testnet run. The vote DB raises `MultipleWinnersInRound`, but only for votes seen by one node |
-| S2 | An honest pool casts at most one vote per round | implicit; S1 depends on it | `check_peras_logs.py --safety`, as for S1 |
-| S3 | Honest nodes vote only if (VR-1A ∧ VR-1B) ∨ (VR-2A ∧ VR-2B), for a block of allowed age | CIP-140, design | `SpecConformance`: comparison with the Agda model, from the chain to the decision. Before it, a property test against a Haskell model. On testnets, `replay.py` evaluates every decision again |
+| S1 | At most one block is certified per round | design, votes and certificates (an assumption there) | `check_peras_logs.py --safety`, over the nodes of every testnet run. The vote DB raises `MultipleWinnersInRound`, but only for votes seen by one node. Model: holds, unless honest nodes vote twice (G5) |
+| S2 | An honest pool casts at most one vote per round | implicit; S1 depends on it | `check_peras_logs.py --safety`, as for S1. Model: broken by a restart (G5) |
+| S3 | Honest nodes vote only if (VR-1A ∧ VR-1B) ∨ (VR-2A ∧ VR-2B), for a block of allowed age | CIP-140, design | `SpecConformance`: comparison with the Agda model, from the chain to the decision. Before it, a property test against a Haskell model. On testnets, `replay.py` evaluates every decision again. Model: broken by a restart (G4) |
 | S4 | An accepted certificate is backed by distinct eligible seats of total weight ≥ `τ` | design, certificates | Property tests of the committee and of vote aggregation. `SpecConformance` for the quorum |
 | S5 | A certificate in a block of round `r` is valid, newer than the last one on chain, and from a round in `[r-A, r]` | design, block body | Forging: `SpecConformance`, `needCert` property test, `expired-cert`, `replay.py` for the blocks of testnets. Validation: `Test.Consensus.Peras.Cert.InBlock`. Not upstream, see G1 |
 | S6 | The selected chain is the heaviest valid candidate, and the immutable tip never recedes | design, weighted chains | `SpecConformance` for the weight of two forks, ChainDB state machine test, `partition` |
 | S7 | Common prefix: honest nodes never roll back more than weight `k` | CIP-140, Peras paper | None |
-| S8 | A certificate released late cannot overturn the chain after a cooldown | design, attack scenarios | None |
+| S8 | A certificate released late cannot overturn the chain after a cooldown | design, attack scenarios | Model: holds for one early partition, if the healing period outgrows the boost |
 | S9 | A syncing node selects the honest chain, comparing weighted density | design, Genesis | Not implemented. See G3 |
 | S10 | A node downloads at most a bounded number of votes per seat and round | design, equivocation | None with a misbehaving peer |
 
@@ -72,9 +73,9 @@ versions can be checked ("within N rounds").
 |---|---|---|---|
 | L1 | If votes of weight ≥ `τ` are cast for one block, every honest node has the certificate before the round ends | delay ≤ `Δ` | `check_peras_logs.py` |
 | L2 | Successful rounds are followed by successful rounds | honest online weight ≥ `τ`, no vote splitting | `minority-offline`, `epoch-boundary` |
-| L3 | Every cooldown ends, and all honest nodes resume voting in the same round | chain quality, common prefix | `cooldown-recovery` |
+| L3 | Every cooldown ends, and all honest nodes resume voting in the same round | chain quality, common prefix | `cooldown-recovery`. Model: no cooldown lasts longer than `K` rounds, after one early partition |
 | L4 | In a cooldown, the latest certificate gets on chain before it expires | an honest block within `T_CQ` | `cert-inclusion` |
-| L5 | The chain keeps growing whether or not Peras succeeds | Praos assumptions | Counterexample at test parameters, see below |
+| L5 | The chain keeps growing whether or not Peras succeeds | Praos assumptions | Counterexamples on a testnet and in the model, see below |
 | L6 | A late or restarted node obtains the certificates it missed | one honest peer | `node-restart`, `late-join` |
 
 - **L2 is conditional by design.** An adversary with 25% of the stake can prevent
@@ -82,8 +83,23 @@ versions can be checked ("within N rounds").
   splitting.
 - **L5 is the most important one.** Peras may lose its fast settlement, but it
   must not make Praos worse. The finding in the test plan, where a boosted chain
-  with an old tip halts the network, violates L5 with `k = 20`. Whether it can
-  happen with mainnet parameters is open.
+  with an old tip halts the network, violates L5 with `k = 20`. The model finds the
+  same halt (`halt-l5.cfg`), without an adversary and with votes and certificates that
+  survive restarts:
+
+  1. A partition isolates a minority. The other side has a quorum and certifies blocks.
+  2. That side goes down for longer than the forecast horizon. The minority goes on.
+  3. The two sides meet. The boosts make the old chain the heavier one, so all nodes
+     switch to it. Its tip is past the horizon, and nobody can forge.
+
+  With Praos alone they would select the longer chain of the minority and go on.
+- **L5 on mainnet** is not checked, only estimated by hand, with `k = 2160`, `f = 1/20`,
+  `U = 90`, `B = 15`, a horizon of `3k/f` = 36 h, and a certificate in every round. If the
+  partition isolates 20% of the stake, the certified side has to run for about 1.8 h after
+  it, and then be down for more than 36 h. With Praos alone it takes about 12 h. So the
+  outage has to be as long as before, but a much shorter partition is enough. The minority's
+  chain has about 1360 blocks by then, fewer than `k`, so the limit on rollbacks does not
+  stop the switch. Other limits were not looked at.
 
 ## Gaps between specification and code
 
@@ -178,7 +194,12 @@ It needs all of: a cooldown that has begun, a round `c*K` after the certificate 
 chain, less than `R` rounds after the latest certificate, and a start of the round
 before the certificates are back. One such vote does no harm. It takes nodes
 with a quorum that restart together, e.g. after a power failure or an upgrade, to
-certify a block without the healing period. That was not tried out.
+certify a block without the healing period.
+
+The model confirms both. In `restart-g4.cfg` one node restarts and votes too early, in
+`restart-g4-cert.cfg` two nodes with a quorum do, and their block is certified before the
+healing period is over. If certificates survive a restart (`restart-g4-certs-persisted.cfg`),
+neither happens, in all states within the bounds.
 
 `check_peras_logs.py --safety` reports such votes in every scenario, by comparing them
 with the certificates seen before the restart. `restart-in-cooldown` lists that check in
@@ -200,6 +221,14 @@ Affects S2, and through it S1. A node votes only in the first slot of a round
 (`slotInRound /= 0` in `NodeKernel.hs:1342` of `ouroboros-consensus-diffusion`),
 and past votes are kept in memory only. A restart within that slot, or two nodes
 running with the same key, can produce two votes for different blocks.
+
+The model finds the restart (`restart.cfg`). It also finds two certificates in one round
+with honest nodes only (`restart-s1.cfg`), where one double voter is enough to break
+`A_w < 2τ - W`. With `τ = 0.77` that takes 54% of the committee's weight, so on mainnet the
+restarts mainly use up margin against an adversary. If votes survive a restart
+(`restart-votes-persisted.cfg`), S1 and S2 hold in all states within the bounds. #2564
+stores certificates, so it does not close this gap. Two nodes with the same key need another
+solution.
 
 ### G6: the specifications disagree with each other and with the code
 
@@ -249,7 +278,8 @@ Test: "Peras certificates" in `Test.Ouroboros.Storage.ChainDB.Unit`. A node with
 certificate only in a block switches to a longer fork. With the same certificate from
 diffusion it stays. If the gap is closed, that test has to change.
 
-What follows is from reading, it was not tried out:
+What follows is from reading. The model has not found a vote that is too early because of it
+(`block-certs-g9.cfg`), but the simulation is unlikely to reach the case, so this is open:
 
 - Honest nodes rarely notice. The forger of the block has the certificate in its
   database, and offers it by diffusion.
@@ -274,14 +304,24 @@ authors have to say whether nodes should take them from there.
 
 ### 2. Model-check the protocol
 
-A model in TLA+ or Quint with 3 or 4 nodes and small `K`, `R` and `A`.
+A first version is done: [`peras-model-checking`](../peras-model-checking/README.md), in TLA+,
+with 2 to 4 nodes and small `K`, `R` and `A`. The README lists every configuration with its
+result.
 
 - The adversary can delay, withhold, equivocate and split votes.
 - The environment can crash and restart nodes and partition the network.
-- Check S1, S2, S8, L3 and L5.
+- S1, S2, S3, S5, S8 and bounded versions of L3 and L5 are checked.
 
-It answers G4 and G5 directly, and shows under which parameters the halt of L5
-can happen. A bounded model finds errors, it does not prove their absence.
+Results: G4 and G5 are real and do harm, and storing certificates and votes closes them. The
+halt of L5 follows from the protocol, not from the code. A bounded model finds errors, it does
+not prove their absence.
+
+To do:
+
+- S8 and L3 with an adversary that also forges blocks, and a directed search for G9.
+- Under which parameters the halt of L5 can happen. The estimate for mainnet above is not from
+  the model.
+- Compare the rules of the model with the test vectors of the Agda model.
 
 ### 3. Prove the core
 
@@ -460,5 +500,7 @@ Open points:
 
 1. G1: confirm the rule with the authors of the design, then send it upstream.
 2. G6 and G9: choose the normative rules, and the open differences of step 4.
-3. Step 2: a first model with cooldown, restart and partition.
-4. Step 5: votes and certificates of a misbehaving node.
+3. L5: take the halt to the authors of the design. It is in the protocol.
+4. G5: store the votes cast, next to the certificates of #2564.
+5. Step 2: the open points of the model.
+6. Step 5: votes and certificates of a misbehaving node.

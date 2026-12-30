@@ -1,0 +1,304 @@
+./run.sh cfg/restart-g4-cert.cfg -difftrace
+
+Error: Invariant S3noEarlyCert is violated.
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+/\ latestSeenAt = <<0, 0>>
+/\ castHistory = <<{}, {}>>
+/\ everLatestAt = <<0, 0>>
+/\ slot = 0
+/\ everLatest = <<[round |-> -1, block |-> 0], [round |-> -1, block |-> 0]>>
+/\ faults = 0
+/\ wallUp = FALSE
+/\ formedCerts = {}
+/\ blockInfo = << >>
+/\ nextBlock = 1
+/\ crashed = <<FALSE, FALSE>>
+/\ known = <<{}, {}>>
+/\ seenVotes = <<{}, {}>>
+/\ seenCerts = <<{}, {}>>
+/\ latestSeen = <<[round |-> -1, block |-> 0], [round |-> -1, block |-> 0]>>
+
+State 2: <Forge line 403, col 3 to line 412, col 34 of module Peras>
+/\ blockInfo = << [ slot |-> 0,
+     path |-> {1},
+     creator |-> 1,
+     parent |-> 0,
+     cert |-> [round |-> -1, block |-> 0] ] >>
+/\ nextBlock = 2
+/\ known = <<{1}, {}>>
+
+State 3: <Asynchronous line 562, col 3 to line 566, col 66 of module Peras>
+/\ slot = 1
+
+State 4: <Asynchronous line 562, col 3 to line 566, col 66 of module Peras>
+/\ known = <<{1}, {1}>>
+
+State 5: <Asynchronous line 562, col 3 to line 566, col 66 of module Peras>
+/\ slot = 2
+
+State 6: <CastVote line 377, col 3 to line 389, col 80 of module Peras>
+/\ castHistory = <<{[round |-> 1, block |-> 1, ok |-> TRUE, s8 |-> TRUE]}, {}>>
+/\ seenVotes = <<{[round |-> 1, block |-> 1, voter |-> 1]}, {}>>
+
+State 7: <CastVote line 377, col 3 to line 389, col 80 of module Peras>
+/\ castHistory = << {[round |-> 1, block |-> 1, ok |-> TRUE, s8 |-> TRUE]},
+   {[round |-> 1, block |-> 1, ok |-> TRUE, s8 |-> TRUE]} >>
+/\ seenVotes = << {[round |-> 1, block |-> 1, voter |-> 1]},
+   {[round |-> 1, block |-> 1, voter |-> 2]} >>
+
+State 8: <Asynchronous line 562, col 3 to line 566, col 66 of module Peras>
+/\ slot = 3
+
+State 9: <Asynchronous line 562, col 3 to line 566, col 66 of module Peras>
+/\ latestSeenAt = <<3, 0>>
+/\ everLatestAt = <<3, 0>>
+/\ everLatest = <<[round |-> 1, block |-> 1], [round |-> -1, block |-> 0]>>
+/\ formedCerts = {[round |-> 1, block |-> 1]}
+/\ seenVotes = << { [round |-> 1, block |-> 1, voter |-> 1],
+     [round |-> 1, block |-> 1, voter |-> 2] },
+   {[round |-> 1, block |-> 1, voter |-> 2]} >>
+/\ seenCerts = <<{[round |-> 1, block |-> 1]}, {}>>
+/\ latestSeen = <<[round |-> 1, block |-> 1], [round |-> -1, block |-> 0]>>
+
+State 10: <Asynchronous line 562, col 3 to line 566, col 66 of module Peras>
+/\ latestSeenAt = <<3, 3>>
+/\ everLatestAt = <<3, 3>>
+/\ everLatest = <<[round |-> 1, block |-> 1], [round |-> 1, block |-> 1]>>
+/\ seenVotes = << { [round |-> 1, block |-> 1, voter |-> 1],
+     [round |-> 1, block |-> 1, voter |-> 2] },
+   { [round |-> 1, block |-> 1, voter |-> 1],
+     [round |-> 1, block |-> 1, voter |-> 2] } >>
+/\ seenCerts = <<{[round |-> 1, block |-> 1]}, {[round |-> 1, block |-> 1]}>>
+/\ latestSeen = <<[round |-> 1, block |-> 1], [round |-> 1, block |-> 1]>>
+
+State 11: <Asynchronous line 562, col 3 to line 566, col 66 of module Peras>
+/\ slot = 4
+
+State 12: <CastVote line 377, col 3 to line 389, col 80 of module Peras>
+/\ castHistory = << { [round |-> 1, block |-> 1, ok |-> TRUE, s8 |-> TRUE],
+     [round |-> 2, block |-> 1, ok |-> TRUE, s8 |-> TRUE] },
+   {[round |-> 1, block |-> 1, ok |-> TRUE, s8 |-> TRUE]} >>
+/\ seenVotes = << { [round |-> 1, block |-> 1, voter |-> 1],
+     [round |-> 1, block |-> 1, voter |-> 2],
+     [round |-> 2, block |-> 1, voter |-> 1] },
+   { [round |-> 1, block |-> 1, voter |-> 1],
+     [round |-> 1, block |-> 1, voter |-> 2] } >>
+
+State 13: <CastVote line 377, col 3 to line 389, col 80 of module Peras>
+/\ castHistory = << { [round |-> 1, block |-> 1, ok |-> TRUE, s8 |-> TRUE],
+     [round |-> 2, block |-> 1, ok |-> TRUE, s8 |-> TRUE] },
+   { [round |-> 1, block |-> 1, ok |-> TRUE, s8 |-> TRUE],
+     [round |-> 2, block |-> 1, ok |-> TRUE, s8 |-> TRUE] } >>
+/\ seenVotes = << { [round |-> 1, block |-> 1, voter |-> 1],
+     [round |-> 1, block |-> 1, voter |-> 2],
+     [round |-> 2, block |-> 1, voter |-> 1] },
+   { [round |-> 1, block |-> 1, voter |-> 1],
+     [round |-> 1, block |-> 1, voter |-> 2],
+     [round |-> 2, block |-> 1, voter |-> 2] } >>
+
+State 14: <Asynchronous line 562, col 3 to line 566, col 66 of module Peras>
+/\ slot = 5
+
+State 15: <Asynchronous line 562, col 3 to line 566, col 66 of module Peras>
+/\ latestSeenAt = <<5, 3>>
+/\ everLatestAt = <<5, 3>>
+/\ everLatest = <<[round |-> 2, block |-> 1], [round |-> 1, block |-> 1]>>
+/\ formedCerts = {[round |-> 1, block |-> 1], [round |-> 2, block |-> 1]}
+/\ seenVotes = << { [round |-> 1, block |-> 1, voter |-> 1],
+     [round |-> 1, block |-> 1, voter |-> 2],
+     [round |-> 2, block |-> 1, voter |-> 1],
+     [round |-> 2, block |-> 1, voter |-> 2] },
+   { [round |-> 1, block |-> 1, voter |-> 1],
+     [round |-> 1, block |-> 1, voter |-> 2],
+     [round |-> 2, block |-> 1, voter |-> 2] } >>
+/\ seenCerts = << {[round |-> 1, block |-> 1], [round |-> 2, block |-> 1]},
+   {[round |-> 1, block |-> 1]} >>
+/\ latestSeen = <<[round |-> 2, block |-> 1], [round |-> 1, block |-> 1]>>
+
+State 16: <Asynchronous line 562, col 3 to line 566, col 66 of module Peras>
+/\ latestSeenAt = <<5, 5>>
+/\ everLatestAt = <<5, 5>>
+/\ everLatest = <<[round |-> 2, block |-> 1], [round |-> 2, block |-> 1]>>
+/\ seenCerts = << {[round |-> 1, block |-> 1], [round |-> 2, block |-> 1]},
+   {[round |-> 1, block |-> 1], [round |-> 2, block |-> 1]} >>
+/\ latestSeen = <<[round |-> 2, block |-> 1], [round |-> 2, block |-> 1]>>
+
+State 17: <Asynchronous line 562, col 3 to line 566, col 66 of module Peras>
+/\ slot = 6
+
+State 18: <CastVote line 377, col 3 to line 389, col 80 of module Peras>
+/\ castHistory = << { [round |-> 1, block |-> 1, ok |-> TRUE, s8 |-> TRUE],
+     [round |-> 2, block |-> 1, ok |-> TRUE, s8 |-> TRUE],
+     [round |-> 3, block |-> 1, ok |-> TRUE, s8 |-> TRUE] },
+   { [round |-> 1, block |-> 1, ok |-> TRUE, s8 |-> TRUE],
+     [round |-> 2, block |-> 1, ok |-> TRUE, s8 |-> TRUE] } >>
+/\ seenVotes = << { [round |-> 1, block |-> 1, voter |-> 1],
+     [round |-> 1, block |-> 1, voter |-> 2],
+     [round |-> 2, block |-> 1, voter |-> 1],
+     [round |-> 2, block |-> 1, voter |-> 2],
+     [round |-> 3, block |-> 1, voter |-> 1] },
+   { [round |-> 1, block |-> 1, voter |-> 1],
+     [round |-> 1, block |-> 1, voter |-> 2],
+     [round |-> 2, block |-> 1, voter |-> 2] } >>
+
+State 19: <CastVote line 377, col 3 to line 389, col 80 of module Peras>
+/\ castHistory = << { [round |-> 1, block |-> 1, ok |-> TRUE, s8 |-> TRUE],
+     [round |-> 2, block |-> 1, ok |-> TRUE, s8 |-> TRUE],
+     [round |-> 3, block |-> 1, ok |-> TRUE, s8 |-> TRUE] },
+   { [round |-> 1, block |-> 1, ok |-> TRUE, s8 |-> TRUE],
+     [round |-> 2, block |-> 1, ok |-> TRUE, s8 |-> TRUE],
+     [round |-> 3, block |-> 1, ok |-> TRUE, s8 |-> TRUE] } >>
+/\ seenVotes = << { [round |-> 1, block |-> 1, voter |-> 1],
+     [round |-> 1, block |-> 1, voter |-> 2],
+     [round |-> 2, block |-> 1, voter |-> 1],
+     [round |-> 2, block |-> 1, voter |-> 2],
+     [round |-> 3, block |-> 1, voter |-> 1] },
+   { [round |-> 1, block |-> 1, voter |-> 1],
+     [round |-> 1, block |-> 1, voter |-> 2],
+     [round |-> 2, block |-> 1, voter |-> 2],
+     [round |-> 3, block |-> 1, voter |-> 2] } >>
+
+State 20: <Asynchronous line 562, col 3 to line 566, col 66 of module Peras>
+/\ slot = 7
+
+State 21: <Asynchronous line 562, col 3 to line 566, col 66 of module Peras>
+/\ slot = 8
+
+State 22: <Asynchronous line 562, col 3 to line 566, col 66 of module Peras>
+/\ slot = 9
+
+State 23: <Asynchronous line 562, col 3 to line 566, col 66 of module Peras>
+/\ slot = 10
+
+State 24: <Asynchronous line 562, col 3 to line 566, col 66 of module Peras>
+/\ latestSeenAt = <<5, 10>>
+/\ everLatestAt = <<5, 10>>
+/\ everLatest = <<[round |-> 2, block |-> 1], [round |-> 3, block |-> 1]>>
+/\ formedCerts = { [round |-> 1, block |-> 1],
+  [round |-> 2, block |-> 1],
+  [round |-> 3, block |-> 1] }
+/\ seenVotes = << { [round |-> 1, block |-> 1, voter |-> 1],
+     [round |-> 1, block |-> 1, voter |-> 2],
+     [round |-> 2, block |-> 1, voter |-> 1],
+     [round |-> 2, block |-> 1, voter |-> 2],
+     [round |-> 3, block |-> 1, voter |-> 1] },
+   { [round |-> 1, block |-> 1, voter |-> 1],
+     [round |-> 1, block |-> 1, voter |-> 2],
+     [round |-> 2, block |-> 1, voter |-> 2],
+     [round |-> 3, block |-> 1, voter |-> 1],
+     [round |-> 3, block |-> 1, voter |-> 2] } >>
+/\ seenCerts = << {[round |-> 1, block |-> 1], [round |-> 2, block |-> 1]},
+   { [round |-> 1, block |-> 1],
+     [round |-> 2, block |-> 1],
+     [round |-> 3, block |-> 1] } >>
+/\ latestSeen = <<[round |-> 2, block |-> 1], [round |-> 3, block |-> 1]>>
+
+State 25: <Asynchronous line 562, col 3 to line 566, col 66 of module Peras>
+/\ latestSeenAt = <<10, 10>>
+/\ everLatestAt = <<10, 10>>
+/\ everLatest = <<[round |-> 3, block |-> 1], [round |-> 3, block |-> 1]>>
+/\ seenVotes = << { [round |-> 1, block |-> 1, voter |-> 1],
+     [round |-> 1, block |-> 1, voter |-> 2],
+     [round |-> 2, block |-> 1, voter |-> 1],
+     [round |-> 2, block |-> 1, voter |-> 2],
+     [round |-> 3, block |-> 1, voter |-> 1],
+     [round |-> 3, block |-> 1, voter |-> 2] },
+   { [round |-> 1, block |-> 1, voter |-> 1],
+     [round |-> 1, block |-> 1, voter |-> 2],
+     [round |-> 2, block |-> 1, voter |-> 2],
+     [round |-> 3, block |-> 1, voter |-> 1],
+     [round |-> 3, block |-> 1, voter |-> 2] } >>
+/\ seenCerts = << { [round |-> 1, block |-> 1],
+     [round |-> 2, block |-> 1],
+     [round |-> 3, block |-> 1] },
+   { [round |-> 1, block |-> 1],
+     [round |-> 2, block |-> 1],
+     [round |-> 3, block |-> 1] } >>
+/\ latestSeen = <<[round |-> 3, block |-> 1], [round |-> 3, block |-> 1]>>
+
+State 26: <Crash line 505, col 3 to line 516, col 56 of module Peras>
+/\ latestSeenAt = <<0, 10>>
+/\ faults = 1
+/\ crashed = <<TRUE, FALSE>>
+/\ seenVotes = << {},
+   { [round |-> 1, block |-> 1, voter |-> 1],
+     [round |-> 1, block |-> 1, voter |-> 2],
+     [round |-> 2, block |-> 1, voter |-> 2],
+     [round |-> 3, block |-> 1, voter |-> 1],
+     [round |-> 3, block |-> 1, voter |-> 2] } >>
+/\ seenCerts = << {},
+   { [round |-> 1, block |-> 1],
+     [round |-> 2, block |-> 1],
+     [round |-> 3, block |-> 1] } >>
+/\ latestSeen = <<[round |-> -1, block |-> 0], [round |-> 3, block |-> 1]>>
+
+State 27: <Restart line 519, col 3 to line 523, col 56 of module Peras>
+/\ crashed = <<FALSE, FALSE>>
+
+State 28: <Crash line 505, col 3 to line 516, col 56 of module Peras>
+/\ latestSeenAt = <<0, 0>>
+/\ faults = 2
+/\ crashed = <<FALSE, TRUE>>
+/\ seenVotes = <<{}, {}>>
+/\ seenCerts = <<{}, {}>>
+/\ latestSeen = <<[round |-> -1, block |-> 0], [round |-> -1, block |-> 0]>>
+
+State 29: <CastVote line 377, col 3 to line 389, col 80 of module Peras>
+/\ castHistory = << { [round |-> 1, block |-> 1, ok |-> TRUE, s8 |-> TRUE],
+     [round |-> 2, block |-> 1, ok |-> TRUE, s8 |-> TRUE],
+     [round |-> 3, block |-> 1, ok |-> TRUE, s8 |-> TRUE],
+     [round |-> 5, block |-> 1, ok |-> FALSE, s8 |-> TRUE] },
+   { [round |-> 1, block |-> 1, ok |-> TRUE, s8 |-> TRUE],
+     [round |-> 2, block |-> 1, ok |-> TRUE, s8 |-> TRUE],
+     [round |-> 3, block |-> 1, ok |-> TRUE, s8 |-> TRUE] } >>
+/\ seenVotes = <<{[round |-> 5, block |-> 1, voter |-> 1]}, {}>>
+
+State 30: <Restart line 519, col 3 to line 523, col 56 of module Peras>
+/\ crashed = <<FALSE, FALSE>>
+
+State 31: <CastVote line 377, col 3 to line 389, col 80 of module Peras>
+/\ castHistory = << { [round |-> 1, block |-> 1, ok |-> TRUE, s8 |-> TRUE],
+     [round |-> 2, block |-> 1, ok |-> TRUE, s8 |-> TRUE],
+     [round |-> 3, block |-> 1, ok |-> TRUE, s8 |-> TRUE],
+     [round |-> 5, block |-> 1, ok |-> FALSE, s8 |-> TRUE] },
+   { [round |-> 1, block |-> 1, ok |-> TRUE, s8 |-> TRUE],
+     [round |-> 2, block |-> 1, ok |-> TRUE, s8 |-> TRUE],
+     [round |-> 3, block |-> 1, ok |-> TRUE, s8 |-> TRUE],
+     [round |-> 5, block |-> 1, ok |-> FALSE, s8 |-> TRUE] } >>
+/\ seenVotes = << {[round |-> 5, block |-> 1, voter |-> 1]},
+   {[round |-> 5, block |-> 1, voter |-> 2]} >>
+
+State 32: <Asynchronous line 562, col 3 to line 566, col 66 of module Peras>
+/\ latestSeenAt = <<10, 0>>
+/\ castHistory = << { [round |-> 1, block |-> 1, ok |-> TRUE, s8 |-> TRUE],
+     [round |-> 2, block |-> 1, ok |-> TRUE, s8 |-> TRUE],
+     [round |-> 3, block |-> 1, ok |-> TRUE, s8 |-> TRUE],
+     [round |-> 5, block |-> 1, ok |-> FALSE, s8 |-> TRUE] },
+   { [round |-> 1, block |-> 1, ok |-> TRUE, s8 |-> TRUE],
+     [round |-> 2, block |-> 1, ok |-> TRUE, s8 |-> TRUE],
+     [round |-> 3, block |-> 1, ok |-> TRUE, s8 |-> TRUE],
+     [round |-> 5, block |-> 1, ok |-> FALSE, s8 |-> TRUE] } >>
+/\ everLatestAt = <<10, 10>>
+/\ slot = 10
+/\ everLatest = <<[round |-> 5, block |-> 1], [round |-> 3, block |-> 1]>>
+/\ faults = 2
+/\ wallUp = FALSE
+/\ formedCerts = { [round |-> 1, block |-> 1],
+  [round |-> 2, block |-> 1],
+  [round |-> 3, block |-> 1],
+  [round |-> 5, block |-> 1] }
+/\ blockInfo = << [ slot |-> 0,
+     path |-> {1},
+     creator |-> 1,
+     parent |-> 0,
+     cert |-> [round |-> -1, block |-> 0] ] >>
+/\ nextBlock = 2
+/\ crashed = <<FALSE, FALSE>>
+/\ known = <<{1}, {1}>>
+/\ seenVotes = << { [round |-> 5, block |-> 1, voter |-> 1],
+     [round |-> 5, block |-> 1, voter |-> 2] },
+   {[round |-> 5, block |-> 1, voter |-> 2]} >>
+/\ seenCerts = <<{[round |-> 5, block |-> 1]}, {}>>
+/\ latestSeen = <<[round |-> 5, block |-> 1], [round |-> -1, block |-> 0]>>
+

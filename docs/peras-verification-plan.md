@@ -41,7 +41,7 @@ and as monitors over logs.
 | S2 | An honest pool casts at most one vote per round | implicit; S1 depends on it | `check_peras_logs.py --safety`, as for S1 |
 | S3 | Honest nodes vote only if (VR-1A ∧ VR-1B) ∨ (VR-2A ∧ VR-2B), for a block of allowed age | CIP-140, design | `SpecConformance`: comparison with the Agda model, from the chain to the decision. Before it, a property test against a Haskell model. On testnets, `replay.py` evaluates every decision again |
 | S4 | An accepted certificate is backed by distinct eligible seats of total weight ≥ `τ` | design, certificates | Property tests of the committee and of vote aggregation |
-| S5 | A certificate in a block of round `r` is valid, newer than the last one on chain, and from a round in `[r-A, r]` | design, block body | Forging side only (`SpecConformance`, `needCert` property test, `expired-cert`, `replay.py` for the blocks of testnets). See G1 |
+| S5 | A certificate in a block of round `r` is valid, newer than the last one on chain, and from a round in `[r-A, r]` | design, block body | Forging: `SpecConformance`, `needCert` property test, `expired-cert`, `replay.py` for the blocks of testnets. Validation: `Test.Consensus.Peras.Cert.InBlock`. Not upstream, see G1 |
 | S6 | The selected chain is the heaviest valid candidate, and the immutable tip never recedes | design, weighted chains | ChainDB state machine test, `partition` |
 | S7 | Common prefix: honest nodes never roll back more than weight `k` | CIP-140, Peras paper | None |
 | S8 | A certificate released late cannot overturn the chain after a cooldown | design, attack scenarios | None |
@@ -91,53 +91,60 @@ Paths are relative to
 `packages/ouroboros-consensus/ouroboros-consensus/src/ouroboros-consensus/Ouroboros/Consensus/`
 unless they start with `packages/` or name another package.
 
-### G1: the round of a certificate in a block is not checked
+### G1: the round of a certificate in a block was not checked
 
-Affects S5. The ledger's `validatePerasCert`
+Affects S5. Fixed here, not upstream. The authors of the design still have to confirm
+the rule: it changes which blocks are valid, so all nodes have to agree on it.
+
+The ledger's `validatePerasCert`
 (`packages/cardano-ledger/eras/dijkstra/impl/src/Cardano/Ledger/Dijkstra/BlockBody/Internal.hs:271`)
-always returns `True` and leaves validation to consensus. Consensus
-(`Ledger/Extended.hs:400`) checks the cryptography and the quorum, but neither
-that the round is in `[r-A, r]` nor that it is newer than the last certificate on
-chain. An older certificate is accepted and absorbed with `max`
-(`Ledger/Extended.hs:375`).
+always returns `True` and leaves validation to consensus. Consensus only checked the
+cryptography and the quorum. Now `checkPerasCertInBlockRound`
+(`Peras/Cert/Inclusion.hs`), called when a block is applied (`Ledger/Extended.hs`), also
+rejects a certificate
 
-- An implementation that follows the design rejects such a block and this one
-  accepts it, which can split the chain.
-- The design relies on increasing rounds to limit an adversary to about one
-  certificate per round on chain. That limit does not hold.
+- from more than `A` rounds before the block,
+- that is not newer than the latest one on the chain that the block extends,
+- of a later round than the block.
 
-`Test.Consensus.Peras.Cert.InBlock`, in the tests of `ouroboros-consensus`, confirms
-it. These blocks are accepted, and the design rejects them:
+`A` is that of the epoch of the block, as when a block is forged. Blocks that are
+applied again, e.g. from disk at startup, are not checked again.
 
-- with a certificate older than `A` rounds,
-- with the certificate that is already on chain, or an older one,
-- with a certificate of a later round than the block.
+Without the rule, an implementation that follows the design rejects blocks that this one
+accepts, which can split the chain. The design also relies on increasing rounds to limit
+an adversary to about one certificate per round on chain.
 
-The tests fail once such a block is rejected, so that they are updated with the rule.
-Honest nodes do not make such blocks: `replay.py` checks this on every testnet run.
+Tests: `Test.Consensus.Peras.Cert.InBlock` applies such blocks. A property in
+`Test.Consensus.Peras.Cert.Inclusion` checks that a certificate that `needCert` includes
+is valid in the block, unless it is from a later round. `needCert` follows the CIP and
+does not exclude those, but a node whose clock is behind can have seen one. The ChainDB
+thus does not consider it for inclusion (`getPerasCertInclusionView`). That has no test.
+On a testnet (`cert-inclusion`, 2026-12-30) all nodes accepted the certificates in blocks.
 
-The gap is also upstream, as of 2026-12-29:
+One case is left in which an honest node could forge an invalid block. It chooses the
+parent of the block first, and decides about the certificate later, on its chain at that
+time. If it switches to a fork in between, the parent can already have the certificate.
+That window is short, and it was not observed.
+
+The gap is upstream, as of 2026-12-29:
 
 - At the tip of the [stack of PRs](https://github.com/IntersectMBO/ouroboros-consensus/stack/2570)
-  (`object_diffusion/gsm`, `d188b52`) the function is the same. `perasCertMaxRounds` is
-  only used to decide what to include, never to validate a block.
+  (`object_diffusion/gsm`, `d188b52`) `perasCertMaxRounds` is only used to decide what to
+  include, never to validate a block.
 - [#2577](https://github.com/IntersectMBO/ouroboros-consensus/pull/2577) stops
   resolving rounds of the next epoch, and nothing else.
 - The work in progress that moves the validation to the ledger
   ([cardano-peras#152](https://github.com/tweag/cardano-peras/issues/152)) mirrors the
   function, so it has the same gap.
 
-In effect a certificate can be from the epoch of the block or the one before. On
-mainnet that is up to 9600 rounds, while `A` is 484.
+There a certificate can be from the epoch of the block or the one before. On mainnet that
+is up to 9600 rounds, while `A` is 484.
 
 An expired certificate may be more than wasted space. `K` is longer than `A` by a
 common prefix window, so that all nodes agree on the latest certificate on chain
 when they resume voting (VR-2B). A certificate that was withheld and is included
 later than `A` rounds changes that round without this window. This follows from the
-design, it was not tried out. A certificate of a later round than the block is no
-concern in practice: it would need the votes of honest nodes before that round.
-
-To do: decide whether the design or the code is right.
+design, it was not tried out.
 
 ### G2: votes and certificates are accepted without checking block age or future rounds
 
@@ -402,8 +409,7 @@ Open points:
 
 ## Next steps
 
-1. G1: decide which side is right. If it is the design, check the round of the
-   certificate in `extractAndValidatePerasCertFromBlock`.
+1. G1: confirm the rule with the authors of the design, then send it upstream.
 2. G6: choose the normative rules, and the two open differences of step 4.
 3. Step 2: a first model with cooldown, restart and partition.
 4. Step 5: votes and certificates of a misbehaving node.

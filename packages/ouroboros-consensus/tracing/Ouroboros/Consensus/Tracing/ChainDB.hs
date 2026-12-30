@@ -3676,6 +3676,11 @@ instance
       [ "kind" .= String "ExtValidationErrorPerasCertInBlock"
       , "error" .= String (showT err)
       ]
+  forMachine _dtal (ExtValidationErrorPerasCertInBlockRound err) =
+    mconcat
+      [ "kind" .= String "ExtValidationErrorPerasCertInBlockRound"
+      , "error" .= String (showT err)
+      ]
   forMachine _dtal (ExtValidationErrorLeiosCert err) =
     mconcat
       [ "kind" .= String "ExtValidationErrorLeiosCert"
@@ -3688,6 +3693,8 @@ instance
     "Could not resolve the Peras epoch context: " <> showT err
   forHuman (ExtValidationErrorPerasCertInBlock err) =
     "Invalid Peras certificate in block: " <> showT err
+  forHuman (ExtValidationErrorPerasCertInBlockRound err) =
+    "Peras certificate of a wrong round in block: " <> showT err
   forHuman (ExtValidationErrorLeiosCert err) =
     "Invalid Leios certificate in block: " <> showT err
 
@@ -3695,6 +3702,7 @@ instance
   asMetrics (ExtValidationErrorHeader err) = asMetrics err
   asMetrics ExtValidationErrorPerasEpochContextResolver{} = []
   asMetrics ExtValidationErrorPerasCertInBlock{} = []
+  asMetrics ExtValidationErrorPerasCertInBlockRound{} = []
   asMetrics ExtValidationErrorLeiosCert{} = []
 
 instance

@@ -63,32 +63,41 @@ import Ouroboros.Consensus.Block.Abstract
   , SlotNo (..)
   , StandardHash
   , StorageConfig
+  , blockSlot
   , castPoint
   )
 import Ouroboros.Consensus.Block.SupportsPeras
   ( BlockSupportsPeras (..)
   , IsPerasCert (..)
-  , PerasEpochContext
+  , PerasEpochContext (..)
   , PerasRoundNo
   , ValidatedPerasCert (..)
   , pattern NoPerasEnabled
   )
 import Ouroboros.Consensus.BlockchainTime.API (CurrentSlot (..))
 import Ouroboros.Consensus.Config
+import Ouroboros.Consensus.HardFork.History.Qry (slotToPerasRoundNo')
 import Ouroboros.Consensus.HeaderValidation
 import Ouroboros.Consensus.Ledger.Abstract
 import Ouroboros.Consensus.Ledger.Peras (PerasState (..))
 import Ouroboros.Consensus.Ledger.SupportsProtocol
 import Ouroboros.Consensus.Ledger.Tables.Utils (forgetLedgerTables)
 import Ouroboros.Consensus.Leios.Cert (LeiosCertRejection)
+import Ouroboros.Consensus.Peras.Cert.Inclusion
+  ( PerasCertInBlockRoundError
+  , checkPerasCertInBlockRound
+  )
 import Ouroboros.Consensus.Peras.Context
   ( PerasEpochContextNotFoundForRound (..)
   , PerasEpochContextResolver (..)
   , StateSupportsPerasEpochContext (..)
+  , TimeResolutionContext (..)
   , initPerasEpochContextResolverFromUntickedState
+  , runQueryWithContext
   , tickPerasEpochContextResolver
   , unsafeResolveRoundNo
   )
+import Ouroboros.Consensus.Peras.Params (PerasEnabled, pattern PerasEnabled)
 import Ouroboros.Consensus.Protocol.Abstract
 import Ouroboros.Consensus.Storage.Serialisation
 import Ouroboros.Consensus.Util.IOLike (MonadSTM (STM))
@@ -103,6 +112,8 @@ data ExtValidationError blk
   | ExtValidationErrorHeader !(HeaderError blk)
   | ExtValidationErrorPerasEpochContextResolver !PerasEpochContextNotFoundForRound
   | ExtValidationErrorPerasCertInBlock !(PerasError blk)
+  | -- | The round of the block's Peras certificate does not allow it there.
+    ExtValidationErrorPerasCertInBlockRound !PerasCertInBlockRoundError
   | -- | The block's Leios certificate does not establish its claim.
     ExtValidationErrorLeiosCert !LeiosCertRejection
   deriving Generic
@@ -313,6 +324,7 @@ applyHelper ::
   ( HasCallStack
   , LedgerSupportsProtocol blk
   , BlockSupportsPeras blk
+  , StateSupportsPerasEpochContext blk
   ) =>
   ( HasCallStack =>
     ComputeLedgerEvents ->
@@ -351,9 +363,24 @@ applyHelper f opts cfg blk TickedExtLedgerState{..} = do
     -- ExtLedgerState', the 'PerasEpochContextResolver' has already been put to
     -- the right state by the ticking.
     let perasResolver = perasEpochContextResolver tickedPerasState
+        latestOnChain = latestPerasCertOnChainRound tickedPerasState
+        -- The slot of the block is that of the tip of the new ledger state, so
+        -- its round is within the horizon.
+        blockRound =
+          runQueryWithContext
+            ( TimeResolutionContext
+                (configLedger $ getExtLedgerCfg cfg)
+                (lrResult ledgerResult)
+            )
+            (slotToPerasRoundNo' (blockSlot blk))
+    mbPerasCert <-
+      extractAndValidatePerasCertFromBlock
+        perasResolver
+        (bimap show (fmap fst) blockRound)
+        latestOnChain
+        blk
     -- Update the latest Peras certificate round if the new block contains a
-    -- certificate from a round more recent than the currently cached one.
-    mbPerasCert <- extractAndValidatePerasCertFromBlock perasResolver blk
+    -- certificate, which is then newer than the currently cached one.
     pure $
       PerasState
         { perasEpochContextResolver =
@@ -361,7 +388,7 @@ applyHelper f opts cfg blk TickedExtLedgerState{..} = do
         , latestPerasCertOnChainRound =
             updateLatestPerasCertOnChainRound
               (getPerasCertRound <$> mbPerasCert)
-              (latestPerasCertOnChainRound tickedPerasState)
+              latestOnChain
         }
 
   pure $
@@ -396,19 +423,31 @@ updateLatestPerasCertOnChainRound mbCertInBlockRound prevLatestCertRound =
 -- This can fail in several ways:
 -- 1. The block contains a Peras certificate that cannot be deserialized (temporary).
 -- 2. The certificate claims to be from a round we cannot resolve.
--- 3. The certificate is invalid in the epoch resolved for its round.
+-- 3. The round of the certificate does not allow it in this block, see
+--    'checkPerasCertInBlockRound'.
+-- 4. The certificate is invalid in the epoch resolved for its round.
 extractAndValidatePerasCertFromBlock ::
   forall blk.
   BlockSupportsPeras blk =>
   PerasEpochContextResolver blk ->
+  -- | Round of the block, or why it is unknown. Only used if there is a
+  -- certificate.
+  Either String (PerasEnabled PerasRoundNo) ->
+  -- | Round of the latest certificate on the chain that the block extends
+  StrictMaybe PerasRoundNo ->
   blk ->
   Except (LedgerErr ExtLedgerState blk) (Maybe (ValidatedPerasCert blk))
-extractAndValidatePerasCertFromBlock perasResolver blk = do
+extractAndValidatePerasCertFromBlock perasResolver mbBlockRound latestOnChain blk = do
   getPerasCertInBlockOrFail blk >>= \case
     Nothing ->
       pure Nothing
     Just cert -> do
       let roundNo = getPerasCertRound cert
+      blockRound <- blockRoundOrFail roundNo
+      -- @A@ is that of the round of the block, as in 'needCert'.
+      blockContext <- resolveRoundNoOrFail blockRound
+      withExcept ExtValidationErrorPerasCertInBlockRound . except $
+        checkPerasCertInBlockRound (pecParams blockContext) blockRound latestOnChain roundNo
       context <- resolveRoundNoOrFail roundNo
       Just <$> verifyPerasCertOrFail context cert
  where
@@ -416,6 +455,16 @@ extractAndValidatePerasCertFromBlock perasResolver blk = do
     withExcept ExtValidationErrorPerasCertInBlock
       . except
       . getPerasCertInBlock
+
+  blockRoundOrFail certRound = case mbBlockRound of
+    Right (PerasEnabled blockRound) -> pure blockRound
+    Right NoPerasEnabled -> failWith "Peras is not enabled in the slot of the block"
+    Left reason -> failWith $ "the round of the block is unknown: " <> reason
+   where
+    failWith =
+      throwError
+        . ExtValidationErrorPerasEpochContextResolver
+        . PerasEpochContextNotFoundForRound certRound
 
   resolveRoundNoOrFail =
     withExcept ExtValidationErrorPerasEpochContextResolver

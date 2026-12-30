@@ -1,4 +1,5 @@
 {-# LANGUAGE DataKinds #-}
+{-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE NamedFieldPuns #-}
 {-# LANGUAGE TypeApplications #-}
 
@@ -11,10 +12,7 @@
 -- 2. its round is greater than that of the previous certificate on chain, and
 -- 3. its round lies between @r - A@ and @r@.
 --
--- Only the first is checked at the moment. For the others, these tests record what
--- the implementation does as well as what the design asks for. An implementation
--- that follows the design rejects blocks that this one accepts, so that the chain
--- could split.
+-- All nodes have to agree on these rules, otherwise the chain could split.
 module Test.Consensus.Peras.Cert.InBlock (tests) where
 
 import Cardano.Ledger.BaseTypes (knownNonZeroBounded)
@@ -32,6 +30,7 @@ import Ouroboros.Consensus.HardFork.History (EraParams (..))
 import Ouroboros.Consensus.Ledger.Abstract
 import Ouroboros.Consensus.Ledger.Extended
 import Ouroboros.Consensus.Ledger.Peras (PerasState (..))
+import Ouroboros.Consensus.Peras.Cert.Inclusion (PerasCertInBlockRoundError (..))
 import Ouroboros.Consensus.Peras.Cert.Mock (MockPerasCert (..))
 import Ouroboros.Consensus.Peras.Crypto.Mock (unsafeIntToSeatIndex)
 import Ouroboros.Consensus.Storage.ImmutableDB.Chunks.Internal (ChunkSize (..))
@@ -47,6 +46,8 @@ tests =
         "accepted, as in the design"
         [ testCase "a certificate of a recent round" $
             [(500, Just (cert 498))] `leadsTo` SJust 498
+        , testCase "a certificate of the round of the block" $
+            [(500, Just (cert 500))] `leadsTo` SJust 500
         , testCase "a certificate that is about to expire" $
             [(500, Just (cert (500 - maxAge)))] `leadsTo` SJust (500 - maxAge)
         , testCase "a newer certificate than the one on chain" $
@@ -57,18 +58,24 @@ tests =
     , testGroup
         "rejected, as in the design"
         [ testCase "a certificate without a quorum" $
-            isRejected [(500, Just (cert 498){mockCertVoters = seat 1})]
-        ]
-    , testGroup
-        "accepted, but rejected in the design"
-        [ testCase "an expired certificate" $
-            [(500, Just (cert (500 - maxAge - 1)))] `isWronglyAccepted` SJust (500 - maxAge - 1)
+            [(500, Just (cert 498){mockCertVoters = seat 1})] `isRejectedWith` \case
+              ExtValidationErrorPerasCertInBlock _ -> True
+              _ -> False
+        , testCase "an expired certificate" $
+            [(500, Just (cert (500 - maxAge - 1)))]
+              `isRejectedForRound` PerasCertInBlockExpired
+                (PerasRoundNo (500 - maxAge - 1))
+                (PerasRoundNo 500)
+                (PerasCertMaxRounds maxAge)
         , testCase "the certificate that is already on chain" $
-            [(500, Just (cert 498)), (510, Just (cert 498))] `isWronglyAccepted` SJust 498
+            [(500, Just (cert 498)), (510, Just (cert 498))]
+              `isRejectedForRound` PerasCertInBlockNotNewerThanOnChain (PerasRoundNo 498) (PerasRoundNo 498)
         , testCase "an older certificate than the one on chain" $
-            [(500, Just (cert 498)), (510, Just (cert 497))] `isWronglyAccepted` SJust 498
+            [(500, Just (cert 498)), (510, Just (cert 497))]
+              `isRejectedForRound` PerasCertInBlockNotNewerThanOnChain (PerasRoundNo 497) (PerasRoundNo 498)
         , testCase "a certificate of a later round than the block" $
-            [(500, Just (cert 501))] `isWronglyAccepted` SJust 501
+            [(500, Just (cert 501))]
+              `isRejectedForRound` PerasCertInBlockFromLaterRound (PerasRoundNo 501) (PerasRoundNo 500)
         ]
     ]
 
@@ -83,21 +90,15 @@ type Blocks = [(Word64, Maybe (PerasCert TestBlock))]
 leadsTo :: HasCallStack => Blocks -> StrictMaybe Word64 -> Assertion
 leadsTo blocks expected = applyBlocks blocks @?= Right (PerasRoundNo <$> expected)
 
-isRejected :: HasCallStack => Blocks -> Assertion
-isRejected blocks = case applyBlocks blocks of
-  Left _ -> pure ()
+isRejectedWith ::
+  HasCallStack => Blocks -> (ExtValidationError TestBlock -> Bool) -> Assertion
+isRejectedWith blocks expected = case applyBlocks blocks of
+  Left err -> assertBool ("rejected for another reason: " <> show err) (expected err)
   Right latest -> assertFailure $ "accepted, latest certificate on chain: " <> show latest
 
--- | As 'leadsTo', for blocks that the design rejects.
-isWronglyAccepted :: HasCallStack => Blocks -> StrictMaybe Word64 -> Assertion
-isWronglyAccepted blocks expected = case applyBlocks blocks of
-  Right latest -> latest @?= (PerasRoundNo <$> expected)
-  Left err ->
-    assertFailure $
-      "This block is now rejected, as the design requires. If that is intended, use "
-        <> "'isRejected' for it, and update G1 in docs/peras-verification-plan.md of "
-        <> "cardano-kosmos. The error is: "
-        <> err
+isRejectedForRound :: HasCallStack => Blocks -> PerasCertInBlockRoundError -> Assertion
+isRejectedForRound blocks expected =
+  applyBlocks blocks @?= Left (ExtValidationErrorPerasCertInBlockRound expected)
 
 {-------------------------------------------------------------------------------
   Applying blocks
@@ -121,9 +122,9 @@ seat :: Int -> NE (Set PerasSeatIndex)
 seat = NESet.singleton . unsafeIntToSeatIndex
 
 -- | The round of the latest certificate on chain after applying these blocks
-applyBlocks :: Blocks -> Either String (StrictMaybe PerasRoundNo)
+applyBlocks :: Blocks -> Either (ExtValidationError TestBlock) (StrictMaybe PerasRoundNo)
 applyBlocks blocks =
-  either (Left . show) (Right . latestPerasCertOnChainRound . perasState) $
+  fmap (latestPerasCertOnChainRound . perasState) $
     runExcept (foldlM apply (testInitExtLedger ledgerConfig) (toChain blocks))
  where
   apply st blk =

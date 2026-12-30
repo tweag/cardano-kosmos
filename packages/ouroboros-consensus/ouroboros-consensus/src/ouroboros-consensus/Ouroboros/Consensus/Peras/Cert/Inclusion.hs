@@ -8,7 +8,7 @@
 {-# LANGUAGE UndecidableInstances #-}
 
 -- | This module defines the logic needed to evaluate when a Peras certificate
--- must be included in a block.
+-- must be included in a block, and which certificates a block may contain.
 --
 -- NOTE: in this file, we use uncommon variable names such as `_A` because that
 -- is their name in the CIP-0140, and we can't have variable names starting
@@ -24,8 +24,13 @@ module Ouroboros.Consensus.Peras.Cert.Inclusion
   , needCert
   , noCertsFromTwoRoundsAgo
   , needCertRules
+
+    -- * Validation of the certificate in a block
+  , PerasCertInBlockRoundError (..)
+  , checkPerasCertInBlockRound
   ) where
 
+import Data.Maybe.Strict (StrictMaybe (..))
 import Data.Set (Set)
 import qualified Data.Set as Set
 import GHC.Generics (Generic)
@@ -319,3 +324,61 @@ needCertRules pciv =
   noCertsFromTwoRoundsAgo pciv
     :/\: latestCertSeenIsNotExpired pciv
     :/\: latestCertSeenIsNewerThanLatestCertOnChain pciv
+
+{-------------------------------------------------------------------------------
+  Validation of the certificate in a block
+-------------------------------------------------------------------------------}
+
+-- | Why the round of a certificate does not allow it in a block
+data PerasCertInBlockRoundError
+  = -- | The certificate is from a later round than the block.
+    PerasCertInBlockFromLaterRound
+      -- | Round of the certificate
+      !PerasRoundNo
+      -- | Round of the block
+      !PerasRoundNo
+  | -- | The certificate is more than @A@ rounds older than the block.
+    PerasCertInBlockExpired
+      -- | Round of the certificate
+      !PerasRoundNo
+      -- | Round of the block
+      !PerasRoundNo
+      -- | @A@
+      !PerasCertMaxRounds
+  | -- | The chain already has a certificate of this round or a later one.
+    PerasCertInBlockNotNewerThanOnChain
+      -- | Round of the certificate
+      !PerasRoundNo
+      -- | Round of the latest certificate on the chain that the block extends
+      !PerasRoundNo
+  deriving (Show, Eq, Generic, NoThunks)
+
+-- | Check that a block may contain a certificate of this round: for a block of
+-- round @r@, it has to be in @[r - A, r]@, and newer than the latest certificate on
+-- the chain that the block extends.
+--
+-- This is the counterpart of 'needCert' for validation. It does not require the
+-- absence of a certificate from two rounds ago, as that depends on what the node that
+-- forged the block has seen.
+checkPerasCertInBlockRound ::
+  -- | Parameters for the round of the block
+  PerasParams blk ->
+  -- | Round of the block
+  PerasRoundNo ->
+  -- | Round of the latest certificate on the chain that the block extends
+  StrictMaybe PerasRoundNo ->
+  -- | Round of the certificate
+  PerasRoundNo ->
+  Either PerasCertInBlockRoundError ()
+checkPerasCertInBlockRound params blockRound latestOnChain certRound
+  | certRound > blockRound =
+      Left $ PerasCertInBlockFromLaterRound certRound blockRound
+  | blockRound > PerasRoundNo (unPerasCertMaxRounds _A) + certRound =
+      Left $ PerasCertInBlockExpired certRound blockRound _A
+  | SJust onChain <- latestOnChain
+  , certRound <= onChain =
+      Left $ PerasCertInBlockNotNewerThanOnChain certRound onChain
+  | otherwise =
+      Right ()
+ where
+  _A = perasCertMaxRounds params

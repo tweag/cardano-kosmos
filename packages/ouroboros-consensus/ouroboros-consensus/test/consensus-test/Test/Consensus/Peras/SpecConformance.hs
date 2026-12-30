@@ -1,6 +1,8 @@
 {-# LANGUAGE DataKinds #-}
 {-# LANGUAGE NamedFieldPuns #-}
 {-# LANGUAGE RankNTypes #-}
+{-# LANGUAGE ScopedTypeVariables #-}
+{-# LANGUAGE TypeApplications #-}
 
 -- | Compare the Peras rules with the executable model of the specification.
 --
@@ -19,14 +21,32 @@
 --   the immutable tip. The implementation assumes such a block to be on our chain.
 -- * Certificates are only included from round 2 on. The implementation never
 --   includes one before, the model can.
+--
+-- Votes and certificates go through the databases of the implementation
+-- ("Ouroboros.Consensus.Storage.PerasVoteDB",
+-- "Ouroboros.Consensus.Storage.PerasCertDB"). Differences that are left out:
+--
+-- * If two blocks reach a quorum in one round, the model has a certificate for each.
+--   The implementation reports an error and drops the vote. 'prop_votes' checks that
+--   it does so in exactly these cases, and then drops the vote in the model as well.
+-- * Between chains of the same weight, the model prefers the one with the later tip.
+--   The implementation leaves that to the protocol. 'prop_chains' only checks that
+--   the implementation sees a tie as well.
+-- * The model takes certificates from blocks. The implementation does not, see the
+--   unit tests of the ChainDB.
 module Test.Consensus.Peras.SpecConformance (tests) where
 
+import Control.Monad (foldM, join)
+import Control.Monad.IOSim (runSimOrThrow)
+import Control.Tracer (nullTracer)
 import Data.Bifunctor (first)
 import qualified Data.ByteString.Char8 as BS8
 import Data.Containers.NonEmpty (HasNonEmpty (..))
-import Data.List (sort)
+import Data.List (nub, sort, (\\))
 import qualified Data.List.NonEmpty as NE
+import qualified Data.Map.Strict as Map
 import Data.Maybe (isJust, isNothing)
+import Data.Ratio ((%))
 import qualified Data.Set as Set
 import qualified Data.Set.NonEmpty as NESet
 import Data.Word (Word64)
@@ -37,6 +57,8 @@ import Ouroboros.Consensus.BlockchainTime
   , slotLengthFromSec
   )
 import Ouroboros.Consensus.BlockchainTime.WallClock.Types (WithArrivalTime (..))
+import Ouroboros.Consensus.Committee.Types (PoolId)
+import Ouroboros.Consensus.Config (topLevelConfigBlock)
 import Ouroboros.Consensus.HardFork.History (Summary, neverForksSummary)
 import Ouroboros.Consensus.Peras.Cert.Inclusion
   ( PerasCertInclusionRulesDecision (..)
@@ -44,20 +66,46 @@ import Ouroboros.Consensus.Peras.Cert.Inclusion
   , needCert
   )
 import Ouroboros.Consensus.Peras.Cert.Mock (MockPerasCert (..))
-import Ouroboros.Consensus.Peras.Crypto.Mock (unsafeIntToSeatIndex)
+import Ouroboros.Consensus.Peras.Context (mockPerasEpochContextResolverHandle)
+import Ouroboros.Consensus.Peras.Crypto.Mock (VotingCommittee (..), unsafeIntToSeatIndex)
+import Ouroboros.Consensus.Peras.Params
+  ( PerasQuorumWeightThreshold (..)
+  , PerasQuorumWeightThresholdSafetyMargin (..)
+  )
+import Ouroboros.Consensus.Peras.Vote.Mock (MockPerasVote (..))
 import Ouroboros.Consensus.Peras.Voting.Rules
 import Ouroboros.Consensus.Peras.Voting.View
+import Ouroboros.Consensus.Protocol.Abstract (shouldSwitch)
+import qualified Ouroboros.Consensus.Storage.PerasCertDB as PerasCertDB
+import Ouroboros.Consensus.Storage.PerasVoteDB (AddPerasVoteResult (..), PerasVoteDbError (..))
+import qualified Ouroboros.Consensus.Storage.PerasVoteDB as PerasVoteDB
+import Ouroboros.Consensus.Util.AnchoredFragment
+  ( compareAnchoredFragments
+  , preferAnchoredCandidate
+  )
+import Ouroboros.Consensus.Util.IOLike (IOLike, atomically, throwIO, try)
 import Ouroboros.Consensus.Util.Pred (Evidence (..), Pred, evalPred)
+import Ouroboros.Consensus.Util.STM (WithFingerprint (..))
 import Ouroboros.Network.AnchoredFragment (AnchoredFragment)
 import qualified Ouroboros.Network.AnchoredFragment as AF
 import qualified Test.Consensus.Peras.Spec.Block as Spec
+import qualified Test.Consensus.Peras.Spec.Chain as Spec (Vote (MkVote), insertCert)
 import qualified Test.Consensus.Peras.Spec.Crypto as Spec
 import qualified Test.Consensus.Peras.Spec.Model as Spec
 import qualified Test.Consensus.Peras.Spec.Numbering as Spec
 import qualified Test.Consensus.Peras.Spec.Params as Spec
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.QuickCheck
-import Test.Util.TestBlock (TestBlock, firstBlock, modifyFork, successorBlock, tbSlot)
+import Test.Util.Committee (mkPoolId)
+import Test.Util.Orphans.IOLike ()
+import Test.Util.TestBlock
+  ( TestBlock
+  , firstBlock
+  , modifyFork
+  , singleNodeTestConfig
+  , successorBlock
+  , tbSlot
+  )
 import Test.Util.TestEnv (adjustQuickCheckTests)
 
 tests :: TestTree
@@ -67,6 +115,8 @@ tests =
       "Conformance to the specification"
       [ testProperty "voting" prop_voting
       , testProperty "certificate inclusion" prop_inclusion
+      , testProperty "vote aggregation" prop_votes
+      , testProperty "chain selection" prop_chains
       ]
 
 {-------------------------------------------------------------------------------
@@ -421,3 +471,331 @@ prop_inclusion = forAll genInclusionSetup $
           . cover 10 (isJust included) "includes a certificate"
           . cover 10 (isNothing included) "does not include a certificate"
           $ included === specIncluded
+
+{-------------------------------------------------------------------------------
+  Vote aggregation
+-------------------------------------------------------------------------------}
+
+data VotesSetup = VotesSetup
+  { stakes :: [Integer]
+  -- ^ The weight of each voter
+  , quorum :: Integer
+  -- ^ Including the safety margin
+  , margin :: Integer
+  , boost :: Word64
+  , votes :: [TestVote]
+  }
+  deriving Show
+
+data TestVote = TestVote
+  { voter :: Int
+  , voteRound :: Word64
+  , voteTarget :: Target
+  }
+  deriving Show
+
+genVotesSetup :: Gen VotesSetup
+genVotesSetup = do
+  stakes <- (flip vectorOf (choose (0, 4)) =<< choose (1, 6)) `suchThat` ((> 0) . sum)
+  quorum <- choose (1, sum stakes + 1)
+  margin <- choose (0, quorum)
+  boost <- choose (1, 20)
+  votes <- flip vectorOf (genVote $ length stakes) =<< choose (0, 25)
+  pure VotesSetup{stakes, quorum, margin, boost, votes}
+ where
+  genVote n = TestVote <$> choose (0, n - 1) <*> choose (1, 2) <*> elements voteTargets
+
+shrinkVotesSetup :: VotesSetup -> [VotesSetup]
+shrinkVotesSetup setup@VotesSetup{votes} =
+  [setup{votes = votes'} | votes' <- shrinkList (const []) votes]
+
+voteTargets :: [Target]
+voteTargets = [OnChain 0, OnChain 1, OffChain 1]
+
+voteTargetPoint :: Target -> Point TestBlock
+voteTargetPoint = toPoint [1, 2]
+
+-- | What happens when a vote is added
+data VoteOutcome
+  = -- | There is a vote of this voter in this round
+    Ignored
+  | NoNewCert
+  | -- | Round, block and boost of the certificate
+    NewCert (Word64, Maybe Target, Word64)
+  | -- | A second block reaches a quorum in the same round
+    SecondQuorum
+  deriving (Eq, Show)
+
+-- | The voters, in the order of their seats
+pools :: [PoolId]
+pools = sort $ mkPoolId . show <$> [1 .. 6 :: Int]
+
+-- | Add the votes to the vote database and to the model. Returns what happened for
+-- each vote, and the certificates of each round at the end; for the implementation
+-- first.
+runVotes ::
+  forall m.
+  IOLike m =>
+  VotesSetup ->
+  m ([(VoteOutcome, VoteOutcome)], ([(Word64, Maybe Target, Word64)], [(Word64, Maybe Target, Word64)]))
+runVotes VotesSetup{stakes, quorum, margin, boost, votes} = do
+  db <-
+    PerasVoteDB.createDB @m
+      (PerasVoteDB.PerasVoteDbArgs nullTracer)
+      (mockPerasEpochContextResolverHandle context)
+  let step (outcomes, state) vote = do
+        validated <- either (error . show) pure $ verifyPerasVote context (toVote vote)
+        res <-
+          try @_ @(PerasVoteDbError TestBlock) . join . atomically . PerasVoteDB.addVote db $
+            WithArrivalTime (RelativeTime 0) validated
+        outcome <- case res of
+          Right PerasVoteAlreadyInDB -> pure Ignored
+          Right AddedPerasVoteButDidntGenerateNewCert -> pure NoNewCert
+          Right (AddedPerasVoteAndGeneratedNewCert cert) -> pure . NewCert $ fromCert cert
+          Left MultipleWinnersInRound{} -> pure SecondQuorum
+          Left err -> throwIO err
+        let (specOutcome, state') = specStep state vote
+        pure ((outcome, specOutcome) : outcomes, state')
+  (outcomes, final) <- foldM step ([], initial) votes
+  forged <- traverse (atomically . PerasVoteDB.getForgedCertForRound db . PerasRoundNo) [1, 2]
+  pure
+    ( reverse outcomes
+    , ( [fromCert cert | Just cert <- forged]
+      , sort' $ fromSpecCert <$> Spec.allSeenCerts final
+      )
+    )
+ where
+  total = sum stakes
+
+  context :: PerasEpochContext TestBlock
+  context =
+    PerasEpochContext
+      { pecCommittee =
+          MockPerasVotingCommittee
+            { weightDistr = Map.fromList $ zip pools [fromRational (w % total) | w <- stakes]
+            }
+      , pecParams =
+          defaultPerasParams
+            { perasWeight = PerasWeight boost
+            , perasQuorumWeightThreshold =
+                PerasQuorumWeightThreshold ((quorum - margin) % total)
+            , perasQuorumWeightThresholdSafetyMargin =
+                PerasQuorumWeightThresholdSafetyMargin (margin % total)
+            }
+      }
+
+  toVote TestVote{voter, voteRound, voteTarget} =
+    MockPerasVote
+      { mockVoteRound = PerasRoundNo voteRound
+      , mockVoteBlock = voteTargetPoint voteTarget
+      , mockVoteSeatIndex = unsafeIntToSeatIndex voter
+      }
+
+  fromCert :: ValidatedPerasCert TestBlock -> (Word64, Maybe Target, Word64)
+  fromCert cert =
+    ( unPerasRoundNo $ getPerasCertRound cert
+    , lookup (getPerasCertBlock cert) [(voteTargetPoint t, t) | t <- voteTargets]
+    , unPerasWeight $ vpcCertBoost cert
+    )
+
+  initial =
+    Spec.initialModelState
+      { Spec.protocol =
+          Spec.defaultPerasParams
+            { Spec.perasτ = quorum
+            , Spec.perasB = toInteger boost
+            , Spec.perasWeights = zip [0 ..] stakes
+            }
+      }
+
+  specStep state TestVote{voter, voteRound, voteTarget}
+    | length (Spec.allVotes state') == length (Spec.allVotes state) = (Ignored, state)
+    | otherwise = case Spec.allSeenCerts state' \\ Spec.allSeenCerts state of
+        [] -> (NoNewCert, state')
+        [cert]
+          | Spec.round cert `notElem` (Spec.round <$> Spec.allSeenCerts state) ->
+              (NewCert $ fromSpecCert cert, state')
+        _ -> (SecondQuorum, state)
+   where
+    state' =
+      Spec.addVote' state $
+        Spec.MkVote
+          (specRound voteRound)
+          (toInteger voter)
+          (Spec.MkMembershipProof mempty)
+          (specHash voteTarget)
+          (Spec.MkSignature mempty)
+
+  fromSpecCert (Spec.MkCertificate rnd block weight) =
+    ( fromInteger $ Spec.getRoundNumber rnd
+    , lookup block [(specHash t, t) | t <- voteTargets]
+    , fromIntegral weight
+    )
+
+  -- By round, there is at most one certificate for each
+  sort' certs = [cert | rnd <- [1, 2], cert@(rnd', _, _) <- certs, rnd == rnd']
+
+prop_votes :: Property
+prop_votes = forAllShrink genVotesSetup shrinkVotesSetup $ \setup@VotesSetup{stakes, quorum, votes} ->
+  let (outcomes, (forged, specForged)) = runSimOrThrow (runVotes setup)
+      happened p = any (p . fst) outcomes
+      isNewCert = \outcome -> case outcome of
+        NewCert{} -> True
+        _ -> False
+      equivocates =
+        or
+          [ voter v == voter v' && voteRound v == voteRound v' && voteTarget v /= voteTarget v'
+          | v <- votes
+          , v' <- votes
+          ]
+   in checkCoverage
+        . cover 30 (happened isNewCert) "certificate"
+        . cover 5 (length forged == 2) "certificates in both rounds"
+        . cover 30 equivocates "a voter votes for two blocks in a round"
+        . cover 3 (happened (== SecondQuorum)) "two quorums in a round"
+        $ conjoin
+          [ counterexample "outcome of each vote" $ map fst outcomes === map snd outcomes
+          , counterexample "certificates at the end" $ forged === specForged
+          , -- Every voter has one vote per round, so this many votes do not exist (S1).
+            counterexample "two quorums that do not fit into the total weight" $
+              2 * quorum <= sum stakes || not (happened (== SecondQuorum))
+          ]
+
+{-------------------------------------------------------------------------------
+  Chain selection
+-------------------------------------------------------------------------------}
+
+-- | Two chains with a common prefix
+data ForkSetup = ForkSetup
+  { common, ours, theirs :: [Word64]
+  -- ^ The slots of the blocks, oldest first
+  , anchorAt :: Int
+  -- ^ How many blocks of the common prefix are not in the fragments
+  , certBoost :: Word64
+  , certs :: [(Word64, CertBlock)]
+  -- ^ The certificates in the order in which they arrive. The same one can arrive
+  -- several times.
+  }
+  deriving Show
+
+-- | The block that a certificate is for, by its position
+data CertBlock = Common Int | Ours Int | Theirs Int | Unknown
+  deriving (Eq, Show)
+
+genForkSetup :: Gen ForkSetup
+genForkSetup = do
+  common <- genSlots 0 =<< choose (0, 4)
+  let forkSlot = if null common then 0 else last common
+  ours <- genSlots forkSlot =<< choose (0, 5)
+  theirs <- genSlots forkSlot =<< choose (0, 5)
+  anchorAt <- choose (0, length common)
+  certBoost <- choose (1, 4)
+  let genBlock =
+        frequency $
+          [(1, pure Unknown)]
+            ++ [ (weight, position <$> choose (0, length slots - 1))
+               | (weight, position, slots) <-
+                   [(1, Common, common), (3, Ours, ours), (3, Theirs, theirs)]
+               , not (null slots)
+               ]
+  -- One certificate per round (S1)
+  distinct <- zip [1 ..] <$> (flip vectorOf genBlock =<< choose (0, 5))
+  repeated <- sublistOf distinct
+  certs <- shuffle (distinct ++ repeated)
+  pure ForkSetup{common, ours, theirs, anchorAt, certBoost, certs}
+ where
+  genSlots after n = tail . scanl (+) after <$> vectorOf n (choose (1, 3))
+
+shrinkForkSetup :: ForkSetup -> [ForkSetup]
+shrinkForkSetup setup@ForkSetup{anchorAt, certs} =
+  [setup{certs = certs'} | certs' <- shrinkList (const []) certs]
+    ++ [setup{anchorAt = 0} | anchorAt > 0]
+
+prop_chains :: Property
+prop_chains = forAllShrink genForkSetup shrinkForkSetup $
+  \ForkSetup{common, ours, theirs, anchorAt, certBoost, certs} ->
+    let commonBlocks = extend 0 Nothing common
+        forkPoint = if null commonBlocks then Nothing else Just (last commonBlocks)
+        ourBlocks = extend 0 forkPoint ours
+        theirBlocks = extend 1 forkPoint theirs
+        blockOf target = case target of
+          Common i -> commonBlocks !! i
+          Ours i -> ourBlocks !! i
+          Theirs i -> theirBlocks !! i
+          Unknown -> modifyFork (+ 2) (firstBlock 0)
+
+        fragment blocks = AF.fromOldestFirst anchor (getHeader <$> drop anchorAt commonBlocks ++ blocks)
+        anchor
+          | anchorAt == 0 = AF.AnchorGenesis
+          | otherwise = AF.anchorFromBlock (getHeader $ commonBlocks !! (anchorAt - 1))
+        implOurs = fragment ourBlocks
+        implTheirs = fragment theirBlocks
+        (weights, latestSeen) = runSimOrThrow $ do
+          db <- PerasCertDB.createDB (PerasCertDB.PerasCertDbArgs nullTracer)
+          sequence_
+            [ join . atomically . PerasCertDB.addCert db . WithArrivalTime (RelativeTime 0) $
+                ValidatedPerasCert
+                  { vpcCert =
+                      MockPerasCert
+                        { mockCertRound = PerasRoundNo rnd
+                        , mockCertBlock = blockPoint (blockOf target)
+                        , mockCertVoters = NESet.singleton (unsafeIntToSeatIndex 0)
+                        }
+                  , vpcCertBoost = PerasWeight certBoost
+                  }
+            | (rnd, target) <- certs
+            ]
+          atomically $
+            (,)
+              <$> (forgetFingerprint <$> PerasCertDB.getWeightSnapshot db)
+              <*> (fmap getPerasCertRound <$> PerasCertDB.getLatestCertSeen db)
+        cfg = topLevelConfigBlock singleNodeTestConfig
+        order = compareAnchoredFragments cfg weights implOurs implTheirs
+        switches = shouldSwitch $ preferAnchoredCandidate cfg weights implOurs implTheirs
+
+        hashOf = Spec.MkHash . BS8.pack . show . blockHash
+        specCerts =
+          foldr
+            Spec.insertCert
+            []
+            [ Spec.MkCertificate (specRound rnd) (hashOf $ blockOf target) (fromIntegral certBoost)
+            | (rnd, target) <- reverse certs
+            ]
+        specOurs = toSpecChain (commonBlocks ++ ourBlocks)
+        specTheirs = toSpecChain (commonBlocks ++ theirBlocks)
+        toSpecChain blocks =
+          reverse $
+            zipWith specBlock (Spec.genesisHash : map hashOf blocks) blocks
+        specBlock parent b =
+          Spec.MkBlock
+            { Spec.slotNumber = specSlot . unSlotNo $ tbSlot b
+            , Spec.creatorId = 1
+            , Spec.parentBlock = parent
+            , Spec.certificate = Nothing
+            , Spec.leadershipProof = Spec.MkLeadershipProof mempty
+            , Spec.signature = Spec.MkSignature . Spec.hashBytes $ hashOf b
+            , Spec.bodyHash = Spec.MkHash mempty
+            }
+        tie = Spec.chainWeight specCerts specOurs == Spec.chainWeight specCerts specTheirs
+        specOrder
+          | tie = EQ
+          | otherwise = Spec.compareChains specCerts specOurs specTheirs
+     in checkCoverage
+          . cover 20 (order == LT) "their chain is better"
+          . cover 20 (order == GT) "our chain is better"
+          . cover 5 (tie && not (null certs)) "tie, with certificates"
+          . cover 2 (switches && length theirs < length ours) "switches to a shorter chain"
+          . cover 5 (length (nub certs) < length certs) "a certificate arrives twice"
+          . cover 5 (switches && null ours) "extends our chain"
+          $ conjoin
+            [ counterexample "order of the chains" $ order === specOrder
+            , counterexample "switches to their chain" $ switches === (specOrder == LT)
+            , counterexample "latest certificate seen" $
+                (toInteger . unPerasRoundNo <$> latestSeen)
+                  === (Spec.getRoundNumber . Spec.round <$> Spec.latestCert specCerts)
+            ]
+ where
+  extend _ _ [] = []
+  extend fork parent (s : ss) = block : extend 0 (Just block) ss
+   where
+    block = (modifyFork (+ fork) $ maybe (firstBlock 0) successorBlock parent){tbSlot = SlotNo s}

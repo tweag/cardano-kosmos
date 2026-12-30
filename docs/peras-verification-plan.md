@@ -40,9 +40,9 @@ and as monitors over logs.
 | S1 | At most one block is certified per round | design, votes and certificates (an assumption there) | `check_peras_logs.py --safety`, over the nodes of every testnet run. The vote DB raises `MultipleWinnersInRound`, but only for votes seen by one node |
 | S2 | An honest pool casts at most one vote per round | implicit; S1 depends on it | `check_peras_logs.py --safety`, as for S1 |
 | S3 | Honest nodes vote only if (VR-1A ∧ VR-1B) ∨ (VR-2A ∧ VR-2B), for a block of allowed age | CIP-140, design | `SpecConformance`: comparison with the Agda model, from the chain to the decision. Before it, a property test against a Haskell model. On testnets, `replay.py` evaluates every decision again |
-| S4 | An accepted certificate is backed by distinct eligible seats of total weight ≥ `τ` | design, certificates | Property tests of the committee and of vote aggregation |
+| S4 | An accepted certificate is backed by distinct eligible seats of total weight ≥ `τ` | design, certificates | Property tests of the committee and of vote aggregation. `SpecConformance` for the quorum |
 | S5 | A certificate in a block of round `r` is valid, newer than the last one on chain, and from a round in `[r-A, r]` | design, block body | Forging: `SpecConformance`, `needCert` property test, `expired-cert`, `replay.py` for the blocks of testnets. Validation: `Test.Consensus.Peras.Cert.InBlock`. Not upstream, see G1 |
-| S6 | The selected chain is the heaviest valid candidate, and the immutable tip never recedes | design, weighted chains | ChainDB state machine test, `partition` |
+| S6 | The selected chain is the heaviest valid candidate, and the immutable tip never recedes | design, weighted chains | `SpecConformance` for the weight of two forks, ChainDB state machine test, `partition` |
 | S7 | Common prefix: honest nodes never roll back more than weight `k` | CIP-140, Peras paper | None |
 | S8 | A certificate released late cannot overturn the chain after a cooldown | design, attack scenarios | None |
 | S9 | A syncing node selects the honest chain, comparing weighted density | design, Genesis | Not implemented. See G3 |
@@ -233,11 +233,41 @@ and `f = 0.05`, that is 720 - 1200 in the first epoch. A node built with the cab
 `asserts` crashes there. Without it, the number wraps around and is larger than any
 slot. Mainnet is not affected: an epoch has 432000 slots, two windows 259200.
 
+### G9: a certificate that arrives in a block does not count as seen
+
+In CIP-140 and in its executable model, a node adds the certificates in the chains that
+it receives to those it has seen, also from a chain that it does not adopt. The code only
+reads a certificate in a block to validate it and to record its round as the latest one
+on chain (`Ledger/Extended.hs`). Only certificate diffusion and the node's own votes add
+to the `PerasCertDB`. A certificate that arrives in a block and nowhere else
+
+- does not boost its block,
+- is not the latest certificate seen (VR-1, VR-2A, and what a forger includes),
+- is not passed on by certificate diffusion.
+
+Test: "Peras certificates" in `Test.Ouroboros.Storage.ChainDB.Unit`. A node with the
+certificate only in a block switches to a longer fork. With the same certificate from
+diffusion it stays. If the gap is closed, that test has to change.
+
+What follows is from reading, it was not tried out:
+
+- Honest nodes rarely notice. The forger of the block has the certificate in its
+  database, and offers it by diffusion.
+- An adversary can put a certificate that it withheld into its block only. All nodes that
+  have not seen it then agree with each other, but judge the chain by less weight than
+  the specification does.
+- VR-2 is mostly safe. If the certificate is on the node's chain, VR-2B waits `K` rounds
+  from it, which is more than `R`. If it is on a fork that the node does not adopt,
+  nothing stands in for VR-2A.
+
+The design only says that certificates "can occasionally be diffused in blocks too". Its
+authors have to say whether nodes should take them from there.
+
 ## Plan
 
 ### 1. Settle the specification
 
-- Resolve G1 and G6 with the authors of the design and the CIP.
+- Resolve G1, G6 and G9 with the authors of the design and the CIP.
 - Keep this document as the register of properties: each has an ID, a statement,
   its assumptions and its evidence (proved, model-checked, tested, monitored or
   assumed).
@@ -271,25 +301,44 @@ from scratch: `main` of `peras-design` has none for these.
 
 ### 4. Connect the specification to the Haskell code
 
-Done for the voting and inclusion rules: `Test.Consensus.Peras.SpecConformance` in
+Done for the voting and inclusion rules, vote aggregation and chain selection: `Test.Consensus.Peras.SpecConformance` in
 the tests of `ouroboros-consensus` compares each rule with the executable model of
 peras-design#249, which is translated from Agda. It starts from a chain, so it also
 covers how the inputs of the rules are computed (`Peras/Voting/View.hs`), which no
 test did before. CI runs it.
 
+Votes and certificates go through the real `PerasVoteDB` and `PerasCertDB`, with the mock
+committee:
+
+- *Vote aggregation*: the same votes, with random weights, repeated and equivocating ones,
+  give the same certificates, at the same vote.
+- *Chain selection*: for two forks and certificates in any order, both prefer the same
+  chain, and have the same latest certificate.
+
+Planted bugs were found in both: `>` for `>=` in the quorum, and boosts that replace each
+other when they should add up.
+
 `scripts/vendor-peras-spec.sh` copies the model from a checkout of `peras-design`.
 Run it again when the model changes.
 
-The test stays within assumptions that are listed at the top of the module. Two of
+The test stays within assumptions that are listed at the top of the module. Three of
 them are differences that are still open: the lower bound for the arrival of a
-certificate (G6), and certificates in rounds 0 and 1.
+certificate (G6), certificates in rounds 0 and 1, and certificates in blocks (G9).
 
-To do:
+Two more are expected:
 
-- Compare vote aggregation and chain selection.
-- The external runner of `peras-design` can test a whole node later. It pushes
-  whole chains and votes slot by slot, so it needs an adapter to the
-  mini-protocols.
+- If two blocks reach a quorum in one round, the model makes both certificates. The code
+  reports `MultipleWinnersInRound` and drops the vote. A node counts one
+  vote per voter and round, so this needs `2τ ≤ W`. The test checks that it happens in
+  exactly the same cases.
+- At equal weight, the model compares slot, creator and signature of the tips, the code
+  the tiebreaker of Praos. The test only checks that both see a tie.
+
+Not compared: the limit of `k` on rollbacks and garbage collection, which the model does
+not have, and real committees and signatures.
+
+To do: the external runner of `peras-design` can test a whole node. It pushes whole
+chains and votes slot by slot, so it needs an adapter to the mini-protocols.
 
 ### 5. Simulate several nodes with an adversary
 
@@ -410,6 +459,6 @@ Open points:
 ## Next steps
 
 1. G1: confirm the rule with the authors of the design, then send it upstream.
-2. G6: choose the normative rules, and the two open differences of step 4.
+2. G6 and G9: choose the normative rules, and the open differences of step 4.
 3. Step 2: a first model with cooldown, restart and partition.
 4. Step 5: votes and certificates of a misbehaving node.

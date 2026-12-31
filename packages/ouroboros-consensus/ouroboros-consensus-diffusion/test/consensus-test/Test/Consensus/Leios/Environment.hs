@@ -21,21 +21,26 @@ module Test.Consensus.Leios.Environment
   ( ChainSyncStep (..)
   , EnvChain
   , EnvPeer (..)
+  , EnvPerasVotes
   , LeiosFetchCodec
   , LeiosNotifyCodec
   , NodeVsEnvConnection (..)
   , chainSyncServerOf
   , envLeiosFetchCodec
   , envLeiosNotifyCodec
+  , castPerasVotes
   , newEnvChain
+  , newEnvPerasVotes
   , quietChainSyncServer
   , refusingLeiosFetchServer
   , scriptedChainSyncServer
   , serveChain
   , silentLeiosFetchServer
   , withNodeVsEnvConnection
+  , withNodeVsPerasEnvConnection
   ) where
 
+import Cardano.Base.FeatureFlags (CardanoFeatureFlag)
 import Cardano.Network.NodeToNode
   ( blockFetchMiniProtocolNum
   , chainSyncMiniProtocolNum
@@ -43,6 +48,8 @@ import Cardano.Network.NodeToNode
   , nodeToNodeHandshakeCodec
   , nodeToNodeVersionDataCodec
   , peerSharingMiniProtocolNum
+  , perasCertDiffusionMiniProtocolNum
+  , perasVoteDiffusionMiniProtocolNum
   )
 import Cardano.Network.NodeToNode.Version (NodeToNodeVersion, NodeToNodeVersionData)
 import Cardano.Network.PeerSelection.PeerTrustable (PeerTrustable (..))
@@ -57,11 +64,13 @@ import Data.ByteString.Lazy (ByteString)
 import Data.Foldable (for_)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
+import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Traversable (for)
 import qualified Network.Mux as Mx
 import Network.Mux.Bearer.Queues (QueueChannel (..), queueChannelAsBearer)
 import Network.TypedProtocol.Codec (Codec)
+import Network.TypedProtocol.Peer.Server (IsPipelined (..), Server)
 import Numeric.Natural (Natural)
 import Ouroboros.Consensus.Block
   ( Header
@@ -73,6 +82,11 @@ import Ouroboros.Consensus.Block
   , pattern BlockPoint
   , pattern GenesisPoint
   )
+import Ouroboros.Consensus.Block.SupportsPeras
+  ( PerasVote
+  , getPerasCertRound
+  , getPerasVoteId
+  )
 import Ouroboros.Consensus.Config (configCodec)
 import Ouroboros.Consensus.Leios.Types (EndorserBlock, LeiosPoint, LeiosTx, LeiosVote, Serialised)
 import Ouroboros.Consensus.MiniProtocol.LeiosFetch.Server
@@ -81,6 +95,8 @@ import Ouroboros.Consensus.MiniProtocol.LeiosFetch.Server
   )
 import Ouroboros.Consensus.MiniProtocol.LeiosFetch.Type (LeiosFetch)
 import Ouroboros.Consensus.MiniProtocol.LeiosNotify.Type (LeiosNotify)
+import Ouroboros.Consensus.MiniProtocol.ObjectDiffusion.ObjectPool.API (ObjectPoolReader (..))
+import Ouroboros.Consensus.MiniProtocol.ObjectDiffusion.Outbound (objectDiffusionOutbound)
 import Ouroboros.Consensus.Network.LeiosFetch (leiosFetchMiniProtocolNum)
 import Ouroboros.Consensus.Network.LeiosNotify (leiosNotifyMiniProtocolNum)
 import qualified Ouroboros.Consensus.Network.NodeToNode as NTN
@@ -148,6 +164,8 @@ import Ouroboros.Network.Protocol.Handshake
   , timeLimitsHandshake
   )
 import Ouroboros.Network.Protocol.KeepAlive.Server (keepAliveServerPeer)
+import Ouroboros.Network.Protocol.ObjectDiffusion.Outbound (objectDiffusionOutboundPeer)
+import Ouroboros.Network.Protocol.ObjectDiffusion.Type (ObjectDiffusion (StInit))
 import Ouroboros.Network.Protocol.PeerSharing.Server (peerSharingServerPeer)
 import System.Random (StdGen)
 import Test.Consensus.Leios.NodeUnderTest
@@ -208,7 +226,20 @@ withNodeVsEnvConnection ::
   EnvPeer (IOSim s) ->
   (NodeVsEnvConnection (IOSim s) -> IOSim s a) ->
   IOSim s a
-withNodeVsEnvConnection node addr envPeer body = withOnlyConnection node addr $ do
+withNodeVsEnvConnection node addr envPeer body = do
+  noVotes <- newEnvPerasVotes
+  withNodeVsPerasEnvConnection node addr envPeer noVotes body
+
+-- | 'withNodeVsEnvConnection' with a peer that also has these Peras votes to
+-- offer, if the node has Peras enabled. The peer never offers a certificate.
+withNodeVsPerasEnvConnection ::
+  NodeUnderTest (IOSim s) ->
+  PeerAddr ->
+  EnvPeer (IOSim s) ->
+  EnvPerasVotes (IOSim s) ->
+  (NodeVsEnvConnection (IOSim s) -> IOSim s a) ->
+  IOSim s a
+withNodeVsPerasEnvConnection node addr envPeer perasVotes body = withOnlyConnection node addr $ do
   nodeToPeer <- Strict.newTBQueueIO bearerQueueCapacity
   peerToNode <- Strict.newTBQueueIO bearerQueueCapacity
   let nodeBearer = queueChannelAsBearer sduSize QueueChannel{readQueue = peerToNode, writeQueue = nodeToPeer}
@@ -218,7 +249,7 @@ withNodeVsEnvConnection node addr envPeer body = withOnlyConnection node addr $ 
   (bundle, version) <-
     concurrently
       (runHandshakeClient nodeBearer nodeConnId handshakeArguments (nodeVersions node))
-      (runHandshakeServer peerBearer peerConnId handshakeArguments peerVersions)
+      (runHandshakeServer peerBearer peerConnId handshakeArguments (peerVersions (nodeFeatureFlags node)))
       >>= \case
         (Right (HandshakeNegotiationResult bundle version _), Right HandshakeNegotiationResult{}) ->
           pure (bundle, version)
@@ -249,7 +280,7 @@ withNodeVsEnvConnection node addr envPeer body = withOnlyConnection node addr $ 
           peerMux
           miniProtocolNum
           Mx.ResponderDirection
-          (peerResponder codecs peerSharingAPI envPeer terminating miniProtocolNum)
+          (peerResponder version codecs peerSharingAPI envPeer perasVotes terminating miniProtocolNum)
       connPeerLeiosNotifyClient <-
         for (epLeiosNotifyClient envPeer) $ \client ->
           Mx.runMiniProtocol
@@ -357,24 +388,27 @@ handshakeArguments =
 
 -- | The peer offers every version, with the version data the node itself
 -- offers.
-peerVersions :: Versions NodeToNodeVersion NodeToNodeVersionData ()
-peerVersions =
+peerVersions ::
+  Set CardanoFeatureFlag -> Versions NodeToNodeVersion NodeToNodeVersionData ()
+peerVersions flags =
   combineVersions
-    [ simpleSingletonVersions version (nodeVersionData version) (const ())
+    [ simpleSingletonVersions version (nodeVersionData flags version) (const ())
     | version <- [minBound .. maxBound]
     ]
 
 -- | The peer's answer to the node's initiator with the given number.
 peerResponder ::
+  NodeToNodeVersion ->
   NodeCodecs s ->
   PeerSharingAPI PeerAddr StdGen (IOSim s) ->
   EnvPeer (IOSim s) ->
+  EnvPerasVotes (IOSim s) ->
   -- | returns once the node has been told to wind the connection down
   STM (IOSim s) () ->
   Mx.MiniProtocolNum ->
   Channel (IOSim s) ByteString ->
   IOSim s ((), Maybe ByteString)
-peerResponder codecs peerSharingAPI envPeer terminating num chan
+peerResponder version codecs peerSharingAPI envPeer (EnvPerasVotes perasVotes) terminating num chan
   | num == chainSyncMiniProtocolNum =
       runPeer
         nullTracer
@@ -393,8 +427,50 @@ peerResponder codecs peerSharingAPI envPeer terminating num chan
       (,Nothing) <$> epLeiosNotifyServer envPeer chan
   | num == leiosFetchMiniProtocolNum =
       (,Nothing) <$> epLeiosFetchServer envPeer chan
+  | num == perasVoteDiffusionMiniProtocolNum =
+      runPeer nullTracer (NTN.cPerasVoteDiffusionCodec codecs) chan $
+        serveObjects version getPerasVoteId (Strict.readTVar perasVotes)
+  | num == perasCertDiffusionMiniProtocolNum =
+      runPeer nullTracer (NTN.cPerasCertDiffusionCodec codecs) chan $
+        serveObjects version getPerasCertRound (pure [])
   | otherwise =
       atomically retry
+
+-- | The object diffusion server a node runs, over these objects, oldest first.
+serveObjects ::
+  Ord objectId =>
+  NodeToNodeVersion ->
+  (object -> objectId) ->
+  STM (IOSim s) [object] ->
+  Server (ObjectDiffusion objectId object) NonPipelined StInit (IOSim s) ()
+serveObjects version getId readObjects =
+  objectDiffusionOutboundPeer $
+    objectDiffusionOutbound
+      nullTracer
+      1000 -- unacknowledged objects at most, more than the node asks for
+      20 -- seconds a blocking request waits, as in a node
+      ObjectPoolReader
+        { oprObjectId = getId
+        , oprZeroTicketNo = 0 :: Int
+        , oprObjectsAfter = \ticketNo limit -> do
+            new <- drop ticketNo . zip [1 ..] <$> readObjects
+            pure $
+              if null new
+                then Nothing
+                else Just (pure (Map.fromList (take (fromIntegral limit) new)))
+        }
+      version
+
+-- | The Peras votes a peer has to offer, which the test can add to while the
+-- peer is connected.
+newtype EnvPerasVotes m = EnvPerasVotes (Strict.StrictTVar m [PerasVote Blk])
+
+newEnvPerasVotes :: IOSim s (EnvPerasVotes (IOSim s))
+newEnvPerasVotes = EnvPerasVotes <$> Strict.newTVarIO []
+
+-- | Offer these votes to the node, after the ones the peer offered already.
+castPerasVotes :: EnvPerasVotes (IOSim s) -> [PerasVote Blk] -> IOSim s ()
+castPerasVotes (EnvPerasVotes var) votes = atomically $ Strict.modifyTVar var (<> votes)
 
 -- | A ChainSync server whose chain is empty and never grows.
 --

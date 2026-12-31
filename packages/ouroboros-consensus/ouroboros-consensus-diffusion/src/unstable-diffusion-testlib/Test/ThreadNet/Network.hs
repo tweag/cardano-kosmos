@@ -1083,6 +1083,7 @@ runThreadNetwork
               , registry
               , cfg = pInfoConfig
               , featureFlags = mempty
+              , perasVotingCredentials = Left "the ThreadNet nodes do not vote"
               , btime
               , systemTime
               , chainDB

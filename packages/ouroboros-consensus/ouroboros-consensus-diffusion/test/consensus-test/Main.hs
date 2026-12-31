@@ -21,6 +21,7 @@ import qualified Test.Consensus.Leios.Voting (tests)
 import qualified Test.Consensus.Node.Recovery (tests)
 import qualified Test.Consensus.NodeKernel (tests)
 import qualified Test.Consensus.PeerSimulator.Tests (tests)
+import qualified Test.Consensus.Peras.Node (tests)
 import qualified Test.Consensus.PointSchedule.Shrinking.Tests (tests)
 import qualified Test.Consensus.PointSchedule.Tests (tests)
 import Test.Tasty
@@ -65,4 +66,5 @@ tests =
     , Test.Consensus.Node.Recovery.tests
     , Test.Consensus.NodeKernel.tests
     , Test.Consensus.Leios.TxCache.tests
+    , Test.Consensus.Peras.Node.tests
     ]

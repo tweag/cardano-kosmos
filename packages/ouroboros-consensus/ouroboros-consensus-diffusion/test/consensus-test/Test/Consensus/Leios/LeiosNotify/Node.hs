@@ -870,7 +870,7 @@ nodeRunsLeiosNotify ntnVersion = withNode $ \node ->
           (nodeApps node ())
     )
  where
-  versionData = nodeVersionData ntnVersion
+  versionData = nodeVersionData mempty ntnVersion
   runsLeiosNotify bundle = case withHot bundle of
     WithHot protocols -> leiosNotifyMiniProtocolNum `elem` map miniProtocolNum protocols
 

@@ -14,6 +14,7 @@
 {-# LANGUAGE RecordWildCards #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE StandaloneDeriving #-}
+{-# LANGUAGE TupleSections #-}
 {-# LANGUAGE TypeApplications #-}
 {-# LANGUAGE TypeFamilies #-}
 {-# LANGUAGE UndecidableInstances #-}
@@ -61,6 +62,7 @@ module Test.Consensus.Leios.TestBlock
   , LeiosTestTxRejected (..)
   , LeiosTestLedgerConfig (..)
   , leiosTestInitExtLedger
+  , testPerasPools
 
     -- * Protocol
   , LeiosTestInvalidHeader (..)
@@ -100,6 +102,7 @@ import qualified Codec.CBOR.Encoding as CBOR
 import Codec.Serialise (Serialise (..), serialise)
 import Control.Monad (guard, replicateM, replicateM_, when)
 import Control.Monad.Except (Except, throwError)
+import Data.Bifunctor (first)
 import qualified Data.Binary.Get as Get
 import qualified Data.Binary.Put as Put
 import qualified Data.ByteString as BS
@@ -122,6 +125,8 @@ import GHC.Generics (Generic)
 import NoThunks.Class (NoThunks)
 import Ouroboros.Consensus.Block
 import Ouroboros.Consensus.BlockchainTime
+import Ouroboros.Consensus.Committee.Class (CryptoSupportsVotingCommittee (mkVotingCommittee))
+import Ouroboros.Consensus.Committee.Types (LedgerStake (..), PoolId (..))
 import Ouroboros.Consensus.Config
 import Ouroboros.Consensus.Config.SupportsNode
 import Ouroboros.Consensus.Forecast
@@ -168,11 +173,13 @@ import Ouroboros.Consensus.Node.Run
 import Ouroboros.Consensus.Node.Serialisation
 import Ouroboros.Consensus.Peras.Cert.Mock (MockPerasCert (..))
 import Ouroboros.Consensus.Peras.Context
-  ( StateSupportsPerasEpochContext (..)
+  ( BoundedPerasEpochContext (..)
+  , StateSupportsPerasEpochContext (..)
   )
 import Ouroboros.Consensus.Peras.Crypto.Mock
   ( MockPerasCrypto
   , MockPerasVotingCommitteeScheme
+  , VotingCommitteeInput (..)
   )
 import Ouroboros.Consensus.Peras.Error.Mock (MockPerasError)
 import Ouroboros.Consensus.Peras.Protocol
@@ -521,13 +528,15 @@ data LeiosTestLedgerConfig = LeiosTestLedgerConfig
   , ltlcForecastRange :: !SlotNo
   , ltlcLeios :: !LeiosLedgerView
   -- ^ the ledger view, the same in every slot
+  , ltlcPerasParams :: !(PerasParams LeiosTestBlock)
+  -- ^ used only if 'ltlcHardForkParams' enable Peras
   }
   deriving stock (Show, Generic)
   deriving anyclass NoThunks
 
 instance Serialise LeiosTestLedgerConfig where
   encode cfg =
-    CBOR.encodeListLen 2
+    CBOR.encodeListLen 3
       <> encode
         ( ltlcHardForkParams cfg
         , ltlcForecastRange cfg
@@ -540,10 +549,11 @@ instance Serialise LeiosTestLedgerConfig where
         , (llvMaxEbBodySize llv, llvMaxTxSize llv, llvMaxEbTxsSize llv)
         )
       <> toPlainEncoding leiosCodecVersion (encCBOR (llvCommittee llv))
+      <> toCBOR (ltlcPerasParams cfg)
    where
     llv = ltlcLeios cfg
   decode = do
-    CBOR.Dec.decodeListLenOf 2
+    CBOR.Dec.decodeListLenOf 3
     ( hardForkParams
       , forecastRange
       , quorum
@@ -552,12 +562,14 @@ instance Serialise LeiosTestLedgerConfig where
       ) <-
       decode
     committee <- toPlainDecoder Nothing leiosCodecVersion decCBOR
+    perasParams <- fromCBOR
     quorumStakeThreshold <-
       maybe (fail "LeiosTestLedgerConfig: quorum out of range") pure $ boundRational quorum
     pure
       LeiosTestLedgerConfig
         { ltlcHardForkParams = hardForkParams
         , ltlcForecastRange = forecastRange
+        , ltlcPerasParams = perasParams
         , ltlcLeios =
             MkLeiosLedgerView
               { llvCommittee = committee
@@ -679,11 +691,30 @@ instance StateSupportsPerasEpochContext LeiosTestBlock where
   toMaybeEraIndexedEpochToPerasRoundInfo _ = forgetEraIndex
   fromMaybeEraIndexedEpochToPerasRoundInfo _ = id
   mkBoundedPerasEpochContextFromTickedState epochToPerasRoundInfo params _ _ =
-    mkMockBoundedPerasEpochContext epochToPerasRoundInfo params
+    testPerasEpochContext epochToPerasRoundInfo params
   mkBoundedPerasEpochContextFromUntickedState epochToPerasRoundInfo params _ _ =
-    mkMockBoundedPerasEpochContext epochToPerasRoundInfo params
-  mkPerasParamsFromLedger _ _ = Right defaultPerasParams
-  mkPerasParamsFromTickedLedger _ _ = Right defaultPerasParams
+    testPerasEpochContext epochToPerasRoundInfo params
+  mkPerasParamsFromLedger cfg _ = Right (ltlcPerasParams cfg)
+  mkPerasParamsFromTickedLedger cfg _ = Right (ltlcPerasParams cfg)
+
+-- | The pools of the Peras voting committee, the same in every epoch, each at
+-- the position of its seat. They have equal stake.
+testPerasPools :: NonEmpty PoolId
+testPerasPools =
+  NE.sort $
+    (\n -> PoolId . KeyHash . Hash.castHash . Hash.hashWith id $ "peras-pool-" <> BS.singleton n)
+      <$> 0 :| [1, 2, 3]
+
+testPerasEpochContext ::
+  EpochToPerasRoundInfo ->
+  PerasParams LeiosTestBlock ->
+  Either String (BoundedPerasEpochContext LeiosTestBlock)
+testPerasEpochContext epochToPerasRoundInfo params = do
+  mock <- mkMockBoundedPerasEpochContext epochToPerasRoundInfo params
+  committee <-
+    first show . mkVotingCommittee $
+      MockPerasVotingCommitteeInput ((,LedgerStake 1) <$> testPerasPools)
+  pure mock{epochContext = (epochContext mock){pecCommittee = committee}}
 
 -- | A mock, as for 'Test.Util.TestBlock.TestBlock'.
 instance BlockSupportsPeras LeiosTestBlock where

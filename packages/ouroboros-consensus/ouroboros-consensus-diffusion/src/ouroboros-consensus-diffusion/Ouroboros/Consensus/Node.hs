@@ -1156,6 +1156,7 @@ mkNodeKernelArgs
           , registry
           , cfg
           , featureFlags
+          , perasVotingCredentials = readPerasVotingCredentialsFromEnv (Proxy @blk)
           , btime
           , systemTime
           , chainDB

@@ -1673,6 +1673,7 @@ test-suite consensus-diffusion-test
     Test.Consensus.PeerSimulator.Tests.Rollback
     Test.Consensus.PeerSimulator.Tests.Timeouts
     Test.Consensus.PeerSimulator.Trace
+    Test.Consensus.Peras.Node
     Test.Consensus.PointSchedule
     Test.Consensus.PointSchedule.NodeState
     Test.Consensus.PointSchedule.Peers
@@ -1688,6 +1689,7 @@ test-suite consensus-diffusion-test
     base,
     binary,
     bytestring,
+    cardano-base,
     cardano-binary,
     cardano-crypto-class:cardano-crypto-class,
     cardano-crypto-leios:{cardano-crypto-leios, testlib},

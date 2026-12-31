@@ -387,6 +387,24 @@ the ThreadNet test of Praos uses `NoPerasEnabled`. This makes possible most of
 what the test plan lists as not possible on the testnet: equivocating or withheld
 votes, vote splitting and late certificates.
 
+Started with one real node: `Test.Consensus.Peras.Node` runs the node kernel, ChainDB and network
+protocols of the Leios node tests in `io-sim` with Peras enabled, and scripted peers cast votes
+over vote diffusion. The crypto is mocked, and the committee has four seats of equal weight with a
+quorum of three. Checked over rounds 1 to 4:
+
+- the node votes in the bootstrap round, forms a certificate with two peers' votes, boosts the
+  block, and goes on voting by VR-1;
+- with one peer's vote it forms no certificate, and votes again only when VR-2 allows it;
+- without a pool of its own it forms the certificate from three peers' votes.
+
+A quorum lowered by one seat and a broken VR-1A, planted on purpose, are both caught.
+
+Still to do, in this order:
+
+1. attacks by the scripted peers: double votes, late certificates, certificates only in blocks
+   (G9), votes for future rounds or blocks of a wrong age (G2);
+2. several real nodes: S1, the halt (L5), restarts (G4, G5) and partitions.
+
 ### 6. Check testnet logs against the model
 
 Done: `check_peras_logs.py --safety`, after every scripted run and in CI.

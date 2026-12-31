@@ -94,6 +94,7 @@ import Ouroboros.Consensus.BlockchainTime (slotLengthFromSec)
 import Ouroboros.Consensus.BlockchainTime.WallClock.Types (RelativeTime (..), SystemTime (..))
 import Ouroboros.Consensus.Config (SecurityParam (..), TopLevelConfig)
 import qualified Ouroboros.Consensus.HardFork.History as HardFork
+import Ouroboros.Consensus.Peras.Params (defaultPerasParams)
 import Ouroboros.Consensus.Leios.Acquisitions
   ( LeiosAcquisition (..)
   , LeiosAcquisitions (..)
@@ -893,6 +894,7 @@ ledgerConfig =
         HardFork.defaultEraParams k (slotLengthFromSec 1) HardFork.NoPerasEnabled
     , ltlcForecastRange = 100000
     , ltlcLeios = leiosLedgerView
+    , ltlcPerasParams = defaultPerasParams
     }
 
 topLevelConfig :: TopLevelConfig Blk

@@ -60,6 +60,12 @@ Will run analysis and provide details on if traces are conformant to the expecte
 ones, all `FAIL` events are subject for the deeper investigation. See `--help` for
 more options
 
+The checks that must hold in every run, whatever happens to the network, are also
+available on their own with `--safety`. They cover the uniqueness of votes and
+certificates over all nodes, and evaluate the decisions of the nodes to vote and to
+include certificates again (`replay.py`). The rules for that are tested against the
+executable model of the specification, see `peras-trace-analyzer/spec-vectors`.
+
 ```sh
 ./peras-trace-analyzer/visualize_peras.py
 ```

@@ -19,6 +19,10 @@ data-files:
   ouroboros-consensus-cardano/cddl/**/*.cddl
   ouroboros-consensus-cardano/cddl/base.cddl
 
+extra-source-files:
+  -- embedded by the tests
+  ouroboros-consensus/test/consensus-test/data/*.json
+
 extra-doc-files:
   docs/haddocks/*.svg
   ouroboros-consensus-cardano/CHANGELOG.md
@@ -857,9 +861,20 @@ test-suite consensus-test
     Test.Consensus.MiniProtocol.ObjectDiffusion.PerasCert.Smoke
     Test.Consensus.MiniProtocol.ObjectDiffusion.PerasVote.Smoke
     Test.Consensus.MiniProtocol.ObjectDiffusion.Smoke
+    Test.Consensus.Peras.Cert.InBlock
     Test.Consensus.Peras.Cert.Inclusion
     Test.Consensus.Peras.Cert.V1
     Test.Consensus.Peras.Serialisation
+    Test.Consensus.Peras.Spec.Block
+    Test.Consensus.Peras.Spec.Chain
+    Test.Consensus.Peras.Spec.Crypto
+    Test.Consensus.Peras.Spec.Foreign
+    Test.Consensus.Peras.Spec.Model
+    Test.Consensus.Peras.Spec.Numbering
+    Test.Consensus.Peras.Spec.Orphans
+    Test.Consensus.Peras.Spec.Params
+    Test.Consensus.Peras.Spec.Util
+    Test.Consensus.Peras.SpecConformance
     Test.Consensus.Peras.Voting.Adapter
     Test.Consensus.Peras.Voting.Rules
     Test.Consensus.Peras.Voting.V1
@@ -1658,6 +1673,7 @@ test-suite consensus-diffusion-test
     Test.Consensus.PeerSimulator.Tests.Rollback
     Test.Consensus.PeerSimulator.Tests.Timeouts
     Test.Consensus.PeerSimulator.Trace
+    Test.Consensus.Peras.Node
     Test.Consensus.PointSchedule
     Test.Consensus.PointSchedule.NodeState
     Test.Consensus.PointSchedule.Peers
@@ -1673,6 +1689,7 @@ test-suite consensus-diffusion-test
     base,
     binary,
     bytestring,
+    cardano-base,
     cardano-binary,
     cardano-crypto-class:cardano-crypto-class,
     cardano-crypto-leios:{cardano-crypto-leios, testlib},

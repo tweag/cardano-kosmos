@@ -123,6 +123,9 @@ let export = {
     description | String,
     # The scenario the script is written for.
     scenario | String,
+    # Safety checks (full names, see check_peras_logs.py --safety) that this script
+    # makes fail on purpose, to show a known bug. They do not fail the run.
+    known_gaps | Array String | default = [],
     steps | Array Step,
   },
 }

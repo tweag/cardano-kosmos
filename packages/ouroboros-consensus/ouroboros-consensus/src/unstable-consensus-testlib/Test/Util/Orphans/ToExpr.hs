@@ -28,6 +28,7 @@ import Ouroboros.Consensus.Ledger.SupportsMempool
 import Ouroboros.Consensus.Leios.Cert (LeiosCertRejection)
 import Ouroboros.Consensus.Mempool.API
 import Ouroboros.Consensus.Mempool.TxSeq
+import Ouroboros.Consensus.Peras.Cert.Inclusion (PerasCertInBlockRoundError)
 import Ouroboros.Consensus.Peras.Cert.Mock (MockPerasCert)
 import Ouroboros.Consensus.Peras.Context
   ( PerasEpochContextNotFoundForRound
@@ -142,6 +143,8 @@ deriving instance ToExpr a => ToExpr (LoE a)
 
 deriving anyclass instance ToExpr PerasRoundNo
 
+deriving anyclass instance ToExpr PerasCertMaxRounds
+
 deriving instance ToExpr a => ToExpr (StrictMaybe a)
 
 deriving anyclass instance ToExpr PerasWeight
@@ -169,6 +172,8 @@ instance
   toExpr = defaultExprViaShow
 
 deriving anyclass instance ToExpr PerasEpochContextNotFoundForRound
+
+deriving anyclass instance ToExpr PerasCertInBlockRoundError
 
 instance ToExpr LeiosCertRejection where
   toExpr = defaultExprViaShow

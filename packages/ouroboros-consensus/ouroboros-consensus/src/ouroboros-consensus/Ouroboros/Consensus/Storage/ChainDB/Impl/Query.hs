@@ -463,6 +463,11 @@ getPerasCertInclusionView roundNo env =
   getLatestPerasCertSeen env >>= \case
     Nothing ->
       pure $ Right Nothing
+    -- A block must not contain a certificate of a later round. The node can have
+    -- seen one if its clock is behind those of others.
+    Just latestCertSeen
+      | getPerasCertRound latestCertSeen > roundNo ->
+          pure $ Right Nothing
     Just latestCertSeen -> case cdbPerasEpochContextResolverHandle env of
       PerasEpochContextResolverHandle{resolveRoundNo} ->
         resolveRoundNo roundNo >>= \case

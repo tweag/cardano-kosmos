@@ -41,6 +41,7 @@ class Runner:
         self.marks = {"start": self.t0}
         self.env = {}
         self.report = []
+        self.frozen = set()  # names of the nodes that got a SIGSTOP
 
     def say(self, msg):
         print(f"[+{time.time() - self.t0:7.1f}s] {msg}", file=self.out, flush=True)
@@ -48,6 +49,7 @@ class Runner:
     # Running a script
 
     def run(self, script):
+        self.known_gaps = script.get("known_gaps", [])
         self.say(f"script {script['name']}: {script['description']}")
         outcome, detail = PASS, ""
         for i, step in enumerate(script["steps"], 1):
@@ -68,6 +70,14 @@ class Runner:
             if outcome != PASS:
                 self.say(f"  {outcome}: {entry['detail']}")
                 break
+        self.thaw()
+        if outcome in (PASS, INCONCLUSIVE):
+            # Whatever the script did to the testnet, safety must hold.
+            violation = self.safety_violation()
+            self.report.append({"what": "safety properties", "outcome": FAIL if violation else PASS,
+                                "detail": violation or ""})
+            if violation:
+                outcome, detail = FAIL, violation
         self.say(f"{outcome} {detail}".rstrip())
         return {"script": script["name"], "outcome": outcome, "detail": detail,
                 "marks": {k: v - self.t0 for k, v in self.marks.items()},
@@ -97,7 +107,22 @@ class Runner:
         self.net.restart(self.net.node(node))
 
     def do_signal(self, arg):
-        self.net.signal(self.net.node(arg["node"]), arg["signal"])
+        node = self.net.node(arg["node"])
+        self.net.signal(node, arg["signal"])
+        if arg["signal"] == "STOP":
+            self.frozen.add(node.name)
+        else:
+            self.frozen.discard(node.name)
+
+    def thaw(self):
+        """Let frozen nodes go on: they would not react when the testnet stops."""
+        for name in sorted(self.frozen):
+            try:
+                self.net.signal(self.net.node(name), "CONT")
+                self.say(f"thawed {name}")
+            except (TestnetError, OSError) as e:
+                self.say(f"cannot thaw {name}: {e}")
+        self.frozen.clear()
 
     def do_set_config(self, arg):
         self.net.set_config(self.net.node(arg["node"]), arg["set"])
@@ -252,6 +277,13 @@ class Runner:
             listing = ", ".join(f"{ns} x{c}" for ns, c in sorted(seen.items())) or "nothing"
             out.append(f"\n    {n.name} traced under {prefix}: {listing}")
         return "".join(out[:6])
+
+    def safety_violation(self):
+        """What the safety checks over all nodes report, or None if they hold."""
+        proc = subprocess.run(
+            [sys.executable, os.path.join(REPO, "peras-trace-analyzer", "check_peras_logs.py"),
+             self.net.dir, "--safety", *(f"--known-gap={g}" for g in self.known_gaps)], capture_output=True, text=True)
+        return None if proc.returncode == 0 else (proc.stdout + proc.stderr).strip()
 
     def _checks_pass(self, arg):
         ignore = (arg or {}).get("ignore", []) if isinstance(arg, dict) else []

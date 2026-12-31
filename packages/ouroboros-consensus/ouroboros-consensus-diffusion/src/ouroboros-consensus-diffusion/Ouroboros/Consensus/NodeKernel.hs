@@ -20,6 +20,7 @@ module Ouroboros.Consensus.NodeKernel
   , getPeersFromCurrentLedger
   , getPeersFromCurrentLedgerAfterSlot
   , initNodeKernel
+  , readPerasVotingCredentialsFromEnv
   , leiosDeadlinePruner
   , leiosDeadlinePrunerInterval
   , toConsensusMode
@@ -72,6 +73,8 @@ import Data.Void (Void)
 import Data.Word (Word64)
 import Ouroboros.Consensus.Block hiding (blockMatchesHeader)
 import Ouroboros.Consensus.BlockchainTime
+import Ouroboros.Consensus.Committee.Crypto (PrivateKey)
+import Ouroboros.Consensus.Committee.Types (PoolId)
 import Ouroboros.Consensus.Config
 import Ouroboros.Consensus.Genesis.Governor (gddWatcher)
 import Ouroboros.Consensus.HardFork.Abstract (HasHardForkHistory)
@@ -321,6 +324,9 @@ data NodeKernelArgs m addrNTN addrNTC blk = NodeKernelArgs
   , registry :: ResourceRegistry m
   , cfg :: TopLevelConfig blk
   , featureFlags :: Set CardanoFeatureFlag
+  , perasVotingCredentials :: Either String (PoolId, PrivateKey (PerasCrypto blk))
+  -- ^ The pool the node casts Peras votes for, and its key, or why it has none;
+  -- see 'readPerasVotingCredentialsFromEnv'.
   , btime :: BlockchainTime m
   , systemTime :: SystemTime m
   , chainDB :: ChainDB m blk
@@ -418,6 +424,7 @@ initNodeKernel
     { registry
     , cfg
     , featureFlags
+    , perasVotingCredentials
     , tracers
     , chainDB
     , leiosDB
@@ -750,6 +757,7 @@ initNodeKernel
                       withEarlyExit_ $
                         perasVoteForgingController
                           (perasVoteForgingTracer tracers)
+                          perasVotingCredentials
                           chainDB
                           systemTime
                           roundInfo
@@ -1290,8 +1298,8 @@ perasCertInclusionCheck certInclusionTracer chainDB currentSlot = do
               pure (Nothing, TracePerasCertInclusionError currentSlot err)
             Right Nothing -> do
               pure (Nothing, TracePerasCertInclusionNoCertToInclude currentSlot)
-            Right (Just decision) -> do
-              let tr = TracePerasCertInclusionRulesDecision currentSlot currentRoundNo decision
+            Right (Just (view, decision)) -> do
+              let tr = TracePerasCertInclusionRulesDecision currentSlot currentRoundNo view decision
               case decision of
                 DoNotIncludeCert _evidence ->
                   pure (Nothing, tr)
@@ -1301,6 +1309,17 @@ perasCertInclusionCheck certInclusionTracer chainDB currentSlot = do
   traceWith certInclusionTracer traceEvent
   pure mbPerasCert
 
+-- | The pool to cast Peras votes for and its key, from the environment
+-- variables, or which of them cannot be read.
+--
+-- TODO: remove once they are properly obtained from the ledger/context.
+readPerasVotingCredentialsFromEnv ::
+  BlockSupportsPeras blk =>
+  proxy blk ->
+  Either String (PoolId, PrivateKey (PerasCrypto blk))
+readPerasVotingCredentialsFromEnv proxy =
+  (,) <$> readPerasPoolIdFromEnv proxy <*> readPerasPrivateKeyFromEnv proxy
+
 -- | Forge a Peras vote if we are eligible to do so in the current round.
 perasVoteForgingController ::
   forall m blk.
@@ -1308,29 +1327,23 @@ perasVoteForgingController ::
   , BlockSupportsPeras blk
   ) =>
   Tracer m (TracePerasVoteForgingEvent blk) ->
+  -- | See 'perasVotingCredentials'
+  Either String (PoolId, PrivateKey (PerasCrypto blk)) ->
   ChainDB m blk ->
   SystemTime m ->
   (PerasRoundNo, Word64) ->
   WithEarlyExit m ()
 perasVoteForgingController
   perasVoteForgingTracer
+  votingCredentials
   chainDB
   systemTime
   (roundNo, slotInRound) = do
-    -- Get crypto data from environment variables
-    -- TODO: move the code outside of the vote forging controller once
-    -- they are properly obtained from the ledger/context.
-    poolId <- case readPerasPoolIdFromEnv (Proxy @blk) of
+    (poolId, privateKey) <- case votingCredentials of
       Left err -> do
         lift $ traceWith perasVoteForgingTracer $ TracePerasVotingCantReadEnv err
         exitEarly
-      Right poolId -> pure poolId
-
-    privateKey <- case readPerasPrivateKeyFromEnv (Proxy @blk) of
-      Left err -> do
-        lift $ traceWith perasVoteForgingTracer $ TracePerasVotingCantReadEnv err
-        exitEarly
-      Right privateKey -> pure privateKey
+      Right credentials -> pure credentials
 
     -- We run all 3 STM computations in a WriterT monad so that we can have proper logging,
     -- while keeping everything in the same transaction. We also use MaybeT because there is
@@ -1352,8 +1365,8 @@ perasVoteForgingController
           Left err -> do
             tell [TracePerasVotingViewError roundNo err]
             hoistMaybe Nothing
-          Right decision -> do
-            tell [TracePerasVotingRulesDecision roundNo decision]
+          Right (view, decision) -> do
+            tell [TracePerasVotingRulesDecision roundNo view decision]
             case decision of
               NoVote _evidence -> do
                 hoistMaybe Nothing

@@ -14,6 +14,12 @@ every --poll seconds until none is PENDING (e.g. cooldown not yet entered or
 not yet recovered from) or the timeout expires, so it can run next to a live
 testnet.
 
+With --safety only the safety properties are checked: at most one certified block
+per round, and at most one vote per seat and round, over all nodes; and that the
+decisions to vote and to include certificates follow from the rules (replay.py).
+These hold in every scenario, also when the other checks do not apply. If one of them
+fails because of a bug that is known, --known-gap turns that failure into a warning.
+
 With --no-cooldown options script do not perform checks for cooldowns tests, because running
 those tests requires introduction of the failure state.
 
@@ -23,6 +29,8 @@ import argparse, collections, json, os, re, sys, time
 from fractions import Fraction as F
 
 import peras_tracer as pt
+from replay import Replay
+from safety import Safety, describe
 
 PASS, FAIL, WARN, PENDING = "PASS", "FAIL", "WARN", "PENDING"
 
@@ -36,6 +44,8 @@ class Run:
     def __init__(self, root):
         self.root = root
         self.nodes = {}
+        self.safety = Safety()
+        events = []
         tracer = pt.PerasTracer()
         for src in pt.filesystem_sources(root):
             tracer.add_source(src)
@@ -45,6 +55,9 @@ class Run:
                 nd = self._new_node_state(ne.port)
                 self.nodes[ne.node] = nd
             self._apply_event(nd, ne)
+            self.safety.add(ne)
+            events.append(ne)
+        self.replay = Replay(events)
 
     @staticmethod
     def _new_node_state(port: str) -> dict:
@@ -263,6 +276,61 @@ def test_cooldown_and_recovery(run, add_report):
         else:
             add_report("cooldown recovery", PASS, ", ".join(f"node{n}: r{a} -> r{b}" for n, a, b in rec))
 
+# S1. at most one certified block per round
+def test_one_cert_per_round(run, add_report):
+    s = run.safety
+    bad = s.conflicting_certs()
+    add_report("S1: at most one certified block per round", FAIL if bad else (PASS if s.certs else PENDING),
+        "; ".join(f"round {r}: {describe(b)}" for r, b in bad) if bad
+        else f"{len(s.certs)} rounds with a certificate, compared across {len(run.nodes)} nodes")
+
+# S2. at most one vote per seat and round
+def test_one_vote_per_seat(run, add_report):
+    s = run.safety
+    bad = s.conflicting_votes()
+    add_report("S2: at most one vote per seat and round", FAIL if bad else (PASS if s.votes else PENDING),
+        "; ".join(f"round {r}, seat {seat}: {describe(b)}" for (r, seat), b in bad) if bad
+        else f"{len(s.votes)} votes, compared across {len(run.nodes)} nodes")
+
+def test_traces_readable(run, add_report):
+    n = run.safety.unreadable
+    add_report("votes and certificates are readable", FAIL if n else PASS,
+        f"{n} events without a readable block: S1 and S2 did not see them" if n else "all of them")
+
+def replay_check(name, problems_of, counters):
+    def check(run, add_report):
+        r = run.replay
+        problems, n = problems_of(r), sum(r.checked[c] for c in counters)
+        detail = "; ".join(f"{r.checked[c]} {c}" for c in counters)
+        add_report(name, FAIL if problems else (PASS if n else PENDING),
+            f"{len(problems)} problems: " + "; ".join(map(str, problems[:4])) if problems else detail)
+    return check
+
+# S3 and S5: the decisions of the nodes follow from the rules, see replay.py
+test_decisions_follow_rules = replay_check("S3: decisions follow from the rules",
+    lambda r: r.decisions, ["voting decisions", "inclusion decisions"])
+test_inputs_match_traces = replay_check("S3: the inputs of the rules match the other traces",
+    lambda r: r.inputs, ["inputs", "inputs that could not be checked"])
+test_certs_in_blocks = replay_check("S5: certificates in blocks are new and not expired",
+    # A run without a cooldown has no such blocks.
+    lambda r: r.certs_in_blocks, ["inclusion decisions", "blocks with a certificate"])
+
+# G4 in docs/peras-verification-plan.md
+def test_votes_after_restart(run, add_report):
+    r = run.replay
+    bad = r.after_restart
+    add_report("S3: votes heed the certificates seen before a restart", FAIL if bad else PASS,
+        "; ".join(map(str, bad[:4])) if bad else f"{r.checked['votes after a restart']} votes after a restart")
+
+def test_params_agree(run, add_report):
+    r = run.replay
+    add_report("nodes agree on the parameters of Peras", FAIL if len(r.params) > 1 else (PASS if r.params else PENDING),
+        "; ".join(sorted(r.params)) if r.params else f"{r.without_view} decisions without their inputs, from an older node")
+
+SAFETY_CHECKS = [test_one_cert_per_round, test_one_vote_per_seat, test_traces_readable,
+    test_decisions_follow_rules, test_inputs_match_traces, test_certs_in_blocks,
+    test_votes_after_restart, test_params_agree]
+
 def checks(run, test_list):
     out = []
 
@@ -381,6 +449,9 @@ def main():
     ap.add_argument("results", nargs="?", default=os.path.join(here, "devnet-env"))
     ap.add_argument("--wait", type=float, default=0, help="keep re-checking up to this many seconds")
     ap.add_argument("--poll", type=float, default=15)
+    ap.add_argument("--safety", action="store_true", help="only check the safety properties")
+    ap.add_argument("--known-gap", action="append", default=[], metavar="CHECK",
+                    help="with --safety: only warn if this check fails (its full name; repeatable)")
     ap.add_argument("--no-cooldown", action="store_true", help="skip cooldown checks")
     a = ap.parse_args()
     deadline = time.time() + a.wait
@@ -393,7 +464,19 @@ def main():
         # , test_cert_generated_at_quorum
         , test_no_second_generation
         , test_certs_reach_certdb
-        ]
+        ] + SAFETY_CHECKS
+    if a.safety:
+        run = Run(a.results)
+        out = []
+        for test in SAFETY_CHECKS:
+            test(run, lambda *r: out.append(r))
+        unknown = set(a.known_gap) - {name for name, _, _ in out}
+        if unknown:
+            ap.error(f"no such check: {', '.join(sorted(unknown))}")
+        out = [(name, WARN, f"known gap: {detail}") if st == FAIL and name in a.known_gap else (name, st, detail)
+               for name, st, detail in out]
+        report(out)
+        sys.exit(1 if any(c[1] == FAIL for c in out) else 0)
     if not a.no_cooldown:
         check_list.append(test_cooldown_and_recovery)
     while True:

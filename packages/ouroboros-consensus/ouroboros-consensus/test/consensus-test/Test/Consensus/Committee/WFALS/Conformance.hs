@@ -60,12 +60,14 @@ rustResults :: Array Int RustResult
 rustResults =
   either error toArray $
     eitherDecodeStrict $
-      $( FileEmbed.embedFile $
-           "ouroboros-consensus"
-             </> "test"
-             </> "consensus-test"
-             </> "data"
-             </> "rust_results.json"
+      $( FileEmbed.embedFile
+           =<< FileEmbed.makeRelativeToProject
+             ( "ouroboros-consensus"
+                 </> "test"
+                 </> "consensus-test"
+                 </> "data"
+                 </> "rust_results.json"
+             )
        )
  where
   toArray pairs =
@@ -76,12 +78,14 @@ exampleStakeDistr :: StakeDistr
 exampleStakeDistr =
   either error id $
     eitherDecodeStrict $
-      $( FileEmbed.embedFile $
-           "ouroboros-consensus"
-             </> "test"
-             </> "consensus-test"
-             </> "data"
-             </> "stake_distr.json"
+      $( FileEmbed.embedFile
+           =<< FileEmbed.makeRelativeToProject
+             ( "ouroboros-consensus"
+                 </> "test"
+                 </> "consensus-test"
+                 </> "data"
+                 </> "stake_distr.json"
+             )
        )
 
 -- | Check that a weighted fait accompli committee selection implementation

@@ -18,6 +18,12 @@ and writes a report to `devnet-env/script-report.json`.
 With `--no-tui`, the testnet stops when the script ends and the exit code is
 the script's outcome: 0 PASS, 1 FAIL, 2 ERROR, 3 INCONCLUSIVE.
 
+A script that passes, or is inconclusive, still fails if the traces of all nodes
+together violate a safety property (`check_peras_logs.py --safety`): two certified
+blocks in a round, two votes of a seat in a round, or a decision to vote or to
+include a certificate that does not follow from the rules. A script that shows a known
+bug names the checks that it makes fail in `known_gaps`.
+
 A script can also run against a testnet that is already up, from another
 `nix develop` shell:
 
@@ -57,7 +63,7 @@ documents every field. A script is a list of steps. Each step has one action:
 | Action | Effect |
 |---|---|
 | `stop`, `start`, `restart` | the node's process, through the process-compose API |
-| `signal` | `HUP` (re-read topology), `STOP`/`CONT` (freeze/thaw), `TERM`, `KILL` |
+| `signal` | `HUP` (re-read topology), `STOP`/`CONT` (freeze/thaw), `TERM`, `KILL`. Nodes that are still frozen when the script ends are thawed |
 | `set_config` | change the node's own `node-data/nodeN/configuration.yaml`, for its next start |
 | `set_topology` | change the node's `topology.json`, then `SIGHUP` it |
 | `partition`, `heal` | split the network into groups of nodes that cannot reach each other, and undo it. The scenario needs the peer targets of `nickel/scenarios/partition.ncl` |
@@ -94,6 +100,7 @@ if no number follows; write `"^<"` to match the character.
 | `cooldown-recovery` | leader | After a cooldown, all pools resume voting in the same round |
 | `minority-offline` | vanilla | Voting goes on when less than 23% of the stake is offline |
 | `node-restart` | vanilla | A restarted node gets the certificates it missed, follows the same chain and votes again |
+| `restart-in-cooldown` | vanilla | Known gap G4: a node that restarts in a cooldown, without peers, votes too early |
 | `late-join` | vanilla | A node that joins late catches up with blocks and certificates, then votes |
 | `epoch-boundary` | vanilla | Voting goes on across epoch boundaries, where the committee changes |
 | `expired-cert` | leader | An expired certificate is not included: no node forges an invalid block |

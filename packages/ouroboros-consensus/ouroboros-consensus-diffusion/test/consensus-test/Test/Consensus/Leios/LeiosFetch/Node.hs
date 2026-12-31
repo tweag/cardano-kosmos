@@ -1767,7 +1767,7 @@ nodeRunsLeiosFetch ntnVersion = withNode $ \node ->
           (nodeApps node ())
     )
  where
-  versionData = nodeVersionData ntnVersion
+  versionData = nodeVersionData mempty ntnVersion
   runsLeiosFetch bundle = case withHot bundle of
     WithHot protocols -> leiosFetchMiniProtocolNum `elem` map miniProtocolNum protocols
 

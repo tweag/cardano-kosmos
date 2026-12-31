@@ -68,6 +68,41 @@ def ts(s: str) -> float:
     return dt.timestamp()
 
 
+_ASCII_ESCAPES = {name: i for i, name in enumerate(
+    "NUL SOH STX ETX EOT ENQ ACK BEL BS HT LF VT FF CR SO SI DLE DC1 DC2 DC3 DC4 "
+    "NAK SYN ETB CAN EM SUB ESC FS GS RS US SP".split())} | {
+    "DEL": 127, "a": 7, "b": 8, "f": 12, "n": 10, "r": 13, "t": 9, "v": 11,
+    "\\": 92, '"': 34, "'": 39}
+_ESCAPE = re.compile(
+    # Longest names first: Haskell reads \\SOH as one character.
+    r"\\(?:(\d+)|&|(" + "|".join(sorted(map(re.escape, _ASCII_ESCAPES), key=len, reverse=True)) + "))")
+
+
+def bytes_from_show(s: str) -> bytes:
+    """The bytes of a ByteString from what Haskell's `show` prints between the quotes."""
+    out, i = bytearray(), 0
+    while i < len(s):
+        m = _ESCAPE.match(s, i)
+        if m:
+            if m[1]:
+                out.append(int(m[1]))
+            elif m[2]:
+                out.append(_ASCII_ESCAPES[m[2]])
+            i = m.end()
+        else:
+            out.append(ord(s[i]))
+            i += 1
+    return bytes(out)
+
+
+def boosted_block(s: str) -> Optional[str]:
+    """The block that a shown vote or certificate is for, as "hash@slot"."""
+    if "unPerasBoostedBlock = Origin" in s:
+        return "genesis"
+    m = re.search(r'unPerasBoostedBlock = At \(Bytes32RealPoint \(SlotNo (\d+)\) "((?:[^"\\]|\\.)*)"\)', s)
+    return f"{bytes_from_show(m[2]).hex()}@{m[1]}" if m else None
+
+
 def node_number_from_dir(log_dir: str) -> Optional[int]:
     """N of node<N>, taken from the local socket path in a startup trace.
 
@@ -127,6 +162,7 @@ class VoteRulesDecision(PerasEvent):
     round: int
     decision: str
     is_vote: bool
+    view: Optional[dict] = dataclasses.field(default=None, hash=False)  # the inputs of the rules
 
 
 @dataclasses.dataclass(frozen=True)
@@ -141,7 +177,7 @@ class ForgedVote(PerasEvent):
     persistent: bool
     slot: Optional[int] = None
     weight: Optional[F] = None
-    boosted_block: Optional[list [str]] = None
+    boosted_block: Optional[str] = None  # "hash@slot"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -151,13 +187,14 @@ class VoteDbAddVote(PerasEvent):
     generated_cert: bool
     weight: Optional[F] = None
     cert_round: Optional[int] = None
-    boosted_block: Optional[list [str]] = None
+    boosted_block: Optional[str] = None  # "hash@slot"
 
 
 @dataclasses.dataclass(frozen=True)
 class CertDbAddCert(PerasEvent):
     round: int
     result: str
+    boosted_block: Optional[str] = None  # "hash@slot"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -189,6 +226,22 @@ class CertInclusionDecision(PerasEvent):
     slot: int
     round: int
     decision: str
+    view: Optional[dict] = dataclasses.field(default=None, hash=False)  # the inputs of the rules
+
+    @property
+    def included(self) -> bool:
+        return self.decision.startswith("IncludeCert")
+
+
+@dataclasses.dataclass(frozen=True)
+class NodeStarted(PerasEvent):
+    """The node process has started: what it kept in memory is gone."""
+
+
+@dataclasses.dataclass(frozen=True)
+class ChainTip(PerasEvent):
+    """The node selected a chain with this tip."""
+    tip: str  # "hash@slot"
 
 
 class FileTracer:
@@ -293,7 +346,7 @@ def _parse_forged_block(x: dict) -> Optional[PerasEvent]:
 
 def _parse_vote_rules_decision(x: dict) -> Optional[PerasEvent]:
     dec = x["decision"]
-    return VoteRulesDecision(round=int(x["round"]), decision=dec, is_vote=str(dec).startswith("Vote"))
+    return VoteRulesDecision(round=int(x["round"]), decision=dec, is_vote=str(dec).startswith("Vote"), view=x.get("view"))
 
 
 def _parse_not_a_voter_in_round(x: dict) -> Optional[PerasEvent]:
@@ -305,14 +358,13 @@ def _parse_forged_vote(x: dict) -> Optional[PerasEvent]:
     seat = int(re.search(r"unPerasSeatIndex = (\d+)", vote)[1])
     slot_m = re.search(r"Bytes32RealPoint \(SlotNo (\d+)\)", vote)
     persistent = "NonPersistentPerasVoteEligibilityProof" not in vote
-    ev_boosted_block = re.search(r"PerasBoostedBlock {unPerasBoostedBlock = At \(Bytes32RealPoint \(SlotNo (\d+)\) \"%s\"\)", x.get("vote", ""))
     return ForgedVote(
         round=int(x["round"]),
         seat=seat,
         persistent=persistent,
         slot=int(slot_m[1]) if slot_m else None,
         weight=PerasTracer.parse_weight(vote),
-        boosted_block=int(ev_boosted_block[1]) if ev_boosted_block else None,
+        boosted_block=boosted_block(vote),
     )
 
 
@@ -321,19 +373,22 @@ def _parse_vote_db_add_vote(x: dict) -> Optional[PerasEvent]:
     generated = "AndGenerated" in x.get("result", "")
     result_s = x.get("result", "")
     cert_m = re.search(r"pcRoundNo = PerasRoundNo (\d+)", result_s) if generated else None
-    ev_boosted_block = re.search(r"PerasBoostedBlock {unPerasBoostedBlock = At \(Bytes32RealPoint \(SlotNo (\d+)\) \"%s\"\)", x.get("vote", ""))
     return VoteDbAddVote(
         round=int(m[1]),
         seat=int(m[2]),
         generated_cert=generated,
-        boosted_block=int(ev_boosted_block[1]) if ev_boosted_block else None,
+        boosted_block=boosted_block(x.get("vote", "")),
         weight=PerasTracer.parse_weight(x.get("vote", "")),
         cert_round=(int(cert_m[1]) if cert_m else None),
     )
 
 
 def _parse_cert_db_add_cert(x: dict) -> Optional[PerasEvent]:
-    return CertDbAddCert(round=int(re.search(r"\d+", x["round"])[0]), result=str(x["result"]))
+    return CertDbAddCert(
+        round=int(re.search(r"\d+", x["round"])[0]),
+        result=str(x["result"]),
+        boosted_block=boosted_block(x.get("cert", "")),
+    )
 
 
 def _parse_outbound_reply_objects(x: dict) -> Optional[PerasEvent]:
@@ -351,13 +406,14 @@ def _parse_remote_message(proto: str, way: str) -> Callable[[dict], Optional[Per
 
 
 def _parse_cert_inclusion_rules_decision(x: dict) -> Optional[PerasEvent]:
-    dec = str(x.get("decision", ""))
-    if not dec.startswith("IncludeCert"):
-        return None
-    return CertInclusionDecision(slot=int(x["slot"]), round=int(x["round"]), decision=dec)
+    return CertInclusionDecision(
+        slot=int(x["slot"]), round=int(x["round"]), decision=str(x.get("decision", "")), view=x.get("view"))
 
 
 _EVENT_PARSERS_EXACT: Dict[str, Callable[[dict], Optional[PerasEvent]]] = {
+    "Startup.DiffusionInit.CreatedLocalSocket": lambda _: NodeStarted(),
+    "ChainDB.AddBlockEvent.AddedToCurrentChain": lambda x: ChainTip(x["newtip"]),
+    "ChainDB.AddBlockEvent.SwitchedToAFork": lambda x: ChainTip(x["newtip"]),
     "Forge.Loop.ForgedBlock": _parse_forged_block,
     "Peras.Vote.Forging.CantReadEnv": lambda _: CantReadEnv(),
     # A node given no Peras credentials (the big PR since the PerasVoteForging interface).

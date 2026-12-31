@@ -1,0 +1,88 @@
+./run.sh cfg/adversary-over-bound.cfg -difftrace
+
+Error: Invariant S1 is violated.
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+/\ latestSeenAt = <<0, 0, 0>>
+/\ castHistory = <<{}, {}, {}>>
+/\ everLatestAt = <<0, 0, 0>>
+/\ slot = 0
+/\ everLatest = << [round |-> -1, block |-> 0],
+   [round |-> -1, block |-> 0],
+   [round |-> -1, block |-> 0] >>
+/\ faults = 0
+/\ wallUp = FALSE
+/\ formedCerts = {}
+/\ blockInfo = << >>
+/\ nextBlock = 1
+/\ crashed = <<FALSE, FALSE, FALSE>>
+/\ known = <<{}, {}, {}>>
+/\ seenVotes = <<{}, {}, {}>>
+/\ seenCerts = <<{}, {}, {}>>
+/\ latestSeen = << [round |-> -1, block |-> 0],
+   [round |-> -1, block |-> 0],
+   [round |-> -1, block |-> 0] >>
+
+State 2: <Forge line 403, col 3 to line 412, col 34 of module Peras>
+/\ blockInfo = << [ slot |-> 0,
+     path |-> {1},
+     creator |-> 1,
+     parent |-> 0,
+     cert |-> [round |-> -1, block |-> 0] ] >>
+/\ nextBlock = 2
+/\ known = <<{1}, {}, {}>>
+
+State 3: <Disturb line 551, col 6 to line 552, col 66 of module Peras>
+/\ formedCerts = {[round |-> 0, block |-> 1]}
+/\ seenCerts = <<{[round |-> 0, block |-> 1]}, {}, {}>>
+/\ latestSeen = << [round |-> 0, block |-> 1],
+   [round |-> -1, block |-> 0],
+   [round |-> -1, block |-> 0] >>
+
+State 4: <Asynchronous line 562, col 3 to line 566, col 66 of module Peras>
+/\ slot = 1
+
+State 5: <Forge line 403, col 3 to line 412, col 34 of module Peras>
+/\ blockInfo = << [ slot |-> 0,
+     path |-> {1},
+     creator |-> 1,
+     parent |-> 0,
+     cert |-> [round |-> -1, block |-> 0] ],
+   [ slot |-> 1,
+     path |-> {2},
+     creator |-> 2,
+     parent |-> 0,
+     cert |-> [round |-> -1, block |-> 0] ] >>
+/\ nextBlock = 3
+/\ known = <<{1}, {2}, {}>>
+
+State 6: <Disturb line 551, col 6 to line 552, col 66 of module Peras>
+/\ latestSeenAt = <<1, 0, 0>>
+/\ castHistory = <<{}, {}, {}>>
+/\ everLatestAt = <<0, 0, 0>>
+/\ slot = 1
+/\ everLatest = << [round |-> -1, block |-> 0],
+   [round |-> -1, block |-> 0],
+   [round |-> -1, block |-> 0] >>
+/\ faults = 0
+/\ wallUp = FALSE
+/\ formedCerts = {[round |-> 0, block |-> 1], [round |-> 0, block |-> 2]}
+/\ blockInfo = << [ slot |-> 0,
+     path |-> {1},
+     creator |-> 1,
+     parent |-> 0,
+     cert |-> [round |-> -1, block |-> 0] ],
+   [ slot |-> 1,
+     path |-> {2},
+     creator |-> 2,
+     parent |-> 0,
+     cert |-> [round |-> -1, block |-> 0] ] >>
+/\ nextBlock = 3
+/\ crashed = <<FALSE, FALSE, FALSE>>
+/\ known = <<{1}, {2}, {}>>
+/\ seenVotes = <<{}, {}, {}>>
+/\ seenCerts = <<{[round |-> 0, block |-> 1], [round |-> 0, block |-> 2]}, {}, {}>>
+/\ latestSeen = << [round |-> 0, block |-> 2],
+   [round |-> -1, block |-> 0],
+   [round |-> -1, block |-> 0] >>
+

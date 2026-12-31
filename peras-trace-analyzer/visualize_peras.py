@@ -355,7 +355,7 @@ def load(root, victoria_logs_url=None, victoria_query="*", victoria_limit=200000
             st["carry"].append((t, ev.peer_port, ev.votes))
         elif isinstance(ev, pt.RemoteMessage):
             st["net"].append((t, ev.proto, ev.way, ev.msg_kind, ev.peer_port))
-        elif isinstance(ev, pt.CertInclusionDecision):
+        elif isinstance(ev, pt.CertInclusionDecision) and ev.included:
             st["incl"][ev.slot] = ev.round
     return nodes
 

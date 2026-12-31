@@ -3,6 +3,7 @@
 {-# LANGUAGE DerivingStrategies #-}
 {-# LANGUAGE GeneralizedNewtypeDeriving #-}
 {-# LANGUAGE NamedFieldPuns #-}
+{-# LANGUAGE TupleSections #-}
 {-# LANGUAGE TypeApplications #-}
 
 -- | One real node, the node under test, and a mocked environment around it.
@@ -45,10 +46,12 @@ module Test.Consensus.Leios.NodeUnderTest
   , withNodeOver
   , withNodeOverDBs
   , withNodeOverDBsAfterUncleanShutdown
+  , withNodePeras
   , withNodeTracers
   , withNodeUnderTest
   ) where
 
+import Cardano.Base.FeatureFlags (CardanoFeatureFlag (..))
 import Cardano.Crypto.Leios (LeiosCommittee)
 import Cardano.Ledger.BaseTypes (Milliseconds32 (..), UnitInterval, knownNonZeroBounded)
 import Cardano.Network.Diffusion.Configuration
@@ -99,6 +102,7 @@ import Ouroboros.Consensus.Config
   , configBlock
   , configLedger
   )
+import Ouroboros.Consensus.Committee.Types (PoolId)
 import Ouroboros.Consensus.Config.SupportsNode (getNetworkMagic, getSystemStart)
 import qualified Ouroboros.Consensus.HardFork.History as HardFork
 import Ouroboros.Consensus.HeaderValidation (certRbInfo)
@@ -150,6 +154,7 @@ import Ouroboros.Consensus.NodeKernel
   , PreparationLeadSlots (..)
   , initNodeKernel
   )
+import Ouroboros.Consensus.Peras.Params (PerasParams, defaultPerasParams)
 import Ouroboros.Consensus.Storage.ChainDB.API (ChainDB)
 import qualified Ouroboros.Consensus.Storage.ChainDB.API as ChainDB
 import Ouroboros.Consensus.Storage.ChainDB.API.Types.InvalidBlockPunishment (noPunishment)
@@ -198,6 +203,9 @@ data NodeUnderTestConfig = NodeUnderTestConfig
   -- ^ If not, the ChainDB validates all it holds when it opens, as a node's
   -- does after a crash.
   , nodeConfigCsj :: CSJConfig
+  , nodeConfigFeatureFlags :: Set CardanoFeatureFlag
+  , nodeConfigPerasPool :: Maybe PoolId
+  -- ^ The pool the node casts Peras votes for, if any.
   }
 
 defaultNodeUnderTestConfig :: SecurityParam -> LeiosTestLedgerConfig -> NodeUnderTestConfig
@@ -209,6 +217,8 @@ defaultNodeUnderTestConfig nodeConfigSecurityParam nodeConfigLedger =
     , nodeConfigAnnouncementAgeLimits = defaultLeiosAnnouncementAgeLimits
     , nodeConfigLastShutDownWasClean = True
     , nodeConfigCsj = CSJDisabled
+    , nodeConfigFeatureFlags = mempty
+    , nodeConfigPerasPool = Nothing
     }
 
 -- | All the randomness of a Leios node-vs-environment test.
@@ -248,6 +258,7 @@ data NodeUnderTest m = NodeUnderTest
   , nodeToClientApps :: NodeToClientApps m
   , nodeVersions :: NodeVersions m
   , nodeSeeds :: Seeds StdGen
+  , nodeFeatureFlags :: Set CardanoFeatureFlag
   , nodeLeiosAcquisitions :: LeiosAcquisitions m
   -- ^ Where a test emits the endorser blocks and closures the node
   -- acquires, as the node's LeiosFetch would.
@@ -392,7 +403,14 @@ withNodeUnderTest cfg tracers nodeDBs leiosDB body = do
         publicPeerSelectionStateVar <- makePublicPeerSelectionStateVar
         kernelArgs <-
           nodeKernelArgsEnforceInvariants
-            . (\args -> args{leiosAnnouncementAgeLimits = nodeConfigAnnouncementAgeLimits cfg})
+            . ( \args ->
+                  args
+                    { leiosAnnouncementAgeLimits = nodeConfigAnnouncementAgeLimits cfg
+                    , perasVotingCredentials =
+                        maybe (Left "the test gave the node no pool") (Right . (,())) $
+                          nodeConfigPerasPool cfg
+                    }
+              )
             <$> mkNodeKernelArgs
               kernelRegistry
               (mkUnsafeSalt (fst (random (seedBlockFetchSalt seeds))))
@@ -400,7 +418,7 @@ withNodeUnderTest cfg tracers nodeDBs leiosDB body = do
               (seedGsmAntiThunderingHerd seeds)
               (seedKeepAliveAndPeerSharing seeds)
               (topLevelConfigOf cfg)
-              mempty
+              (nodeConfigFeatureFlags cfg)
               tracers
               btime
               nodeSystemTime
@@ -466,10 +484,11 @@ withNodeUnderTest cfg tracers nodeDBs leiosDB body = do
                 mkNodeToNodeInitiatorResponderVersions
                   (featureFlags kernelArgs)
                   (miniProtocolParameters kernelArgs)
-                  nodeVersionData
+                  (nodeVersionData (featureFlags kernelArgs))
                   (supportedNodeToNodeVersions (Proxy @Blk))
                   apps
             , nodeSeeds = seeds
+            , nodeFeatureFlags = featureFlags kernelArgs
             , nodeLeiosAcquisitions = leiosAcquisitions
             , nodeNewLeiosValidClaims = readTVar validClaimsSinceStart
             , nodeConnectedPeers = connectedPeers
@@ -519,6 +538,41 @@ withNodeTracers tracers body = do
     nodeDBs
     leiosDB
     body
+
+-- | 'withNodeTracers', but with Peras enabled, with these parameters. The node
+-- casts votes for the given pool, if any, one of 'testPerasPools'.
+--
+-- A round is 20 slots long, and a block can be voted for until it is 200 slots
+-- old.
+withNodePeras ::
+  Tracers (IOSim s) (ConnectionId PeerAddr) (ConnectionId ()) Blk ->
+  PerasParams Blk ->
+  Maybe PoolId ->
+  (NodeUnderTest (IOSim s) -> IOSim s a) ->
+  IOSim s a
+withNodePeras tracers params pool body = do
+  nodeDBs <- emptyNodeDBs
+  leiosDB <- newLeiosDBInMemory
+  withNodeUnderTest
+    cfg
+      { nodeConfigLedger =
+          (nodeConfigLedger cfg)
+            { ltlcHardForkParams =
+                HardFork.defaultEraParams
+                  (nodeConfigSecurityParam cfg)
+                  (slotLengthFromSec 1)
+                  (HardFork.PerasEnabled ())
+            , ltlcPerasParams = params
+            }
+      , nodeConfigFeatureFlags = Set.singleton PerasFlag
+      , nodeConfigPerasPool = pool
+      }
+    tracers
+    nodeDBs
+    leiosDB
+    body
+ where
+  cfg = forecastingOnly testCommittee testQuorumStakeThreshold 100000
 
 -- | 'withNode', but with these announcement age limits.
 withNodeAgeLimits ::
@@ -597,6 +651,7 @@ forecastingOnly committee quorumStakeThreshold range =
             , llvMaxTxSize = maxBound
             , llvMaxEbTxsSize = maxEbBodySize
             }
+      , ltlcPerasParams = defaultPerasParams
       }
  where
   k = SecurityParam $ knownNonZeroBounded @10
@@ -608,13 +663,13 @@ maxEbBodySize = 5000
 
 -- | The version data a relay offers: it accepts inbound connections and shares
 -- peers.
-nodeVersionData :: NodeToNodeVersion -> NodeToNodeVersionData
-nodeVersionData version =
+nodeVersionData :: Set CardanoFeatureFlag -> NodeToNodeVersion -> NodeToNodeVersionData
+nodeVersionData flags version =
   stdVersionDataNTN
     (getNetworkMagic LeiosTestBlockConfig)
     InitiatorAndResponderDiffusionMode
     PeerSharingEnabled
-    (getLocalPerasSupport mempty version)
+    (getLocalPerasSupport flags version)
 
 encodePeerAddr :: PeerAddr -> CBOR.Encoding
 encodePeerAddr (PeerAddr n) = encode n

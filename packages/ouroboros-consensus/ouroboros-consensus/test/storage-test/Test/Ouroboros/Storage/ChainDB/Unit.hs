@@ -29,14 +29,22 @@ import Control.Monad.State (MonadState, StateT, evalStateT, get, put)
 import Control.Monad.Trans.Class (lift)
 import Control.ResourceRegistry (closeRegistry, unsafeNewRegistry)
 import Data.Maybe (isJust)
+import qualified Data.Set.NonEmpty as NESet
 import Ouroboros.Consensus.Block.RealPoint
   ( RealPoint (..)
   , blockRealPoint
+  )
+import Ouroboros.Consensus.Block.SupportsPeras
+import Ouroboros.Consensus.BlockchainTime.WallClock.Types
+  ( RelativeTime (..)
+  , WithArrivalTime (..)
   )
 import Ouroboros.Consensus.Config (TopLevelConfig (..))
 import Ouroboros.Consensus.Config.SecurityParam (SecurityParam (..))
 import Ouroboros.Consensus.Ledger.Abstract
 import Ouroboros.Consensus.Ledger.Extended (ExtLedgerState)
+import Ouroboros.Consensus.Peras.Cert.Mock (MockPerasCert (..))
+import Ouroboros.Consensus.Peras.Types (PerasSeatIndex (..))
 import qualified Ouroboros.Consensus.Storage.ChainDB.API as API
 import Ouroboros.Consensus.Storage.ChainDB.Impl (TraceEvent)
 import Ouroboros.Consensus.Storage.ChainDB.Impl.Args
@@ -117,6 +125,13 @@ tests =
         [ testGroup
             "Chain not long enough to take a snapshot, so blocks are not persisted into ImmutableDB and are lost."
             [testCase "system" $ runSystemIO updateLedgerSnapshots_WipeVolatileDB_withoutSnapshot]
+        ]
+    , testGroup
+        "Peras certificates"
+        [ testCase "a certificate that is diffused boosts its block" $
+            runSystemIO perasCert_diffused
+        , testCase "a certificate in a block is not taken from there" $
+            runSystemIO perasCert_inBlock
         ]
     ]
 
@@ -355,6 +370,75 @@ updateLedgerSnapshots_WipeVolatileDB_withoutSnapshot = do
       `orFailWith` ("Expected ChainDB tip after wiping VolatileDB to be at Genesis, but got: " <> show tip)
  where
   fork0 = TestBody 1 True Nothing
+
+-- | A certificate that arrives by certificate diffusion is the latest one seen, and
+-- its boost keeps us from switching to a longer chain:
+--
+--     G --- b1 --- b2
+--      \
+--       \--- c1 --- c2 --- c3
+--
+-- This is the control for 'perasCert_inBlock'.
+perasCert_diffused :: SystemM TestBlock IO ()
+perasCert_diffused = do
+  b1 <- addBlock $ firstBlock 0 $ TestBody 0 True Nothing
+  b2 <- addBlock $ mkNextBlock b1 1 $ TestBody 0 True Nothing
+  void $ withChainDB $ \db ->
+    API.addPerasCertSync db . WithArrivalTime (RelativeTime 0) $
+      ValidatedPerasCert
+        { vpcCert = perasCertFor b1
+        , vpcCertBoost = PerasWeight 2
+        }
+  void addLongerFork
+  assertPerasState (Just 0) Nothing (blockPoint b2)
+
+-- | The same, but the certificate arrives in the block @b2@ only. It counts as the
+-- latest one on chain, but not as seen, and it does not boost @b1@.
+--
+-- CIP-140 differs: a node adds the certificates in the chains that it receives to
+-- those that it has seen. With that, this test has to expect the same as
+-- 'perasCert_diffused', apart from the latest certificate on chain.
+perasCert_inBlock :: SystemM TestBlock IO ()
+perasCert_inBlock = do
+  b1 <- addBlock $ firstBlock 0 $ TestBody 0 True Nothing
+  b2 <- addBlock $ mkNextBlock b1 1 $ TestBody 0 True (Just $ perasCertFor b1)
+  assertPerasState Nothing (Just 0) (blockPoint b2)
+  c3 <- addLongerFork
+  assertPerasState Nothing Nothing (blockPoint c3)
+
+-- | The certificate of round 0, by the only member of the committee
+perasCertFor :: TestBlock -> PerasCert TestBlock
+perasCertFor blk =
+  MockPerasCert
+    { mockCertRound = PerasRoundNo 0
+    , mockCertBlock = blockPoint blk
+    , mockCertVoters = NESet.singleton (PerasSeatIndex 0)
+    }
+
+addLongerFork :: SystemM TestBlock IO TestBlock
+addLongerFork = do
+  c1 <- addBlock $ firstBlock 0 $ TestBody 1 True Nothing
+  c2 <- addBlock $ mkNextBlock c1 1 $ TestBody 1 True Nothing
+  addBlock $ mkNextBlock c2 2 $ TestBody 1 True Nothing
+
+-- | Check the rounds of the latest certificate seen and on chain, and the tip
+assertPerasState ::
+  Maybe PerasRoundNo -> Maybe PerasRoundNo -> Point TestBlock -> SystemM TestBlock IO ()
+assertPerasState seen onChain tip = do
+  (seen', onChain', tip') <- withChainDB $ \db ->
+    atomically $
+      (,,)
+        <$> (fmap getPerasCertRound <$> API.getLatestPerasCertSeen db)
+        <*> API.getLatestPerasCertOnChainRound db
+        <*> API.getTipPoint db
+  assertEqual seen seen' "Latest certificate seen"
+  assertEqual onChain onChain' "Latest certificate on chain"
+  assertEqual tip tip' "Tip"
+
+withChainDB :: (API.ChainDB IO TestBlock -> IO a) -> SystemM TestBlock IO a
+withChainDB k = do
+  env <- ask
+  SystemM $ lift $ lift $ k . chainDB =<< readTVarIO (varDB env)
 
 {-------------------------------------------------------------------------------
   Helpers and testing infrastructure

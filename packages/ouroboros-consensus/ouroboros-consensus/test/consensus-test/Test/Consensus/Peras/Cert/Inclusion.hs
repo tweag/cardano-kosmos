@@ -17,6 +17,7 @@
 -- denote ignored variables.
 module Test.Consensus.Peras.Cert.Inclusion (tests) where
 
+import Data.Maybe.Strict (StrictMaybe (..))
 import Data.Set (Set)
 import qualified Data.Set as Set
 import GHC.Generics (Generic)
@@ -32,8 +33,10 @@ import Ouroboros.Consensus.Block.SupportsPeras
 import Ouroboros.Consensus.Peras.Cert.Inclusion
   ( LatestCertOnChainView (..)
   , LatestCertSeenView (..)
+  , PerasCertInBlockRoundError (..)
   , PerasCertInclusionRulesDecision (..)
   , PerasCertInclusionView (..)
+  , checkPerasCertInBlockRound
   , needCert
   )
 import Ouroboros.Consensus.Util.Pred (Evidence (..))
@@ -49,6 +52,7 @@ import Test.Tasty.QuickCheck
   , frequency
   , tabulate
   , testProperty
+  , (===)
   )
 import Test.Util.QuickCheck (geometric)
 import Test.Util.TestBlock (TestBlock)
@@ -64,6 +68,7 @@ tests =
     testGroup
       "Peras certificate inclusion rules"
       [ testProperty "needCert" prop_needCert
+      , testProperty "an included certificate is valid in the block" prop_includedIsValid
       ]
 
 {-------------------------------------------------------------------------------
@@ -179,6 +184,24 @@ prop_needCert = forAll genPerasCertInclusionView $ \pciv -> do
           ok $ certInclusionDecisionTag certInclusionDecision
       | otherwise ->
           failure $ "Expected to include cert, but got: " <> show certInclusionDecision
+
+-- | A certificate that 'needCert' includes passes the validation of the block, unless
+-- it is from a later round. The ChainDB does not consider those for inclusion.
+prop_includedIsValid :: Property
+prop_includedIsValid = forAll genPerasCertInclusionView $ \pciv ->
+  case needCert pciv of
+    DoNotIncludeCert _ -> property ()
+    IncludeCert _ cert ->
+      checkPerasCertInBlockRound (perasParams pciv) blockRound onChain certRound
+        === if certRound > blockRound
+          then Left (PerasCertInBlockFromLaterRound certRound blockRound)
+          else Right ()
+     where
+      certRound = getPerasCertRound cert
+      blockRound = currRoundNo pciv
+      onChain = case latestCertOnChain pciv of
+        Origin -> SNothing
+        NotOrigin lcoc -> SJust (lcocRoundNo lcoc)
 
 -- | Tag for the certificate inclusion decision result, used for tabulation.
 --

@@ -32,6 +32,7 @@ import Ouroboros.Consensus.Block.SupportsPeras
   , PerasIgnoranceRounds (..)
   , PerasParams (..)
   , PerasRoundNo (..)
+  , defaultPerasBlockMaxSlots
   , defaultPerasParams
   , onPerasRoundNo
   )
@@ -352,6 +353,9 @@ genPerasVotingView = do
     PerasVotingView
       { perasParams
       , currRoundNo
+      , -- Not used by the rules
+        currRoundStartSlot = 0
+      , candidateMaxSlots = defaultPerasBlockMaxSlots
       , latestCertSeen
       , latestCertOnChainRound
       , candidateBlock

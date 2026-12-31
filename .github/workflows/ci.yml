@@ -22,6 +22,12 @@ jobs:
           fetch-depth: 0
       - run: scripts/dude check --base origin/${{ github.base_ref }}
 
+  trace-analyzer:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: python3 -m unittest discover -s peras-trace-analyzer
+
   nickel:
     # Scenarios and scripts that no other job runs would otherwise break
     # unnoticed.
@@ -90,6 +96,16 @@ jobs:
           source "$RUNNER_TEMP/ci-env.sh"
           ./scripts/setup-testnet-env.sh devnet-env
         
+      # The other tests of the vendored packages run in their own repositories.
+      - name: Test Peras in ouroboros-consensus
+        env:
+          BUILDBUDDY_API_KEY: ${{ secrets.BUILDBUDDY_API_KEY }}
+          UPLOAD_CACHE: ${{ github.ref == 'refs/heads/main' || github.event.pull_request.head.repo.full_name == github.repository }}
+        shell: bash -e {0}
+        run: |
+          source "$RUNNER_TEMP/ci-env.sh"
+          buck2 run root//packages/ouroboros-consensus:consensus-test-bin -m static -- -p Peras
+
       - name: Run testnet
         env:
           PC_LOG_LEVEL: info 

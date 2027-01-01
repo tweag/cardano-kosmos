@@ -3,20 +3,16 @@
 
 -- | Temporary hack for retrieving BLS keys from the environment.
 --
--- * Our private key can be read directly from the value of the environment
--- variable 'PERAS_PRIVATE_KEY'.
---
 -- * Public keys from all nodes (including oneself) can be read from a JSON file
 -- specified in the environment variable 'PERAS_PUBLIC_KEYS_FILE'.
 --
--- NOTE: keys read using this module always have the "TESTNET" scope.
+-- NOTE: keys read using this module always have the "PERAS" scope.
 --
 -- WARNING: this is a temporary hack for testing purposes, and should not be
 -- used under any circumstances in production. This will be replaced with proper
 -- on-chain key registration in the future.
 module Ouroboros.Consensus.Peras.Crypto.BLS.Unsafe
-  ( unsafePerasBLSPrivateKeyFromEnv
-  , unsafeExtendPerasStakeDistrWithPublicKeysFromEnv
+  ( unsafeExtendPerasStakeDistrWithPublicKeysFromEnv
   , unsafePerasBLSPublicKeysFromEnv
   ) where
 
@@ -27,46 +23,20 @@ import qualified Data.Aeson.KeyMap as KeyMap
 import qualified Data.ByteString.Base16 as B16
 import qualified Data.ByteString.Char8 as BSC
 import Data.Map.Strict (Map)
-import qualified Data.Text as Text
 import qualified Data.Map.Strict as Map
-import Data.String (IsString (..))
+import qualified Data.Text as Text
 import qualified Ouroboros.Consensus.Committee.Crypto.BLS as BLS
 import Ouroboros.Consensus.Committee.Types (LedgerStake (..), PoolId (..))
-import Ouroboros.Consensus.Peras.Crypto.BLS (PerasPrivateKey (..), PerasPublicKey (..))
+import Ouroboros.Consensus.Peras.Crypto.BLS (PerasPublicKey (..))
 import System.Environment (lookupEnv)
 import System.IO.Unsafe (unsafePerformIO)
 
 keyScope :: BLS.KeyScope
-keyScope = "TESTNET"
-
--- | Read a private key from the environment variable 'PERAS_PRIVATE_KEY'
-unsafePerasBLSPrivateKeyFromEnv :: Either String PerasPrivateKey
-unsafePerasBLSPrivateKeyFromEnv =
-  unsafePerformIO $
-    lookupEnv envVar >>= \case
-      Nothing ->
-        pure $ Left $ "Environment variable " <> envVar <> " not set."
-      Just rawKey ->
-        pure $ decodeKey rawKey
- where
-  envVar =
-    "PERAS_PRIVATE_KEY"
-
-  decodeKey key =
-    case B16.decode (fromString key) of
-      Left msg ->
-        Left $ "Invalid private key format: " <> msg
-      Right keyBytes -> do
-        case BLS.rawDeserialisePrivateKey keyScope keyBytes of
-          Nothing -> do
-            Left $ "Invalid private key format: " <> key
-          Just sk -> do
-            Right $ PerasPrivateKey sk
-{-# NOINLINE unsafePerasBLSPrivateKeyFromEnv #-}
+keyScope = "PERAS"
 
 -- | Extend a given 'PoolDistr' with the corresponding BLS public keys for each
 -- pool retrieved from the JSON file specified in the environment variable
--- 'PERAS_PUBLIC_KEYS_FILE'.
+-- 'PERAS_PUBLIC_KEY_FILE'.
 --
 -- WARNING: this is a temporary hack for testing purposes, and should not be
 -- used under any circumstances in production. This will be replaced with proper
@@ -93,9 +63,7 @@ unsafeExtendPerasStakeDistrWithPublicKeysFromEnv poolDistr = do
     $ poolDistr
 
 -- | Retrieve the BLS public keys for the Peras committee members from a JSON
--- file specified in the environment variable 'PERAS_PUBLIC_KEYS_FILE'. The
--- file maps each pool ID to an object with a hex-encoded 'public_key' field
--- containing the raw serialised BLS public key.
+-- file specified in the environment variable 'PERAS_PUBLIC_KEYS_FILE'.
 --
 -- WARNING: this is a temporary hack for testing purposes, and should not be
 -- used under any circumstances in production. This will be replaced with proper
@@ -110,14 +78,11 @@ unsafePerasBLSPublicKeysFromEnv =
         eitherDecodeFileStrict' keysFile >>= \case
           Left err -> do
             pure $ Left $ "Failed to parse public keys from file: " <> err
-          Right rawObjs -> do
-            pure $ traverse decodeKey (Map.mapKeysMonotonic PoolId $ rawObjs)
+          Right rawKeys -> do
+            pure $ traverse decodeKey (Map.mapKeysMonotonic PoolId rawKeys)
  where
   envVar =
     "PERAS_PUBLIC_KEYS_FILE"
-
-  bLSKeyScope :: BLS.KeyScope
-  bLSKeyScope = "TESTNET"
 
   decodeKey obj = do
     publicKeyHex <- case KeyMap.lookup "public_key" obj of
@@ -128,7 +93,7 @@ unsafePerasBLSPublicKeysFromEnv =
       Left err -> Left $ "Failed to decode Peras BLS public key: " <> err
       Right bytes -> pure bytes
 
-    publicKey <- case BLS.rawDeserialisePublicKey bLSKeyScope publicKeyBytes of
+    publicKey <- case BLS.rawDeserialisePublicKey keyScope publicKeyBytes of
       Nothing -> Left $ "Failed to parse Peras BLS public key"
       Just pk -> pure pk
 

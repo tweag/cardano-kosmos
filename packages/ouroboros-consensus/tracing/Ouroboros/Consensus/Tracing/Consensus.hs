@@ -3166,12 +3166,13 @@ instance
         <> showT (unSlotNo slotNo)
         <> ": "
         <> showT err
+
   asMetrics (TracePerasCertInclusionRulesDecision _slotNo _roundNo decision) =
     case decision of
       Peras.IncludeCert{} ->
-        [ CounterM "perasIncludeCertDecision" (Just 1) ]
+        [CounterM "perasIncludeCertDecision" (Just 1)]
       Peras.DoNotIncludeCert{} ->
-        [ CounterM "perasDoNotIncludeCertDecision" (Just 1) ]
+        [CounterM "perasDoNotIncludeCertDecision" (Just 1)]
   asMetrics _ = []
 
 instance MetaTrace (TracePerasCertInclusionEvent blk) where
@@ -3212,11 +3213,16 @@ instance MetaTrace (TracePerasCertInclusionEvent blk) where
   documentFor (Namespace _ ["Error"]) =
     Just "An error occurred while evaluating Peras certificate inclusion rules."
   documentFor _ = Nothing
+
   metricsDocFor (Namespace _ ["RulesDecision"]) =
-    [ ( "perasIncludeCertDecision"
-      , "number of occurences when Peras included certificate in block")
-    , ( "perasDoNotIncludeCertDecision"
-      , "number of occurences when Peras decided not to include certificate in block")
+    [
+      ( "perasIncludeCertDecision"
+      , "number of occurences when Peras included certificate in block"
+      )
+    ,
+      ( "perasDoNotIncludeCertDecision"
+      , "number of occurences when Peras decided not to include certificate in block"
+      )
     ]
   metricsDocFor _ = []
 
@@ -3237,20 +3243,27 @@ instance
   ( StandardHash blk
   , Show (PerasVote blk)
   , Show (PerasCert blk)
+  , Show (PerasError blk)
   ) =>
   LogFormatting (TracePerasVoteForgingEvent blk)
   where
   forMachine _dtal = \case
+    TracePerasVotingNoForgingCredentials roundNo ->
+      mconcat
+        [ "kind" .= String "TracePerasVotingNoForgingCredentials"
+        , "round" .= unPerasRoundNo roundNo
+        ]
     TracePerasVotingNoVoteAfterFirstSlotInRound roundNo slotInRound ->
       mconcat
         [ "kind" .= String "TracePerasVotingNoVoteAfterFirstSlotInRound"
         , "round" .= unPerasRoundNo roundNo
         , "slotInRound" .= slotInRound
         ]
-    TracePerasVotingNotAVoterInRound roundNo ->
+    TracePerasVotingNotAVoterInRound roundNo poolId ->
       mconcat
         [ "kind" .= String "TracePerasVotingNotAVoterInRound"
         , "round" .= unPerasRoundNo roundNo
+        , "poolId" .= String (showT poolId)
         ]
     TracePerasVotingRulesDecision roundNo decision ->
       mconcat
@@ -3258,10 +3271,18 @@ instance
         , "round" .= unPerasRoundNo roundNo
         , "decision" .= String (showT decision)
         ]
-    TracePerasVotingForgedVote roundNo vote ->
+    TracePerasVotingForgeError roundNo poolId err ->
+      mconcat
+        [ "kind" .= String "TracePerasVotingForgeError"
+        , "round" .= unPerasRoundNo roundNo
+        , "poolId" .= String (showT poolId)
+        , "error" .= String (showT err)
+        ]
+    TracePerasVotingForgedVote roundNo poolId vote ->
       mconcat
         [ "kind" .= String "TracePerasVotingForgedVote"
         , "round" .= unPerasRoundNo roundNo
+        , "poolId" .= String (showT poolId)
         , "vote" .= String (showT vote)
         ]
     TracePerasVotingAddVoteResult roundNo result ->
@@ -3298,21 +3319,37 @@ instance
         ]
 
   forHuman = \case
+    TracePerasVotingNoForgingCredentials roundNo ->
+      "Not voting in Peras round "
+        <> showT (unPerasRoundNo roundNo)
+        <> ": vote forging credentials are not currently installed in the node"
     TracePerasVotingNoVoteAfterFirstSlotInRound roundNo slotInRound ->
       "Not voting in Peras round "
         <> showT (unPerasRoundNo roundNo)
         <> ": past the first slot of the round (slot "
         <> showT slotInRound
         <> ")"
-    TracePerasVotingNotAVoterInRound roundNo ->
-      "Not a voter in Peras round " <> showT (unPerasRoundNo roundNo)
+    TracePerasVotingNotAVoterInRound roundNo poolId ->
+      "Credential for pool "
+        <> showT poolId
+        <> " is not eligible to vote in Peras round "
+        <> showT (unPerasRoundNo roundNo)
     TracePerasVotingRulesDecision roundNo decision ->
       "Peras voting rules decided "
         <> showT decision
         <> " in round "
         <> showT (unPerasRoundNo roundNo)
-    TracePerasVotingForgedVote roundNo vote ->
-      "Forged Peras vote in round "
+    TracePerasVotingForgeError roundNo poolId err ->
+      "Forging vote for pool "
+        <> showT poolId
+        <> " in Peras round "
+        <> showT (unPerasRoundNo roundNo)
+        <> " failed: "
+        <> showT err
+    TracePerasVotingForgedVote roundNo poolId vote ->
+      "Pool "
+        <> showT poolId
+        <> " forged Peras vote in round "
         <> showT (unPerasRoundNo roundNo)
         <> ": "
         <> showT vote
@@ -3340,19 +3377,25 @@ instance
 
   asMetrics (TracePerasVotingRulesDecision _ decision) =
     case decision of
-      Peras.Vote{} -> [CounterM "perasVotedForBlock" (Just 1)]
-      Peras.NoVote{} -> [CounterM "perasNotVotedForBlock" (Just 1)]
-  asMetrics (TracePerasVotingForgedVote _ _) =
-    [ CounterM "perasForgedVote" (Just 1)]
+      Peras.Vote{} ->
+        [CounterM "perasVotedForBlock" (Just 1)]
+      Peras.NoVote{} ->
+        [CounterM "perasNotVotedForBlock" (Just 1)]
+  asMetrics (TracePerasVotingForgedVote _ _ _) =
+    [CounterM "perasForgedVote" (Just 1)]
   asMetrics _ = []
 
 instance MetaTrace (TracePerasVoteForgingEvent blk) where
+  namespaceFor TracePerasVotingNoForgingCredentials{} =
+    Namespace [] ["NoForgingCredentials"]
   namespaceFor TracePerasVotingNoVoteAfterFirstSlotInRound{} =
     Namespace [] ["NoVoteAfterFirstSlotInRound"]
   namespaceFor TracePerasVotingNotAVoterInRound{} =
     Namespace [] ["NotAVoterInRound"]
   namespaceFor TracePerasVotingRulesDecision{} =
     Namespace [] ["RulesDecision"]
+  namespaceFor TracePerasVotingForgeError{} =
+    Namespace [] ["ForgeError"]
   namespaceFor TracePerasVotingForgedVote{} =
     Namespace [] ["ForgedVote"]
   namespaceFor TracePerasVotingAddVoteResult{} =
@@ -3368,9 +3411,11 @@ instance MetaTrace (TracePerasVoteForgingEvent blk) where
   namespaceFor TracePerasVotingPerasNotEnabledByNode{} =
     Namespace [] ["PerasNotEnabledByNode"]
 
+  severityFor (Namespace _ ["NoForgingCredentials"]) _ = Just Info
   severityFor (Namespace _ ["NoVoteAfterFirstSlotInRound"]) _ = Just Debug
   severityFor (Namespace _ ["NotAVoterInRound"]) _ = Just Debug
   severityFor (Namespace _ ["RulesDecision"]) _ = Just Info
+  severityFor (Namespace _ ["ForgeError"]) _ = Just Warning
   severityFor (Namespace _ ["ForgedVote"]) _ = Just Info
   severityFor (Namespace _ ["AddVoteResult"]) _ = Just Info
   severityFor (Namespace _ ["AddCertChainSelOutcome"]) _ = Just Info
@@ -3380,6 +3425,9 @@ instance MetaTrace (TracePerasVoteForgingEvent blk) where
   severityFor (Namespace _ ["PerasNotEnabledByNode"]) _ = Just Info
   severityFor _ _ = Nothing
 
+  documentFor (Namespace _ ["NoForgingCredentials"]) =
+    Just
+      "This node has no credentials to forge a Peras vote in the current round."
   documentFor (Namespace _ ["NoVoteAfterFirstSlotInRound"]) =
     Just
       "Votes are only cast in the first slot of a Peras round, and this slot is not it."
@@ -3390,6 +3438,9 @@ instance MetaTrace (TracePerasVoteForgingEvent blk) where
     Just
       "The decision taken by the Peras voting rules, i.e. whether a vote is to be\
       \ cast in the current round, and why."
+  documentFor (Namespace _ ["ForgeError"]) =
+    Just
+      "An error occurred while forging a Peras vote for the current round."
   documentFor (Namespace _ ["ForgedVote"]) =
     Just
       "A Peras vote was forged for the current round."
@@ -3413,17 +3464,23 @@ instance MetaTrace (TracePerasVoteForgingEvent blk) where
   documentFor _ = Nothing
 
   metricsDocFor (Namespace _ ["RulesDecision"]) =
-    [ ( "perasVotedForBlock"
-      , "number of peras decisions to vote for a block")
-    , ( "perasNotVotedForBlock"
-      , "numbers of peras decisions not to vote for a block")
+    [
+      ( "perasVotedForBlock"
+      , "number of peras decisions to vote for a block"
+      )
+    ,
+      ( "perasNotVotedForBlock"
+      , "numbers of peras decisions not to vote for a block"
+      )
     ]
   metricsDocFor _ = []
 
   allNamespaces =
-    [ Namespace [] ["NoVoteAfterFirstSlotInRound"]
+    [ Namespace [] ["NoForgingCredentials"]
+    , Namespace [] ["NoVoteAfterFirstSlotInRound"]
     , Namespace [] ["NotAVoterInRound"]
     , Namespace [] ["RulesDecision"]
+    , Namespace [] ["ForgeError"]
     , Namespace [] ["ForgedVote"]
     , Namespace [] ["AddVoteResult"]
     , Namespace [] ["AddCertChainSelOutcome"]
@@ -3465,4 +3522,3 @@ instance MetaTrace TestnetTrace where
   allNamespaces =
     [ Namespace [] ["AdvertLog"]
     ]
-
